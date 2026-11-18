@@ -574,7 +574,13 @@ def run_benchmark_scenario(
     """
     # 1. Resolve artifact path.
     artifact_path = resolve_artifact_path(workspace, scenario.scenario_id)
-    ws_str = str(artifact_path.parent.parent.parent)  # workspace root
+    # ``validate_reopen`` resolves ``<workspace>/<document_id>.fcstd``, so point
+    # the workspace at the artifact's own directory (``benchmarks/<run-id>/``)
+    # and keep the document id as the scenario stem.  That way it reopens the
+    # *actual saved artifact* instead of looking for ``<workspace root>/<scenario_id>.fcstd``.
+    # The artifact stays isolated under benchmarks/<run-id>/; nothing is copied
+    # to the workspace root.
+    ws_str = str(artifact_path.parent)
 
     # 2. Run the native episode with save.
     t0 = time.monotonic()

@@ -339,6 +339,104 @@ def test_run_benchmark_scenario_geometry_success(tmp_path: Path) -> None:
     assert args[0] == "validate_reopen"
 
 
+def test_validate_reopen_workspace_points_at_benchmarks_subdir(tmp_path: Path) -> None:
+    """validate_reopen must resolve the artifact inside benchmarks/<run-id>/,
+    not a file at the workspace root.
+
+    The mock bridge records the params passed to ``validate_reopen``.  The
+    ``workspace`` param must equal the artifact's parent directory and the
+    persisted ``.fcstd`` must exist there; the workspace root itself must not
+    be used (artifact isolation preserved).
+    """
+    shape = {"valid": True, "volume": 9600.0, "bbox": [40.0, 30.0, 8.0], "n_solids": 1}
+    final_state = {"doc_open": True, "shape": shape}
+
+    captured: dict[str, Any] = {}
+
+    def _episode_with_save(
+        goal: dict[str, Any],
+        *,
+        start: dict[str, Any] | None = None,
+        save_path: str | None = None,
+    ) -> EpisodeResult:
+        if save_path:
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_text("fake fcstd", encoding="utf-8")
+        captured["save_path"] = save_path
+        return EpisodeResult(
+            ok=True,
+            status="success",
+            goal=goal,
+            start=start or {},
+            success=True,
+            iou=0.997,
+            match=True,
+            steps=10,
+            budget=28,
+            expert_steps=11,
+            outcome="done_clean",
+            final_state=final_state,
+            saved_path=save_path,
+        )
+
+    def _run(op: str, params: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+        captured["op"] = op
+        captured["params"] = dict(params)
+        captured["timeout"] = timeout
+        return {
+            "ok": True,
+            "op": "validate_reopen",
+            "result": {
+                "document_id": params.get("document_id"),
+                "checks": [],
+                "all_passed": True,
+                "failures": [],
+                "object_count": 2,
+                "before_object_count": 2,
+                "after_object_count": 2,
+            },
+        }
+
+    mock_bridge = MagicMock()
+    mock_bridge.run = _run
+
+    scenario = BenchmarkScenario(
+        scenario_id="b1_box",
+        goal={"features": [{"kind": "base_box", "params": {"w": 40.0, "d": 30.0, "h": 8.0}}], "scale": 40.0},
+        expected_volume_mm3=9600.0,
+        expected_bbox_mm=(40.0, 30.0, 8.0),
+    )
+
+    result = run_benchmark_scenario(
+        scenario,
+        taiga_episode_fn=_episode_with_save,
+        freecad_executable="freecadcmd",
+        workspace=str(tmp_path),
+        bridge_factory=lambda: mock_bridge,
+    )
+
+    assert result.classification == CLASS_GEOMETRY_SUCCESS
+    assert result.save_reopen.attempted is True
+    assert result.save_reopen.artifact_written is True
+    assert result.save_reopen.reopened_in_fresh_process is True
+    assert result.save_reopen.reopen_matches_in_memory is True
+
+    assert captured["op"] == "validate_reopen"
+    params = captured["params"]
+    assert params["document_id"] == "b1_box"
+
+    reopen_workspace = Path(params["workspace"])
+    assert captured["save_path"] is not None
+    # The workspace passed to validate_reopen is the artifact's own directory.
+    assert reopen_workspace == Path(captured["save_path"]).parent
+    # ...which lives under benchmarks/<run-id>/, isolated from the workspace root.
+    assert reopen_workspace.parent.name == "benchmarks"
+    assert reopen_workspace != tmp_path
+    # The persisted artifact exists exactly where validate_reopen will look.
+    assert (reopen_workspace / "b1_box.fcstd").is_file()
+    assert result.save_reopen.saved_path == str(Path(captured["save_path"]))
+
+
 def test_run_benchmark_scenario_runtime_failure(tmp_path: Path) -> None:
     """Runtime failure (taiga_unavailable) classifies correctly."""
     scenario = BenchmarkScenario(
