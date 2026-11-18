@@ -623,9 +623,24 @@ def validate_direct_request(op: str, params: Any) -> None:
     elif op == "partdesign_polar_pattern":
         if not params.get("object_name", "").strip():
             raise ValueError("object_name must not be empty.")
-        axis = params.get("axis")
-        if axis not in ("X_Axis", "Y_Axis", "Z_Axis"):
-            raise ValueError("axis must be one of 'X_Axis', 'Y_Axis', or 'Z_Axis'.")
+        axis_reference = params.get("axis_reference") or ""
+        use_explicit_axis = bool(axis_reference.strip())
+        if not use_explicit_axis:
+            axis = params.get("axis")
+            if axis not in ("X_Axis", "Y_Axis", "Z_Axis"):
+                raise ValueError("axis must be one of 'X_Axis', 'Y_Axis', or 'Z_Axis'.")
+        else:
+            # Validate axis_reference format: '<object_name>.<subelement>'
+            if "." not in axis_reference:
+                raise ValueError(
+                    "axis_reference must be in '<object_name>.<subelement>' format "
+                    "(e.g. 'Pad.Edge1')."
+                )
+            ref_object_name, ref_subelement = axis_reference.rsplit(".", 1)
+            if not ref_object_name.strip() or not ref_subelement.strip():
+                raise ValueError(
+                    "axis_reference must have both an object name and a subelement."
+                )
         try:
             angle_val = float(params.get("angle"))
         except (TypeError, ValueError):

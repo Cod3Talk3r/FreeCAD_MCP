@@ -5773,6 +5773,94 @@ print('POLAR_PATTERN_ROLLBACK_OK')
     _assert_polar_pattern_tree(tmp_path, "X_Axis", result["volume"], 3)
 
 
+@requires_freecad
+def test_real_freecad_polar_pattern_b4_with_explicit_axis(tmp_path: Path) -> None:
+    """B4: base_cyl + hole + polar_pattern around body's central Z axis via axis_reference.
+
+    Creates a cylinder (r=30, h=12), a through-hole (r=3 at center 18,0), then a
+    polar pattern of 6 occurrences around the body's central Z axis using an explicit
+    axis_reference ("Pad.Edge1").  Verifies volume, bounding box, solid count, shape
+    validity, pattern axis reference, and save/reopen persistence.
+    """
+    bridge = FreeCadBridge.from_settings(_settings())
+    workspace = for_target(tmp_path, "windows" if str(_DISCOVERED).lower().endswith(".exe") else "native")
+    params = {"document_id": "b4cylholepattern", "workspace": workspace}
+
+    bridge.run("create_document", params)
+
+    # Base cylinder: sketch on XY plane, circle r=30 at origin.
+    bridge.run("create_sketch", {**params, "sketch_name": "Sketch1"})
+    bridge.run("sketch_add_circle", {
+        **params, "sketch_name": "Sketch1",
+        "center_x": 0.0, "center_y": 0.0, "radius": 30.0,
+    })
+    pad_result = bridge.run("sketch_pad", {**params, "sketch_name": "Sketch1", "length": 12.0})
+    assert pad_result["solids_count"] == 1
+    assert pad_result["volume"] == pytest.approx(33929.20, rel=1e-4)
+
+    # Hole: sketch on XY plane, circle r=3 at center (18, 0).
+    bridge.run("create_sketch", {**params, "sketch_name": "Sketch2"})
+    bridge.run("sketch_add_circle", {
+        **params, "sketch_name": "Sketch2",
+        "center_x": 18.0, "center_y": 0.0, "radius": 3.0,
+    })
+    pocket_result = bridge.run("sketch_pocket", {
+        **params, "sketch_name": "Sketch2", "length": 12.0, "reversed": True,
+    })
+    assert pocket_result["solids_count"] == 1
+    assert pocket_result["volume"] == pytest.approx(33929.20 - math.pi * 9.0 * 12.0, rel=1e-4)
+
+    # Polar pattern: 6 occurrences around body's central Z axis via explicit axis_reference.
+    # Pad.Edge1 is a vertical edge of the base cylinder = central Z axis.
+    pattern_result = bridge.run("partdesign_polar_pattern", {
+        **params, "object_name": "Pocket", "axis": "Z_Axis", "angle": 360.0,
+        "occurrences": 6, "axis_reference": "Pad.Edge1",
+    })
+    assert pattern_result["axis_reference"] == "Pad.Edge1"
+    assert pattern_result["axis_edge_index"] == 0
+    assert pattern_result["solids_count"] == 1
+    assert pattern_result["volume"] == pytest.approx(31893.45, rel=5e-2)
+    assert pattern_result["bounding_box"] is not None
+    bbox = pattern_result["bounding_box"]
+    assert abs(bbox["xmax"] - bbox["xmin"] - 60.0) < 0.1
+    assert abs(bbox["ymax"] - bbox["ymin"] - 60.0) < 0.1
+    assert abs(bbox["zmax"] - bbox["zmin"] - 12.0) < 0.1
+
+    # The PolarPattern operation already saved the document atomically; verify the artifact exists.
+    from pathlib import Path as _Path
+    _target = "windows" if str(_DISCOVERED).lower().endswith(".exe") else "native"
+    document = _Path(for_target(tmp_path / "b4cylholepattern.fcstd", _target))
+    assert document.is_file()
+
+    # Verify saved document in a fresh FreeCAD process.
+    target = _target
+    path = for_target(document, target)
+    code = f"""
+import FreeCAD as App
+import PartDesign
+doc = App.openDocument({path!r})
+body, pad, sketch2, pocket, pattern = (doc.getObject(name) for name in ('Body', 'Pad', 'Sketch2', 'Pocket', 'PolarPattern'))
+assert all(obj is not None for obj in (body, pad, sketch2, pocket, pattern))
+assert pattern in body.Group and pocket in body.Group and body.Tip == pattern
+assert pattern.BaseFeature == pocket
+assert pattern.Axis == (pad, ['Edge1'])
+assert pattern.Occurrences == 6
+assert pattern.Angle == 360.0
+assert not pattern.Shape.isNull() and pattern.Shape.isValid()
+assert len(pattern.Shape.Solids) == 1
+assert abs(pattern.Shape.Volume - 31893.45) < 1600.0
+bbox = pattern.Shape.BoundBox
+assert abs((bbox.XMax - bbox.XMin) - 60.0) < 0.1
+assert abs((bbox.YMax - bbox.YMin) - 60.0) < 0.1
+assert abs((bbox.ZMax - bbox.ZMin) - 12.0) < 0.1
+print('B4_POLAR_PATTERN_OK')
+"""
+    process = subprocess.run(
+        [str(_DISCOVERED), "-c", code], capture_output=True, text=True, timeout=120, check=False
+    )
+    assert process.returncode == 0 and "B4_POLAR_PATTERN_OK" in process.stdout, process.stdout + process.stderr
+
+
 @pytest.fixture
 def mirrored_pad(tmp_path: Path):
     workspace = for_target(tmp_path, "windows" if str(_DISCOVERED).lower().endswith(".exe") else "native")

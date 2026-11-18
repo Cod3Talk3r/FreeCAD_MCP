@@ -1002,6 +1002,9 @@ class PartDesignPolarPatternResult(BaseModel):
     polar_pattern_name: str = Field(description="Name of the created PartDesign::PolarPattern.")
     base_feature: str = Field(description="Name of the feature used as the PolarPattern base.")
     axis: str = Field(description="Principal axis: 'X_Axis', 'Y_Axis', or 'Z_Axis'.")
+    axis_reference: Optional[str] = Field(
+        default=None, description="Resolved explicit axis reference, if provided."
+    )
     axis_edge_index: int = Field(description="1-based edge index used for the pattern axis.")
     angle: float = Field(description="Pattern angle in degrees (0 < angle <= 360).")
     occurrences: int = Field(description="Number of pattern occurrences.")
@@ -2178,7 +2181,8 @@ class PartDesignPolarPatternParams(BaseModel):
     document_id: str = Field(description="Existing document containing the target feature.")
     object_name: str = Field(description="Name of the solid feature to pattern.")
     axis: str = Field(
-        description="Principal axis direction: 'X_Axis', 'Y_Axis', or 'Z_Axis'."
+        description="Principal axis direction: 'X_Axis', 'Y_Axis', or 'Z_Axis'. "
+        "Ignored for axis resolution when axis_reference is provided."
     )
     angle: float = Field(
         description="Pattern angle in degrees (must be finite, positive, and at most 360)."
@@ -2190,6 +2194,15 @@ class PartDesignPolarPatternParams(BaseModel):
         default="PolarPattern", description="Name for the new PartDesign::PolarPattern object."
     )
     body_name: str = Field(default="Body", description="Name of the PartDesign::Body containing the target.")
+    axis_reference: Optional[str] = Field(
+        default=None,
+        description="Optional explicit axis reference as '<object_name>.<subelement>' "
+        "(e.g. 'Pad.Edge1' or 'Body.Origin.Z_Axis'). When provided, takes precedence over "
+        "the 'axis' parameter for axis resolution. The referenced object must exist in the "
+        "document and the subelement must be a valid edge or datum reference. Invalid or "
+        "unresolvable references fail with a structured error; no silent fallback to the "
+        "target feature's edge is performed."
+    )
     workspace: Optional[str] = Field(
         default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace."
     )
@@ -5034,8 +5047,10 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "contain exactly one (unambiguous) Body.  *axis* selects the "
             "principal axis ('X_Axis', 'Y_Axis', or 'Z_Axis'); *angle* must be "
             "finite, positive, and at most 360 degrees; *occurrences* must be an "
-            "integer >= 2.  The document is recomputed, saved atomically, and its "
-            "revision is bumped."
+            "integer >= 2.  *axis_reference* optionally specifies an explicit "
+            "axis as '<object_name>.<subelement>' (e.g. 'Pad.Edge1'), taking "
+            "precedence over *axis* for axis resolution.  The document is "
+            "recomputed, saved atomically, and its revision is bumped."
         ),
         structured_output=True,
     )
@@ -5058,6 +5073,7 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "occurrences": params.occurrences,
             "polar_pattern_name": params.polar_pattern_name,
             "body_name": params.body_name,
+            "axis_reference": params.axis_reference or "",
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "partdesign_polar_pattern", bridge_params)
@@ -5069,6 +5085,7 @@ def _register_tools(server: Any, settings: Settings) -> None:
             polar_pattern_name=result.get("polar_pattern_name", params.polar_pattern_name),
             base_feature=result.get("base_feature", params.object_name),
             axis=result.get("axis", params.axis),
+            axis_reference=result.get("axis_reference", params.axis_reference),
             axis_edge_index=result.get("axis_edge_index", 1),
             angle=result.get("angle", params.angle),
             occurrences=result.get("occurrences", params.occurrences),

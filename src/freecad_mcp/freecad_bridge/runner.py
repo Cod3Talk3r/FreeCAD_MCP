@@ -12116,6 +12116,7 @@ def _op_partdesign_polar_pattern(params: dict[str, Any]) -> dict[str, Any]:
     document_id = params.get("document_id") or ""
     object_name = params.get("object_name") or ""
     axis = params.get("axis") or ""
+    axis_reference = params.get("axis_reference") or ""
     angle = params.get("angle")
     occurrences = params.get("occurrences")
     pattern_name = params.get("polar_pattern_name") or "PolarPattern"
@@ -12130,13 +12131,16 @@ def _op_partdesign_polar_pattern(params: dict[str, Any]) -> dict[str, Any]:
             "error": "object_name must not be empty.",
         }
 
-    # Validate axis: must be one of X_Axis, Y_Axis, Z_Axis.
-    if axis not in ("X_Axis", "Y_Axis", "Z_Axis"):
-        return {
-            "ok": False,
-            "op": "partdesign_polar_pattern",
-            "error": "axis must be one of 'X_Axis', 'Y_Axis', or 'Z_Axis'.",
-        }
+    # Validate axis: must be one of X_Axis, Y_Axis, Z_Axis, unless an explicit
+    # axis_reference is provided (which takes precedence for axis resolution).
+    use_explicit_axis = bool(axis_reference.strip())
+    if not use_explicit_axis:
+        if axis not in ("X_Axis", "Y_Axis", "Z_Axis"):
+            return {
+                "ok": False,
+                "op": "partdesign_polar_pattern",
+                "error": "axis must be one of 'X_Axis', 'Y_Axis', or 'Z_Axis'.",
+            }
 
     # Validate angle: finite and positive, up to 360 degrees.
     try:
@@ -12248,38 +12252,84 @@ def _op_partdesign_polar_pattern(params: dict[str, Any]) -> dict[str, Any]:
                 f"object '{object_name}' produces no solid; a PolarPattern requires an existing solid."
             )
 
-        # Validate edge indices against the target's edge count and find an
-        # edge parallel to the requested principal axis.
-        try:
-            target_edges = list(getattr(target_shape, "Edges", []) or [])
-        except Exception:
-            target_edges = []
-        edge_count = len(target_edges)
-        if edge_count == 0:
-            return _fail(
-                f"object '{object_name}' has no edges; cannot determine a pattern axis."
-            )
-
-        # Map the requested axis to a FreeCAD vector and find a parallel edge.
-        axis_vec = (
-            _FC.Vector(1, 0, 0) if axis == "X_Axis"
-            else _FC.Vector(0, 1, 0) if axis == "Y_Axis"
-            else _FC.Vector(0, 0, 1)
-        )
-        axis_edge_index = None
-        for i, edge in enumerate(target_edges, 1):
+        # Resolve the pattern axis: either an explicit object/subelement reference
+        # (axis_reference) or a principal-axis edge search on the target feature.
+        axis_edge_index = 0
+        axis_ref_object = None
+        axis_ref_subelement = None
+        if use_explicit_axis:
+            # Parse '<object_name>.<subelement>' (split on last dot).
+            ref = axis_reference.strip()
+            if "." not in ref:
+                return _fail(
+                    f"axis_reference '{ref}' must be in '<object_name>.<subelement>' format "
+                    f"(e.g. 'Pad.Edge1')."
+                )
+            ref_object_name, ref_subelement = ref.rsplit(".", 1)
+            ref_object_name = ref_object_name.strip()
+            ref_subelement = ref_subelement.strip()
+            if not ref_object_name or not ref_subelement:
+                return _fail(
+                    f"axis_reference '{ref}' must have both an object name and a subelement."
+                )
+            # Look up the referenced object in the document.
+            ref_object = doc.getObject(ref_object_name)
+            if ref_object is None:
+                return _fail(
+                    f"axis_reference object '{ref_object_name}' not found in document."
+                )
+            # Validate the subelement exists on the referenced object.
+            ref_shape = getattr(ref_object, "Shape", None)
+            if ref_shape is None:
+                return _fail(
+                    f"axis_reference object '{ref_object_name}' has no shape; "
+                    f"cannot use as a pattern axis."
+                )
             try:
-                tangent = edge.tangentAt(0.5)
-                tangent.normalize()
-                if abs(tangent.dot(axis_vec)) > 0.99:
-                    axis_edge_index = i
-                    break
+                ref_edges = list(getattr(ref_shape, "Edges", []) or [])
             except Exception:
-                continue
-        if axis_edge_index is None:
-            return _fail(
-                f"object '{object_name}' has no edge parallel to the {axis} direction."
+                ref_edges = []
+            edge_names = [f"Edge{i+1}" for i in range(len(ref_edges))]
+            if ref_subelement not in edge_names:
+                return _fail(
+                    f"axis_reference subelement '{ref_subelement}' not found on object "
+                    f"'{ref_object_name}'. Available edges: {edge_names}."
+                )
+            axis_ref_object = ref_object
+            axis_ref_subelement = ref_subelement
+        else:
+            # Validate edge indices against the target's edge count and find an
+            # edge parallel to the requested principal axis.
+            try:
+                target_edges = list(getattr(target_shape, "Edges", []) or [])
+            except Exception:
+                target_edges = []
+            edge_count = len(target_edges)
+            if edge_count == 0:
+                return _fail(
+                    f"object '{object_name}' has no edges; cannot determine a pattern axis."
+                )
+
+            # Map the requested axis to a FreeCAD vector and find a parallel edge.
+            axis_vec = (
+                _FC.Vector(1, 0, 0) if axis == "X_Axis"
+                else _FC.Vector(0, 1, 0) if axis == "Y_Axis"
+                else _FC.Vector(0, 0, 1)
             )
+            axis_edge_index = None
+            for i, edge in enumerate(target_edges, 1):
+                try:
+                    tangent = edge.tangentAt(0.5)
+                    tangent.normalize()
+                    if abs(tangent.dot(axis_vec)) > 0.99:
+                        axis_edge_index = i
+                        break
+                except Exception:
+                    continue
+            if axis_edge_index is None:
+                return _fail(
+                    f"object '{object_name}' has no edge parallel to the {axis} direction."
+                )
 
         # Determine the Body: reuse an existing Body that contains the target,
         # or use the single unambiguous Body if the target is standalone.
@@ -12355,9 +12405,13 @@ def _op_partdesign_polar_pattern(params: dict[str, Any]) -> dict[str, Any]:
                 f"FreeCAD could not set the PolarPattern originals: {exc}."
             )
 
-        # Axis is a LinkSub referencing an edge parallel to the requested axis.
+        # Axis is a LinkSub referencing either an explicit object/subelement or
+        # an edge of the target feature parallel to the requested principal axis.
         try:
-            pattern.Axis = (target, [f"Edge{axis_edge_index}"])
+            if use_explicit_axis and axis_ref_object is not None and axis_ref_subelement:
+                pattern.Axis = (axis_ref_object, [axis_ref_subelement])
+            else:
+                pattern.Axis = (target, [f"Edge{axis_edge_index}"])
         except Exception as exc:
             return _fail(
                 f"FreeCAD could not set the PolarPattern axis: {exc}."
@@ -12451,7 +12505,7 @@ def _op_partdesign_polar_pattern(params: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         return _fail(f"FreeCAD error: {exc}")
 
-    ws_mod.release_lock(lock_path, pid)
+        ws_mod.release_lock(lock_path, pid)
     return {
         "ok": True,
         "op": "partdesign_polar_pattern",
@@ -12462,6 +12516,7 @@ def _op_partdesign_polar_pattern(params: dict[str, Any]) -> dict[str, Any]:
             "polar_pattern_name": desired_pattern_name,
             "base_feature": object_name,
             "axis": axis,
+            "axis_reference": axis_reference or None,
             "axis_edge_index": axis_edge_index,
             "angle": angle_val,
             "occurrences": occurrences,
