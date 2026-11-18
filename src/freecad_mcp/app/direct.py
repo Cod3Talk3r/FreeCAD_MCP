@@ -630,17 +630,30 @@ def validate_direct_request(op: str, params: Any) -> None:
             if axis not in ("X_Axis", "Y_Axis", "Z_Axis"):
                 raise ValueError("axis must be one of 'X_Axis', 'Y_Axis', or 'Z_Axis'.")
         else:
-            # Validate axis_reference format: '<object_name>.<subelement>'
-            if "." not in axis_reference:
+            # Validate axis_reference format: '<object_name>.<subelement>' or
+            # '<body_name>.Origin.<axis_name>'
+            parts = [p.strip() for p in axis_reference.split(".")]
+            if len(parts) < 2:
                 raise ValueError(
-                    "axis_reference must be in '<object_name>.<subelement>' format "
-                    "(e.g. 'Pad.Edge1')."
+                    "axis_reference must be in '<object_name>.<subelement>' or "
+                    "'<body_name>.Origin.<axis_name>' format "
+                    "(e.g. 'Pad.Edge1' or 'Body.Origin.Z_Axis')."
                 )
-            ref_object_name, ref_subelement = axis_reference.rsplit(".", 1)
-            if not ref_object_name.strip() or not ref_subelement.strip():
-                raise ValueError(
-                    "axis_reference must have both an object name and a subelement."
-                )
+            is_origin_axis = (
+                len(parts) == 3
+                and parts[1] == "Origin"
+                and parts[2] in ("X_Axis", "Y_Axis", "Z_Axis")
+            )
+            if is_origin_axis:
+                if not parts[0]:
+                    raise ValueError(
+                        "axis_reference must have a body name."
+                    )
+            else:
+                if not parts[0] or not parts[-1]:
+                    raise ValueError(
+                        "axis_reference must have both an object name and a subelement."
+                    )
         try:
             angle_val = float(params.get("angle"))
         except (TypeError, ValueError):

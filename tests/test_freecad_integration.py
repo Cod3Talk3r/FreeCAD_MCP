@@ -5814,12 +5814,11 @@ def test_real_freecad_polar_pattern_b4_with_explicit_axis(tmp_path: Path) -> Non
     # Pad.Edge1 is a vertical edge of the base cylinder = central Z axis.
     pattern_result = bridge.run("partdesign_polar_pattern", {
         **params, "object_name": "Pocket", "axis": "Z_Axis", "angle": 360.0,
-        "occurrences": 6, "axis_reference": "Pad.Edge1",
+        "occurrences": 6, "axis_reference": "Body.Origin.Z_Axis",
     })
-    assert pattern_result["axis_reference"] == "Pad.Edge1"
-    assert pattern_result["axis_edge_index"] == 0
+    assert pattern_result["axis_reference"] == "Body.Origin.Z_Axis"
     assert pattern_result["solids_count"] == 1
-    assert pattern_result["volume"] == pytest.approx(31893.45, rel=5e-2)
+    assert pattern_result["volume"] == pytest.approx(31893.44861924358, rel=0.015)
     assert pattern_result["bounding_box"] is not None
     bbox = pattern_result["bounding_box"]
     assert abs(bbox["xmax"] - bbox["xmin"] - 60.0) < 0.1
@@ -5843,12 +5842,12 @@ body, pad, sketch2, pocket, pattern = (doc.getObject(name) for name in ('Body', 
 assert all(obj is not None for obj in (body, pad, sketch2, pocket, pattern))
 assert pattern in body.Group and pocket in body.Group and body.Tip == pattern
 assert pattern.BaseFeature == pocket
-assert pattern.Axis == (pad, ['Edge1'])
+assert pattern.Axis == (body.Origin.OriginFeatures[2], ['Edge1'])
 assert pattern.Occurrences == 6
 assert pattern.Angle == 360.0
 assert not pattern.Shape.isNull() and pattern.Shape.isValid()
 assert len(pattern.Shape.Solids) == 1
-assert abs(pattern.Shape.Volume - 31893.45) < 1600.0
+assert abs(pattern.Shape.Volume - 31893.44861924358) < 478.41
 bbox = pattern.Shape.BoundBox
 assert abs((bbox.XMax - bbox.XMin) - 60.0) < 0.1
 assert abs((bbox.YMax - bbox.YMin) - 60.0) < 0.1

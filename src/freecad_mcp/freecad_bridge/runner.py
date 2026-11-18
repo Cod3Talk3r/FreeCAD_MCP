@@ -12258,46 +12258,107 @@ def _op_partdesign_polar_pattern(params: dict[str, Any]) -> dict[str, Any]:
         axis_ref_object = None
         axis_ref_subelement = None
         if use_explicit_axis:
-            # Parse '<object_name>.<subelement>' (split on last dot).
+            # Parse the reference.  Supports two forms:
+            #   1. '<object_name>.<subelement>'  e.g. 'Pad.Edge1'
+            #   2. '<body_name>.Origin.<axis_name>'  e.g. 'Body.Origin.Z_Axis'
+            #      where axis_name is X_Axis, Y_Axis, or Z_Axis.
             ref = axis_reference.strip()
-            if "." not in ref:
+            parts = [p.strip() for p in ref.split(".")]
+            if len(parts) < 2:
                 return _fail(
-                    f"axis_reference '{ref}' must be in '<object_name>.<subelement>' format "
-                    f"(e.g. 'Pad.Edge1')."
+                    "axis_reference '%s' must be in '<object_name>.<subelement>' or "
+                    "'<body_name>.Origin.<axis_name>' format (e.g. 'Pad.Edge1' or "
+                    "'Body.Origin.Z_Axis')." % ref
                 )
-            ref_object_name, ref_subelement = ref.rsplit(".", 1)
-            ref_object_name = ref_object_name.strip()
-            ref_subelement = ref_subelement.strip()
-            if not ref_object_name or not ref_subelement:
-                return _fail(
-                    f"axis_reference '{ref}' must have both an object name and a subelement."
-                )
-            # Look up the referenced object in the document.
-            ref_object = doc.getObject(ref_object_name)
-            if ref_object is None:
-                return _fail(
-                    f"axis_reference object '{ref_object_name}' not found in document."
-                )
-            # Validate the subelement exists on the referenced object.
-            ref_shape = getattr(ref_object, "Shape", None)
-            if ref_shape is None:
-                return _fail(
-                    f"axis_reference object '{ref_object_name}' has no shape; "
-                    f"cannot use as a pattern axis."
-                )
-            try:
-                ref_edges = list(getattr(ref_shape, "Edges", []) or [])
-            except Exception:
-                ref_edges = []
-            edge_names = [f"Edge{i+1}" for i in range(len(ref_edges))]
-            if ref_subelement not in edge_names:
-                return _fail(
-                    f"axis_reference subelement '{ref_subelement}' not found on object "
-                    f"'{ref_object_name}'. Available edges: {edge_names}."
-                )
-            axis_ref_object = ref_object
-            axis_ref_subelement = ref_subelement
-        else:
+
+            # Detect Origin Datum axis reference: <body>.Origin.<AxisName>
+            is_origin_axis = (
+                len(parts) == 3
+                and parts[1] == "Origin"
+                and parts[2] in ("X_Axis", "Y_Axis", "Z_Axis")
+            )
+
+            if is_origin_axis:
+                body_name = parts[0]
+                axis_name = parts[2]
+                body_obj = doc.getObject(body_name)
+                if body_obj is None:
+                    return _fail(
+                        "axis_reference body '%s' not found in document." % body_name
+                    )
+                origin = getattr(body_obj, "Origin", None)
+                if origin is None:
+                    return _fail(
+                        "axis_reference body '%s' has no Origin." % body_name
+                    )
+                origin_features = getattr(origin, "OriginFeatures", None)
+                if not origin_features:
+                    return _fail(
+                        "axis_reference body '%s' Origin has no OriginFeatures." % body_name
+                    )
+                # Resolve by verified Name (not by positional index).
+                datum_axis = None
+                for feat in origin_features:
+                    if getattr(feat, "Name", None) == axis_name:
+                        datum_axis = feat
+                        break
+                if datum_axis is None:
+                    available = [getattr(f, "Name", "?") for f in origin_features]
+                    return _fail(
+                        "axis_reference Origin datum axis '%s' not found on "
+                        "body '%s'. Available: %s." % (axis_name, body_name, available)
+                    )
+                # The datum axis is a single-edge GeoFeature; subelement is Edge1.
+                datum_shape = getattr(datum_axis, "Shape", None)
+                if datum_shape is None:
+                    return _fail(
+                        "axis_reference Origin datum axis '%s' has no shape." % axis_name
+                    )
+                try:
+                    datum_edges = list(getattr(datum_shape, "Edges", []) or [])
+                except Exception:
+                    datum_edges = []
+                if len(datum_edges) < 1:
+                    return _fail(
+                        "axis_reference Origin datum axis '%s' has no edges." % axis_name
+                    )
+                axis_ref_object = datum_axis
+                axis_ref_subelement = "Edge1"
+            else:
+                # Standard object/subelement reference (e.g. 'Pad.Edge1').
+                ref_object_name = parts[0] if len(parts) == 2 else ".".join(parts[:-1])
+                ref_subelement = parts[-1]
+                ref_object_name = ref_object_name.strip()
+                ref_subelement = ref_subelement.strip()
+                if not ref_object_name or not ref_subelement:
+                    return _fail(
+                        "axis_reference '%s' must have both an object name and a subelement." % ref
+                    )
+                # Look up the referenced object in the document.
+                ref_object = doc.getObject(ref_object_name)
+                if ref_object is None:
+                    return _fail(
+                        "axis_reference object '%s' not found in document." % ref_object_name
+                    )
+                # Validate the subelement exists on the referenced object.
+                ref_shape = getattr(ref_object, "Shape", None)
+                if ref_shape is None:
+                    return _fail(
+                        "axis_reference object '%s' has no shape; "
+                        "cannot use as a pattern axis." % ref_object_name
+                    )
+                try:
+                    ref_edges = list(getattr(ref_shape, "Edges", []) or [])
+                except Exception:
+                    ref_edges = []
+                edge_names = ["Edge%d" % (i + 1) for i in range(len(ref_edges))]
+                if ref_subelement not in edge_names:
+                    return _fail(
+                        "axis_reference subelement '%s' not found on object "
+                        "'%s'. Available edges: %s." % (ref_subelement, ref_object_name, edge_names)
+                    )
+                axis_ref_object = ref_object
+                axis_ref_subelement = ref_subelement
             # Validate edge indices against the target's edge count and find an
             # edge parallel to the requested principal axis.
             try:
