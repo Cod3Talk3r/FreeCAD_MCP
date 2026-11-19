@@ -32,6 +32,7 @@ from freecad_mcp.integrations.taiga.benchmark import (
     resolve_artifact_path,
     validate_geometry,
 )
+from freecad_mcp.app.contracts import ApplicationError, BuildResult
 
 
 def _make_bridge_factory():
@@ -386,6 +387,156 @@ def test_run_method_a_scenario_reopen_failure(monkeypatch, tmp_path):
     )
 
     assert result.classification == CLASS_SAVE_REOPEN_FAILURE
+    assert result.save_reopen.reopened_in_fresh_process is True
+    assert result.save_reopen.reopen_shape_valid is False
+    assert result.save_reopen.reopen_matches_in_memory is False
+
+
+def test_validate_reopen_success_unwrapped_result(monkeypatch, tmp_path):
+    """Successful validate_reopen with unwrapped payload (no top-level 'ok' field)."""
+    workspace = str(tmp_path / "ws")
+
+    mock_workflow = mock.MagicMock(return_value=_make_workflow_result())
+    monkeypatch.setattr(
+        "freecad_mcp.integrations.taiga.benchmark_method_a.execute_workflow",
+        mock_workflow,
+    )
+
+    def fake_resolve(ws, doc_id):
+        p = Path(ws) / "benchmarks" / "run123" / f"{doc_id}.fcstd"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("dummy")
+        return p
+    monkeypatch.setattr(
+        "freecad_mcp.integrations.taiga.benchmark_method_a.resolve_artifact_path",
+        fake_resolve,
+    )
+
+    mock_collect = mock.MagicMock(return_value=_make_collect_state_result())
+    monkeypatch.setattr(
+        "freecad_mcp.integrations.taiga.benchmark_method_a.CadStateCollector.collect",
+        mock_collect,
+    )
+
+    # Unwrapped payload: real DirectBackend strips the envelope 'ok' field.
+    mock_backend = mock.MagicMock()
+    mock_backend.execute.return_value = BuildResult(
+        ok=True,
+        status="completed",
+        data={"all_passed": True, "object_count": 1},
+    )
+    monkeypatch.setattr(
+        "freecad_mcp.app.direct.DirectBackend",
+        lambda bridge: mock_backend,
+    )
+
+    result = run_method_a_scenario(
+        M20_4A_SCENARIOS["b1_box"], workspace=workspace,
+        bridge_factory=_make_bridge_factory(),
+    )
+
+    assert result.workflow_ok is True
+    assert result.classification == CLASS_GEOMETRY_SUCCESS
+    assert result.save_reopen.reopened_in_fresh_process is True
+    assert result.save_reopen.reopen_shape_valid is True
+    assert result.save_reopen.reopen_solid_count == 1
+    assert result.save_reopen.reopen_matches_in_memory is True
+    assert result.save_reopen.error is None
+
+
+def test_validate_reopen_explicit_failure_result(monkeypatch, tmp_path):
+    """validate_reopen returns ok=False (explicit failure result)."""
+    workspace = str(tmp_path / "ws")
+
+    mock_workflow = mock.MagicMock(return_value=_make_workflow_result())
+    monkeypatch.setattr(
+        "freecad_mcp.integrations.taiga.benchmark_method_a.execute_workflow",
+        mock_workflow,
+    )
+
+    def fake_resolve(ws, doc_id):
+        p = Path(ws) / "benchmarks" / "run123" / f"{doc_id}.fcstd"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("dummy")
+        return p
+    monkeypatch.setattr(
+        "freecad_mcp.integrations.taiga.benchmark_method_a.resolve_artifact_path",
+        fake_resolve,
+    )
+
+    mock_collect = mock.MagicMock(return_value=_make_collect_state_result())
+    monkeypatch.setattr(
+        "freecad_mcp.integrations.taiga.benchmark_method_a.CadStateCollector.collect",
+        mock_collect,
+    )
+
+    mock_backend = mock.MagicMock()
+    mock_backend.execute.return_value = BuildResult(
+        ok=False,
+        status="failed",
+        data={},
+        error=ApplicationError(message="reopen failed", error_type="Error"),
+    )
+    monkeypatch.setattr(
+        "freecad_mcp.app.direct.DirectBackend",
+        lambda bridge: mock_backend,
+    )
+
+    result = run_method_a_scenario(
+        M20_4A_SCENARIOS["b1_box"], workspace=workspace,
+        bridge_factory=_make_bridge_factory(),
+    )
+
+    assert result.workflow_ok is True
+    assert result.save_reopen.reopened_in_fresh_process is False
+    assert result.save_reopen.reopen_shape_valid is None
+    assert result.save_reopen.reopen_matches_in_memory is None
+    assert "reopen failed" in (result.save_reopen.error or "")
+
+
+def test_validate_reopen_malformed_incomplete_result(monkeypatch, tmp_path):
+    """validate_reopen returns ok=True but an empty/incomplete payload."""
+    workspace = str(tmp_path / "ws")
+
+    mock_workflow = mock.MagicMock(return_value=_make_workflow_result())
+    monkeypatch.setattr(
+        "freecad_mcp.integrations.taiga.benchmark_method_a.execute_workflow",
+        mock_workflow,
+    )
+
+    def fake_resolve(ws, doc_id):
+        p = Path(ws) / "benchmarks" / "run123" / f"{doc_id}.fcstd"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("dummy")
+        return p
+    monkeypatch.setattr(
+        "freecad_mcp.integrations.taiga.benchmark_method_a.resolve_artifact_path",
+        fake_resolve,
+    )
+
+    mock_collect = mock.MagicMock(return_value=_make_collect_state_result())
+    monkeypatch.setattr(
+        "freecad_mcp.integrations.taiga.benchmark_method_a.CadStateCollector.collect",
+        mock_collect,
+    )
+
+    mock_backend = mock.MagicMock()
+    mock_backend.execute.return_value = BuildResult(
+        ok=True,
+        status="completed",
+        data={},
+    )
+    monkeypatch.setattr(
+        "freecad_mcp.app.direct.DirectBackend",
+        lambda bridge: mock_backend,
+    )
+
+    result = run_method_a_scenario(
+        M20_4A_SCENARIOS["b1_box"], workspace=workspace,
+        bridge_factory=_make_bridge_factory(),
+    )
+
+    assert result.workflow_ok is True
     assert result.save_reopen.reopened_in_fresh_process is True
     assert result.save_reopen.reopen_shape_valid is False
     assert result.save_reopen.reopen_matches_in_memory is False

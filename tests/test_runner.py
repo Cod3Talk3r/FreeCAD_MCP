@@ -1318,6 +1318,51 @@ def test_op_validate_invalid_object_still_marked_invalid(
     assert any("not a Solid" in err for err in obj["errors"])
 
 
+def test_op_validate_part_design_doc_with_non_solid_objects_all_valid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A valid PartDesign document with non-solid helper objects is all_valid.
+
+    Non-shape helper objects (Origin, datum axes, Sketch with no Shape) must not
+    cause spurious all_valid=False failures.  Only shape-bearing objects whose
+    geometry is invalid should fail validation.
+    """
+    doc = _validate_doc(
+        "mydoc",
+        [
+            types.SimpleNamespace(Name="Body", TypeId="PartDesign::Body"),
+            types.SimpleNamespace(Name="Origin", TypeId="App::Origin"),
+            types.SimpleNamespace(Name="X_Axis", TypeId="App::Line"),
+            types.SimpleNamespace(
+                Name="SketchBase", TypeId="Sketcher::SketchObject", Shape=None
+            ),
+            types.SimpleNamespace(Name="Pad", TypeId="PartDesign::Pad", Shape=_validate_shape()),
+        ],
+    )
+    fc = _FakeFreeCad(doc=doc)
+    fc.ActiveDocument = None
+    monkeypatch.setitem(sys.modules, "FreeCAD", fc)
+    monkeypatch.setitem(sys.modules, "Part", types.ModuleType("Part"))
+
+    fcstd_path = tmp_path / "mydoc.fcstd"
+    fcstd_path.write_bytes(b"fake fcstd")
+
+    result = runner._op_validate({"document_id": "mydoc", "workspace": str(tmp_path)})
+
+    assert result["ok"] is True
+    assert result["result"]["all_valid"] is True
+    objects = result["result"]["objects"]
+    names = {o["name"]: o for o in objects}
+    # Non-shape helper objects are not invalid merely for lacking a Shape.
+    assert names["Body"]["valid"] is True
+    assert names["Origin"]["valid"] is True
+    assert names["X_Axis"]["valid"] is True
+    assert names["SketchBase"]["valid"] is True
+    # The shape-bearing Pad is a valid solid.
+    assert names["Pad"]["valid"] is True
+    assert names["Pad"]["shape_type"] == "Solid"
+    assert names["Pad"]["errors"] == []
+
 def test_tank_reports_corrupt_existing_document_without_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -15250,6 +15295,102 @@ def test_partdesign_polar_pattern_successful_x_axis(
     assert pattern.Shape is not None
     assert pattern.Shape.isValid() is True
 
+
+def test_partdesign_polar_pattern_lock_released_after_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lock must be released after a successful PolarPattern (no stale lock)."""
+    doc = _FakeDoc()
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "pplock", "workspace": str(tmp_path)})
+
+    box = _make_box_solid(doc, volume=8000.0)
+    body = _make_body_with(doc, box)
+
+    result = runner._op_partdesign_polar_pattern(
+        {
+            "document_id": "pplock",
+            "workspace": str(tmp_path),
+            "object_name": "Box1",
+            "axis": "Z_Axis",
+            "angle": 90.0,
+            "occurrences": 3,
+        }
+    )
+    assert result["ok"] is True
+    assert result["op"] == "partdesign_polar_pattern"
+    assert not (tmp_path / "pplock.lock").exists(), "lock must be released after successful PolarPattern"
+
+
+def test_partdesign_polar_pattern_lock_released_after_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lock must be released after a failed PolarPattern (no stale lock)."""
+    doc = _FakeDoc()
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "pplock2", "workspace": str(tmp_path)})
+
+    _make_box_solid(doc, volume=8000.0)
+    doc.addObject("PartDesign::Body", "Body")
+
+    result = runner._op_partdesign_polar_pattern(
+        {
+            "document_id": "pplock2",
+            "workspace": str(tmp_path),
+            "object_name": "Box1",
+            "axis": "INVALID",
+            "angle": 90.0,
+            "occurrences": 3,
+        }
+    )
+    assert result["ok"] is False
+    assert result["op"] == "partdesign_polar_pattern"
+    assert not (tmp_path / "pplock2.lock").exists(), "lock must be released after failed PolarPattern"
+
+
+def test_partdesign_polar_pattern_subsequent_operation_acquires_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A subsequent operation must acquire the same document lock after PolarPattern."""
+    doc = _FakeDoc()
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "pplock3", "workspace": str(tmp_path)})
+
+    box = _make_box_solid(doc, volume=8000.0)
+    body = _make_body_with(doc, box)
+
+    # First operation: PolarPattern succeeds and releases the lock.
+    result1 = runner._op_partdesign_polar_pattern(
+        {
+            "document_id": "pplock3",
+            "workspace": str(tmp_path),
+            "object_name": "Box1",
+            "axis": "Z_Axis",
+            "angle": 90.0,
+            "occurrences": 3,
+        }
+    )
+    assert result1["ok"] is True
+    assert not (tmp_path / "pplock3.lock").exists(), "lock must be released after PolarPattern"
+
+    # Second operation immediately after: must acquire the lock cleanly.
+    result2 = runner._op_create_box(
+        {
+            "document_id": "pplock3",
+            "workspace": str(tmp_path),
+            "object_name": "Box2",
+            "length": 10.0,
+            "width": 10.0,
+            "height": 10.0,
+        }
+    )
+    assert result2["ok"] is True
+    assert result2["op"] == "create_box"
+    assert not (tmp_path / "pplock3.lock").exists(), "lock must be released after create_box"
+
+    # Both objects must exist in the document.
+    assert doc.getObject("PolarPattern") is not None
+    assert doc.getObject("Box2") is not None
 
 def test_partdesign_polar_pattern_successful_y_axis(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

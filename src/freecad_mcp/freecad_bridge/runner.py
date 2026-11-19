@@ -807,8 +807,12 @@ def _op_validate(params: dict[str, Any]) -> dict[str, Any]:
                     obj_result["errors"].append(f"could not read shape type: {e}")
                     obj_result["valid"] = False
             else:
-                obj_result["errors"].append("no Shape attribute")
-                obj_result["valid"] = False
+                # Objects without a Shape (e.g. Origin, datum axes/planes,
+                # containers) have no geometry to validate; lacking a Shape is
+                # not itself invalid.  Keep valid=True so legitimate PartDesign
+                # documents (which always carry such helper objects) don't
+                # suffer spurious all_valid=False failures.
+                pass
             results.append(obj_result)
         all_valid = all(r["valid"] for r in results)
     except Exception as exc:
@@ -12216,7 +12220,6 @@ def _op_partdesign_polar_pattern(params: dict[str, Any]) -> dict[str, Any]:
             except Exception as exc:
                 message += f" Rollback failed: {exc}"
             transaction_open = False
-        ws_mod.release_lock(lock_path, pid)
         return {"ok": False, "op": "partdesign_polar_pattern", "error": message}
 
     try:
@@ -12566,7 +12569,7 @@ def _op_partdesign_polar_pattern(params: dict[str, Any]) -> dict[str, Any]:
         ws_mod.write_meta(wks.meta_path(normalized), meta)
     except Exception as exc:
         return _fail(f"FreeCAD error: {exc}")
-
+    finally:
         ws_mod.release_lock(lock_path, pid)
     return {
         "ok": True,

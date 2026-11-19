@@ -500,7 +500,7 @@ def run_method_a_scenario(
             result = DirectBackend(bridge).execute(BuildRequest("validate_reopen", params, validate_reopen_timeout))
             reopen_duration = time.monotonic() - t0
             payload = result.data or {}
-            if result.ok and payload.get("ok"):
+            if result.ok:
                 save_reopen.reopened_in_fresh_process = True
                 save_reopen.reopen_shape_valid = bool(payload.get("all_passed", False))
                 save_reopen.reopen_solid_count = payload.get("object_count")
