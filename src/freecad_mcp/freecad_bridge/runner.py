@@ -12359,6 +12359,7 @@ def _op_partdesign_polar_pattern(params: dict[str, Any]) -> dict[str, Any]:
                     )
                 axis_ref_object = ref_object
                 axis_ref_subelement = ref_subelement
+        else:
             # Validate edge indices against the target's edge count and find an
             # edge parallel to the requested principal axis.
             try:

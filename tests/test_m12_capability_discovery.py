@@ -20,12 +20,16 @@ from freecad_mcp.freecad_bridge.runner import OPERATIONS, handle_request
 from freecad_mcp.server import create_server
 
 #: Diagnostic / non-operation tools that have no entry in runner.OPERATIONS.
+#: Taiga-S1 tools run on the Taiga execution path (NativeWorkerEnv / Worker),
+#: not via runner.OPERATIONS handlers, so they intentionally map to no operation.
 NON_OP_TOOLS = {
     "server_info",
     "freecad_status",
     "taiga_status",
     "taiga_score_actions",
     "taiga_build",
+    "taiga_episode",
+    "taiga_benchmark",
     "describe_workflow_capabilities",
     "get_model_state",
     "run_workflow",
@@ -38,6 +42,7 @@ OP_WITHOUT_TOOL = {
     "get_version",   # covered by freecad_status
     "validate",      # exposed as validate_document tool (aliased name)
     "delete_object", # operation exists; MCP tool not yet wired (M12 documentation gap)
+    "collect_cad_state",  # internal child-process CAD-state op, not a standalone tool
 }
 
 #: MCP tool names that map to an operation under a different name.
