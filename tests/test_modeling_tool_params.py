@@ -141,7 +141,7 @@ MODELING_PARAMS_CASES: tuple[tuple[Any, dict[str, Any]], ...] = (
     ),
     (
         modeling.PartDesignPolarPatternParams,
-        {"document_id": "doc", "object_name": "Box", "axis": "Z_Axis", "angle": 360.0, "occurrences": 4},
+        {"document_id": "doc", "object_name": "Box", "axis": "Z_Axis", "angle": 360.0, "occurrences": 4, "axis_reference": "Pad.Edge1"},
     ),
     (
         modeling.PartDesignMirroredParams,

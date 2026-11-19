@@ -63,6 +63,7 @@ output/
 *.3mf
 *.dxf
 *.dwg
+b3_box_hole*/
 
 # --- Temporary / scratch ---
 *.tmp
@@ -73,3 +74,6 @@ scratch/
 # --- Agents ---
 kilo.json
 .kilo/
+
+
+probe_*.py

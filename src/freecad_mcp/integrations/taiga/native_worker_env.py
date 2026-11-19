@@ -26,15 +26,23 @@ imported only inside the torch child interpreter (``taiga_python`` running
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
-__all__ = ["NativeWorkerEnv", "WorkerError", "PROTOCOL_PREFIX"]
+__all__ = [
+    "NativeWorkerEnv",
+    "WorkerError",
+    "WorkerProtocolError",
+    "WorkerTimeoutError",
+    "PROTOCOL_PREFIX",
+]
 
 #: Marker that prefixes every worker response line on stdout (matches
 #: ``freecad_s1.runtime.fcenv.PROTOCOL_PREFIX``).
@@ -43,9 +51,37 @@ PROTOCOL_PREFIX = "@@S1 "
 #: Seconds to wait for a graceful ``quit`` before killing the worker.
 _CLOSE_TIMEOUT = 10.0
 
+#: Chunk size for the stdout reader thread.
+_READ_CHUNK = 65536
+
+#: Upper bound on a single undelimited response; larger pushes are a protocol
+#: violation rather than normal progress noise.
+_MAX_RESPONSE_CHARS = 8 * 1024 * 1024
+
 
 class WorkerError(RuntimeError):
     """Raised when the native FreeCAD worker reports a failure or exits."""
+
+
+class WorkerTimeoutError(WorkerError):
+    """Raised when no complete worker response arrives within the timeout."""
+
+
+class WorkerProtocolError(WorkerError):
+    """Raised when stdout framing cannot be parsed as a worker response."""
+
+
+def _partial_prefix_len(text: str) -> int:
+    """Length of the longest suffix of ``text`` that starts a protocol prefix.
+
+    Used to keep a fragment such as ``"@@S"`` when the rest of the prefix has
+    not arrived yet, so noise can be discarded without losing a response.
+    """
+    limit = min(len(text), len(PROTOCOL_PREFIX) - 1)
+    for size in range(limit, 0, -1):
+        if PROTOCOL_PREFIX.startswith(text[-size:]):
+            return size
+    return 0
 
 
 class NativeWorkerEnv:
@@ -113,11 +149,124 @@ class NativeWorkerEnv:
             errors="replace",
         )
         self._closed = False
+        self._closing = False
         self._lock = threading.Lock()
+
+        # Receive side: a daemon reader thread drains stdout into a persistent
+        # text buffer so that recv() can enforce a timeout without relying on
+        # selectable (POSIX-only) pipes.  FreeCAD's own progress output goes to
+        # the same pipe, so framing is resolved here, not by the reader.
+        self._recv_cond = threading.Condition()
+        self._recv_buffer = ""
+        self._recv_error: WorkerError | None = None
+        self._reader = threading.Thread(
+            target=self._reader_main,
+            name="NativeWorkerEnv-stdout",
+            daemon=True,
+        )
+        self._reader.start()
 
     # ------------------------------------------------------------------
     # Low-level send/recv/call (mirrors FreeCADEnv)
     # ------------------------------------------------------------------
+
+    def _reader_main(self) -> None:
+        """Drain worker stdout into ``_recv_buffer`` until EOF.
+
+        Reads raw bytes through the pipe's binary buffer so that partial lines
+        arrive immediately on Windows as well; decoding is incremental so a
+        response split across reads is reassembled byte-exactly.
+        """
+        stream = self._proc.stdout
+        if stream is None:
+            with self._recv_cond:
+                self._recv_error = WorkerError("Worker stdout is not available.")
+                self._recv_cond.notify_all()
+            return
+        raw: Any = getattr(stream, "buffer", None) or stream
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        try:
+            while True:
+                read1 = getattr(raw, "read1", None)
+                chunk = read1(_READ_CHUNK) if read1 is not None else raw.read(1)
+                if not chunk:
+                    break
+                if not isinstance(chunk, (bytes, str)):
+                    break
+                text = decoder.decode(chunk) if isinstance(chunk, bytes) else chunk
+                if text:
+                    with self._recv_cond:
+                        self._recv_buffer += text
+                        self._recv_cond.notify_all()
+        except (OSError, ValueError):
+            pass
+        finally:
+            tail = ""
+            try:
+                tail = decoder.decode(b"", True)
+            except (UnicodeDecodeError, ValueError):
+                tail = ""
+            with self._recv_cond:
+                if tail:
+                    self._recv_buffer += tail
+                if self._recv_error is None and not self._closing:
+                    code = self._proc.poll()
+                    pending = bool(self._recv_buffer)
+                    self._recv_error = WorkerError(
+                        f"FreeCAD worker exited (code {code})"
+                        + (" with a partial response pending" if pending else "")
+                    )
+                self._recv_cond.notify_all()
+
+    @staticmethod
+    def _parse_response(payload: str) -> dict:
+        """Parse one response payload; raise structured errors on failure."""
+        try:
+            resp = json.loads(payload)
+        except ValueError as exc:
+            raise WorkerProtocolError(
+                f"Worker returned malformed JSON: {exc}"
+            ) from exc
+        if not isinstance(resp, dict):
+            raise WorkerProtocolError(
+                f"Worker response is not a JSON object: {type(resp).__name__}"
+            )
+        if not resp.get("ok"):
+            raise WorkerError(str(resp.get("error", "unknown worker error")))
+        return resp
+
+    def _pop_response_locked(self) -> dict | None:
+        """Extract one response from the buffer, or ``None`` if incomplete.
+
+        The prefix may appear anywhere in the buffered text: FreeCAD's
+        recompute progress can leave an unterminated fragment such as
+        ``"\\t\\t\\t\\t\\t\\t"`` on the line where a response is appended.  Text
+        before the prefix is noise and is discarded; text after it is parsed
+        only once the terminating newline written by the worker is present.
+        """
+        buf = self._recv_buffer
+        if not buf:
+            return None
+        idx = buf.find(PROTOCOL_PREFIX)
+        if idx < 0:
+            keep = _partial_prefix_len(buf)
+            self._recv_buffer = buf[len(buf) - keep:] if keep else ""
+            return None
+        start = idx + len(PROTOCOL_PREFIX)
+        end = buf.find("\n", start)
+        if end < 0:
+            pending = buf[idx:]
+            if len(pending) > _MAX_RESPONSE_CHARS:
+                self._recv_buffer = ""
+                raise WorkerProtocolError(
+                    "Worker response exceeded "
+                    f"{_MAX_RESPONSE_CHARS} characters without a newline"
+                )
+            self._recv_buffer = pending
+            return None
+        payload = buf[start:end]
+        self._recv_buffer = buf[end + 1:]
+        return self._parse_response(payload)
 
     def send(self, req: dict) -> None:
         """Write one JSON request line to the worker's stdin."""
@@ -129,32 +278,38 @@ class NativeWorkerEnv:
         self._proc.stdin.flush()
 
     def recv(self) -> dict:
-        """Read the next ``@@S1``-prefixed response line from stdout.
+        """Read the next ``@@S1``-prefixed response from stdout.
 
-        FreeCAD prints recompute progress and other noise to stdout; we scan
-        lines until we find the protocol prefix, ignoring non-protocol noise.
+        FreeCAD prints recompute progress and other noise to stdout, sometimes
+        without a trailing newline, so the protocol prefix is located anywhere
+        in the buffered stream rather than only at a line start.  Waiting is
+        bounded by the configured timeout; on expiry the worker is terminated
+        and :class:`WorkerTimeoutError` is raised.
         """
         if self._proc.stdout is None:
             raise WorkerError("Worker stdout is not available.")
-        while True:
-            line = self._proc.stdout.readline()
-            if not line:
-                code = self._proc.poll()
-                raise WorkerError(
-                    f"FreeCAD worker exited (code {code})"
-                )
-            if line.startswith(PROTOCOL_PREFIX):
-                try:
-                    resp = json.loads(line[len(PROTOCOL_PREFIX):])
-                except ValueError as exc:
-                    raise WorkerError(
-                        f"Worker returned malformed JSON: {exc}"
-                    ) from exc
-                if not resp.get("ok"):
-                    raise WorkerError(
-                        str(resp.get("error", "unknown worker error"))
-                    )
-                return resp
+        deadline = time.monotonic() + self._timeout
+        with self._recv_cond:
+            while True:
+                resp = self._pop_response_locked()
+                if resp is not None:
+                    return resp
+                if self._recv_error is not None:
+                    raise self._recv_error
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    pending = bool(self._recv_buffer)
+                    code = self._proc.poll()
+                    break
+                self._recv_cond.wait(remaining)
+        # Timeout: never leave the worker or its reader thread running.
+        self._terminate()
+        if code is not None:
+            raise WorkerError(f"FreeCAD worker exited (code {code})")
+        raise WorkerTimeoutError(
+            f"Timed out after {self._timeout:g}s waiting for a worker response"
+            + (" (a partial @@S1 response is pending)" if pending else "")
+        )
 
     def call(self, req: dict) -> dict:
         """Send one request and return the response."""
@@ -205,25 +360,68 @@ class NativeWorkerEnv:
     # Lifecycle
     # ------------------------------------------------------------------
 
+    def _join_reader(self) -> None:
+        """Join the stdout reader thread, bounded so close never hangs."""
+        reader = self._reader
+        if reader is None or reader is threading.current_thread():
+            return
+        if reader.is_alive():
+            reader.join(timeout=_CLOSE_TIMEOUT)
+
+    def _close_streams(self) -> None:
+        """Close the worker pipes quietly (reader thread already finished)."""
+        for stream in (self._proc.stdin, self._proc.stdout):
+            try:
+                if stream is not None and not stream.closed:
+                    stream.close()
+            except (OSError, ValueError):
+                pass
+
+    def _terminate(self) -> None:
+        """Kill the worker and release its pipes and reader thread."""
+        self._closing = True
+        self._closed = True
+        proc = self._proc
+        try:
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=_CLOSE_TIMEOUT)
+        except Exception:
+            pass
+        self._join_reader()
+        self._close_streams()
+
     def close(self) -> None:
         """Send ``quit`` and wait, then kill if it does not exit in time."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-        if self._proc.poll() is not None:
-            return
+            self._closing = True
         try:
-            if self._proc.stdin is not None and not self._proc.stdin.closed:
-                self._proc.stdin.write(json.dumps({"op": "quit"}) + "\n")
-                self._proc.stdin.flush()
-            self._proc.wait(timeout=_CLOSE_TIMEOUT)
-        except Exception:
-            self._proc.kill()
-            try:
-                self._proc.wait(timeout=_CLOSE_TIMEOUT)
-            except Exception:
-                pass
+            if self._proc.poll() is None:
+                try:
+                    if self._proc.stdin is not None and not self._proc.stdin.closed:
+                        self._proc.stdin.write(json.dumps({"op": "quit"}) + "\n")
+                        self._proc.stdin.flush()
+                    self._proc.wait(timeout=_CLOSE_TIMEOUT)
+                except Exception:
+                    self._proc.kill()
+                    try:
+                        self._proc.wait(timeout=_CLOSE_TIMEOUT)
+                    except Exception:
+                        pass
+        finally:
+            self._join_reader()
+            self._close_streams()
 
     def __enter__(self) -> "NativeWorkerEnv":
         return self

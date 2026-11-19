@@ -15252,6 +15252,159 @@ def test_handle_request_dispatches_partdesign_linear_pattern(
     assert pattern.Occurrences == 4
 
 
+def test_partdesign_polar_pattern_explicit_axis_reference_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PolarPattern with explicit axis_reference uses referenced object's subelement as axis."""
+    doc = _FakeDoc()
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
+
+    # Target: a pocket (hole) to pattern; referenced axis: an edge of the base pad.
+    pad = _make_box_solid(doc, name="Pad", volume=33929.2)
+    pocket = _make_box_solid(doc, name="Pocket", volume=100.0)
+    body = _make_body_with(doc, pad, pocket)
+
+    result = runner._op_partdesign_polar_pattern(
+        {
+            "document_id": "edit",
+            "workspace": str(tmp_path),
+            "object_name": "Pocket",
+            "axis": "Z_Axis",
+            "angle": 360.0,
+            "occurrences": 6,
+            "axis_reference": "Pad.Edge1",
+        }
+    )
+
+    assert result["ok"] is True
+    assert result["op"] == "partdesign_polar_pattern"
+    assert result["result"]["object_name"] == "Pocket"
+    assert result["result"]["axis"] == "Z_Axis"
+    assert result["result"]["axis_reference"] == "Pad.Edge1"
+    assert result["result"]["axis_edge_index"] == 0
+    assert result["result"]["angle"] == 360.0
+    assert result["result"]["occurrences"] == 6
+
+    pattern = doc.objects["PolarPattern"]
+    assert pattern.BaseFeature == pocket
+    assert pattern.Axis == (pad, ["Edge1"])
+    assert pattern.Originals == [pocket]
+
+
+def test_partdesign_polar_pattern_explicit_axis_reference_invalid_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """axis_reference without a dot separator is rejected."""
+    doc = _FakeDoc()
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
+
+    _make_box_solid(doc, volume=8000.0)
+    doc.addObject("PartDesign::Body", "Body")
+
+    result = runner._op_partdesign_polar_pattern(
+        {
+            "document_id": "edit",
+            "workspace": str(tmp_path),
+            "object_name": "Box1",
+            "axis": "X_Axis",
+            "angle": 90.0,
+            "occurrences": 3,
+            "axis_reference": "NoDot",
+        }
+    )
+
+    assert result["ok"] is False
+    assert result["op"] == "partdesign_polar_pattern"
+    assert "axis_reference" in result["error"].lower()
+
+
+def test_partdesign_polar_pattern_explicit_axis_reference_object_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """axis_reference to a nonexistent object is rejected with no fallback."""
+    doc = _FakeDoc()
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
+
+    _make_box_solid(doc, volume=8000.0)
+    doc.addObject("PartDesign::Body", "Body")
+
+    result = runner._op_partdesign_polar_pattern(
+        {
+            "document_id": "edit",
+            "workspace": str(tmp_path),
+            "object_name": "Box1",
+            "axis": "X_Axis",
+            "angle": 90.0,
+            "occurrences": 3,
+            "axis_reference": "NoSuchObject.Edge1",
+        }
+    )
+
+    assert result["ok"] is False
+    assert result["op"] == "partdesign_polar_pattern"
+    assert "not found" in result["error"].lower()
+
+
+def test_partdesign_polar_pattern_explicit_axis_reference_subelement_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """axis_reference to a nonexistent subelement is rejected with no fallback."""
+    doc = _FakeDoc()
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
+
+    pad = _make_box_solid(doc, name="Pad", volume=8000.0)
+    _make_body_with(doc, pad)
+
+    result = runner._op_partdesign_polar_pattern(
+        {
+            "document_id": "edit",
+            "workspace": str(tmp_path),
+            "object_name": "Pad",
+            "axis": "X_Axis",
+            "angle": 90.0,
+            "occurrences": 3,
+            "axis_reference": "Pad.Edge999",
+        }
+    )
+
+    assert result["ok"] is False
+    assert result["op"] == "partdesign_polar_pattern"
+    assert "edge999" in result["error"].lower() or "not found" in result["error"].lower()
+
+
+def test_partdesign_polar_pattern_explicit_axis_reference_no_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Invalid axis_reference does not silently fall back to target feature's edge."""
+    doc = _FakeDoc()
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
+
+    _make_box_solid(doc, volume=8000.0)
+    doc.addObject("PartDesign::Body", "Body")
+
+    result = runner._op_partdesign_polar_pattern(
+        {
+            "document_id": "edit",
+            "workspace": str(tmp_path),
+            "object_name": "Box1",
+            "axis": "X_Axis",
+            "angle": 90.0,
+            "occurrences": 3,
+            "axis_reference": "Missing.Edge1",
+        }
+    )
+
+    assert result["ok"] is False
+    assert result["op"] == "partdesign_polar_pattern"
+    assert "not found" in result["error"].lower()
+    # No PolarPattern should have been created.
+    assert doc.getObject("PolarPattern") is None
+
 def test_partdesign_polar_pattern_successful_x_axis(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -15391,6 +15544,7 @@ def test_partdesign_polar_pattern_subsequent_operation_acquires_lock(
     # Both objects must exist in the document.
     assert doc.getObject("PolarPattern") is not None
     assert doc.getObject("Box2") is not None
+
 
 def test_partdesign_polar_pattern_successful_y_axis(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -263,6 +263,9 @@ def test_taiga_preserves_absent_and_empty_payload(payload: object) -> None:
     ("partdesign_polar_pattern", {"object_name": "O", "axis": "X_Axis", "angle": 361.0}, "angle must be at most 360"),
     ("partdesign_polar_pattern", {"object_name": "O", "axis": "X_Axis", "angle": 90.0, "occurrences": 1}, "greater than or equal to 2"),
     ("partdesign_polar_pattern", {"object_name": "O", "axis": "X_Axis", "angle": 90.0, "occurrences": True}, "boolean values are not accepted"),
+    ("partdesign_polar_pattern", {"object_name": "O", "axis": "X_Axis", "angle": 90.0, "occurrences": 3, "axis_reference": "InvalidFormat"}, "axis_reference must be in"),
+    ("partdesign_polar_pattern", {"object_name": "O", "axis": "X_Axis", "angle": 90.0, "occurrences": 3, "axis_reference": ".Edge1"}, "axis_reference must have both"),
+    ("partdesign_polar_pattern", {"object_name": "O", "axis": "X_Axis", "angle": 90.0, "occurrences": 3, "axis_reference": "Pad."}, "axis_reference must have both"),
     ("partdesign_mirrored", {"object_name": ""}, "object_name must not be empty"),
     ("partdesign_mirrored", {"object_name": "O", "plane": "INVALID"}, "plane must be one of"),
     ("partdesign_thickness", {"object_name": ""}, "object_name must not be empty"),
@@ -282,6 +285,21 @@ def test_direct_rejects_invalid_requests_before_execution(operation: str, params
     with pytest.raises(ValueError, match=message):
         DirectBackend(executor).execute(BuildRequest(operation, params))
     executor.run.assert_not_called()
+
+
+@pytest.mark.parametrize("params", [
+    {"document_id": "doc", "object_name": "Box", "axis": "INVALID", "angle": 90.0, "occurrences": 3, "axis_reference": "Pad.Edge1"},
+    {"document_id": "doc", "object_name": "Box", "axis": "X_Axis", "angle": 90.0, "occurrences": 3, "axis_reference": "Pad.Edge1"},
+    {"document_id": "doc", "object_name": "Box", "axis": "Z_Axis", "angle": 360.0, "occurrences": 6, "axis_reference": "Body.Origin.Z_Axis"},
+])
+def test_direct_accepts_axis_reference(params: dict) -> None:
+    """axis_reference takes precedence over axis; invalid axis is allowed when axis_reference is provided."""
+    executor = Mock()
+    # Return a valid dict result so DirectBackend.execute succeeds past validation.
+    executor.run.return_value = {"ok": True, "result": {"object_name": "Box"}}
+    result = DirectBackend(executor).execute(BuildRequest("partdesign_polar_pattern", params))
+    assert result.ok is True
+    executor.run.assert_called_once()
 
 
 def test_taiga_rejects_other_operations_without_calling_runtime() -> None:

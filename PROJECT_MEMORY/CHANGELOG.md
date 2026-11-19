@@ -2,6 +2,35 @@
 
 ## Current task
 
+- **M20 Phase 4B — native Taiga benchmarks finalized, all five scenarios
+  `geometry_success`** (2026-11-18; documentation plus the previously recorded
+  `NativeWorkerEnv` runtime fix):
+  - **B3 `model_failure` retracted.** The old diagnostic harness built the Goal
+    without the worker-provided `target`. On the identical post-`Pad` state the
+    real Goal scores `Select:Face+Z` 0.999998 vs `Std_Undo` 0.000002; without
+    `target` the same state scores `Std_Undo` 0.573618. The in-pipeline blocker
+    was stdout framing, not policy. MCP rerun: `geometry_success`, 17/40 steps
+    (expert 17), IoU 1.0, agreement 1.0, deviations 0, analytic volume
+    `19214.6018 mm³`.
+  - **B4 `runtime_failure` superseded.** The 300 s timeout had the same framing
+    cause. MCP rerun: `geometry_success`, 18/42 steps (expert 18), IoU 1.0,
+    agreement 1.0, deviations 0, volume `31893.44861924358 mm³` (0.000 % error),
+    bbox `[60, 60, 12]`, save/reopen in a fresh process. Validator raw output
+    `reopen_solid_count=14`, `reopen_volume_mm3=null` preserved; in-memory solid
+    count is 1.
+  - **`NativeWorkerEnv` fix recorded**: buffered framing-tolerant stdout reader
+    (prefix located anywhere, trailing bytes preserved), enforced receive timeout
+    with structured `WorkerTimeoutError`/`WorkerProtocolError`, deterministic
+    worker/reader cleanup. Focused tests: 17 passed (`test_taiga_native_worker_env.py`),
+    combined runs 47 and 57 passed, pyright 0 errors, `git diff --check` clean.
+  - B5 initial misclassification (expected-volume constant using h=8,
+    `9565.66` instead of `12000 − 4·(4−π)·10 = 11965.663706`) remains recorded;
+    fresh-process inspection confirmed correct geometry.
+  - Totals: **5/5 geometry successes**. Method A/B comparison remains
+    **unmeasured**: no Method A run exists on the B1–B5 goals and no
+    completion-time or operation-count data is available.
+  - Record: `docs/m20-phase4b-results.md`; roadmap M20 status and project state
+    updated.
 - **M18 Phase 1 — Model Tree & Lifecycle GUI implemented and hardened** (working tree, not committed):
   - Backend: `get_document_hierarchy` operation in `runner.py` + MCP tool in `modeling.py` with `HierarchyNode`/`DocumentHierarchy`/`GetDocumentHierarchyParams` schemas exposing ownership hierarchy (Body.Group, Assembly.Group, JointGroup.Group) separately from InList/OutList dependencies.
   - GUI: Hierarchical model tree in `Mod/freecad_mcp_gui/panel.py` with dependency inspector, bidirectional 3D view ↔ tree selection sync via `FreeCADGui.Selection.addObserver`/`removeObserver`, context menu (Delete, Reorder Body features, Set Tip), tree-state preservation across refreshes; 35 `_objects_list.clear()` calls replaced with `_on_refresh_tree()`.
