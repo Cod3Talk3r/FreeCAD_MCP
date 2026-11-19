@@ -8605,3 +8605,223 @@ print('M17_ASSEMBLY_REOPEN_OK')
     assert inspected["grounded_joint_count"] == 1
     joint_types = {j["joint_type"] for j in inspected["joints"]}
     assert joint_types == {"Fixed", "Revolute"}
+
+
+# ---------------------------------------------------------------------------
+# M20 Phase 4C Method A opt-in integration tests
+# ---------------------------------------------------------------------------
+
+
+@requires_freecad
+def test_real_freecad_create_cylinder_geometry(tmp_path: Path) -> None:
+    """create_cylinder produces a valid solid with correct volume and bbox.
+
+    Covers B2 (standalone Part::Cylinder, no Body).  Verified against the
+    production _op_create_cylinder handler.
+    """
+    bridge = FreeCadBridge.from_settings(_settings())
+    workspace = for_target(tmp_path, "windows" if str(_DISCOVERED).lower().endswith(".exe") else "native")
+    params = {"document_id": "m4a_cyl", "workspace": workspace}
+
+    bridge.run("create_document", params)
+    result = bridge.run(
+        "create_cylinder",
+        {**params, "object_name": "Cyl1", "radius": 20.0, "height": 15.0, "x": 0.0, "y": 0.0, "z": 0.0},
+    )
+    assert result["object_name"] == "Cyl1"
+
+    info = bridge.run(
+        "inspect_object",
+        {**params, "object_name": "Cyl1"},
+    )["info"]
+    assert info["type"] == "Part::Cylinder"
+    assert info["shape_type"] == "Solid"
+    assert info["shape_valid"] is True
+    assert info["volume"] == pytest.approx(math.pi * 20.0**2 * 15.0, rel=1e-6)
+    assert info["Radius"] == pytest.approx(20.0)
+    assert info["Height"] == pytest.approx(15.0)
+
+
+@requires_freecad
+def test_real_freecad_collect_cad_state_standalone_primitives(tmp_path: Path) -> None:
+    """collect_cad_state reports measured geometry for standalone Part primitives.
+
+    Covers B1 (Part::Box) and B2 (Part::Cylinder) via the no-Body fallback
+    path: when no PartDesign::Body exists, the single solid-bearing object's
+    Shape is used.
+    """
+    bridge = FreeCadBridge.from_settings(_settings())
+    workspace = for_target(tmp_path, "windows" if str(_DISCOVERED).lower().endswith(".exe") else "native")
+
+    # Standalone box (B1).
+    params_box = {"document_id": "m4a_box_state", "workspace": workspace}
+    bridge.run("create_document", params_box)
+    bridge.run("create_box", {**params_box, "object_name": "Box1", "length": 40.0, "width": 30.0, "height": 8.0})
+    ccs_box = bridge.run("collect_cad_state", params_box)
+    shape_box = ccs_box["shape"]
+    assert ccs_box["has_body"] is False
+    assert ccs_box["shape_source"] == "Box1"
+    assert shape_box["valid"] is True
+    assert shape_box["volume"] == pytest.approx(9600.0, rel=1e-6)
+    assert shape_box["bbox"] == pytest.approx([40.0, 30.0, 8.0], abs=0.1)
+    assert shape_box["n_solids"] == 1
+
+    # Standalone cylinder (B2).
+    params_cyl = {"document_id": "m4a_cyl_state", "workspace": workspace}
+    bridge.run("create_document", params_cyl)
+    bridge.run("create_cylinder", {**params_cyl, "object_name": "Cyl1", "radius": 20.0, "height": 15.0})
+    ccs_cyl = bridge.run("collect_cad_state", params_cyl)
+    shape_cyl = ccs_cyl["shape"]
+    assert ccs_cyl["has_body"] is False
+    assert ccs_cyl["shape_source"] == "Cyl1"
+    assert shape_cyl["valid"] is True
+    assert shape_cyl["volume"] == pytest.approx(math.pi * 20.0**2 * 15.0, rel=1e-6)
+    assert shape_cyl["bbox"] == pytest.approx([40.0, 40.0, 15.0], abs=0.1)
+    assert shape_cyl["n_solids"] == 1
+
+
+@requires_freecad
+def test_real_freecad_collect_cad_state_body_tip(tmp_path: Path) -> None:
+    """collect_cad_state reports measured geometry from Body.Tip.Shape.
+
+    Covers B3/B4/B5 (PartDesign Body -> Tip shape).  When exactly one Body
+    exists, the shape is Body.Tip.Shape.
+    """
+    bridge = FreeCadBridge.from_settings(_settings())
+    workspace = for_target(tmp_path, "windows" if str(_DISCOVERED).lower().endswith(".exe") else "native")
+    params = {"document_id": "m4a_body_tip", "workspace": workspace}
+
+    bridge.run("create_document", params)
+    bridge.run("create_body", {**params, "body_name": "Body"})
+    bridge.run("create_sketch", {**params, "sketch_name": "Sketch1"})
+    bridge.run("sketch_add_rectangle", {**params, "sketch_name": "Sketch1", "x": 0.0, "y": 0.0, "width": 40.0, "height": 30.0})
+    bridge.run("sketch_pad", {**params, "sketch_name": "Sketch1", "length": 10.0})
+
+    ccs = bridge.run("collect_cad_state", params)
+    shape = ccs["shape"]
+    assert ccs["has_body"] is True
+    assert ccs["shape_source"] == "Pad"
+    assert shape["valid"] is True
+    assert shape["volume"] == pytest.approx(12000.0, rel=1e-6)
+    assert shape["bbox"] == pytest.approx([40.0, 30.0, 10.0], abs=0.1)
+    assert shape["n_solids"] == 1
+
+
+@requires_freecad
+def test_real_freecad_b3_box_hole_geometry(tmp_path: Path) -> None:
+    """B3: Body -> Sketch -> Pad -> Sketch -> Pocket through-hole geometry.
+
+    Base rectangle centered at the origin: x=-25, y=-20, width=50, height=40.
+    Hole circle at (10, 0) with radius 5, matching the original Method B B3
+    target.  Pocket cuts +Z (reversed=True) from the sketch plane at Z=0
+    through the pad to Z=10, producing a through-hole.
+
+    Volume: 50*40*10 - pi*5^2*10 = 19214.60 mm3.  Bbox: (50, 40, 10).
+    """
+    bridge = FreeCadBridge.from_settings(_settings())
+    workspace = for_target(tmp_path, "windows" if str(_DISCOVERED).lower().endswith(".exe") else "native")
+    params = {"document_id": "m4a_b3", "workspace": workspace}
+
+    bridge.run("create_document", params)
+    bridge.run("create_body", {**params, "body_name": "Body"})
+    bridge.run("create_sketch", {**params, "sketch_name": "SketchBase"})
+    bridge.run(
+        "sketch_add_rectangle",
+        {**params, "sketch_name": "SketchBase", "x": -25.0, "y": -20.0, "width": 50.0, "height": 40.0},
+    )
+    bridge.run("sketch_pad", {**params, "sketch_name": "SketchBase", "length": 10.0, "reversed": False})
+    bridge.run("create_sketch", {**params, "sketch_name": "SketchHole"})
+    bridge.run(
+        "sketch_add_circle",
+        {**params, "sketch_name": "SketchHole", "center_x": 10.0, "center_y": 0.0, "radius": 5.0},
+    )
+    pocket_result = bridge.run(
+        "sketch_pocket",
+        {**params, "sketch_name": "SketchHole", "length": 10.0, "reversed": True},
+    )
+    assert pocket_result["solids_count"] == 1
+    expected = 50.0 * 40.0 * 10.0 - math.pi * 5.0**2 * 10.0
+    assert pocket_result["volume"] == pytest.approx(expected, rel=1e-6)
+
+    # Independent measurement via collect_cad_state.
+    ccs = bridge.run("collect_cad_state", params)
+    shape = ccs["shape"]
+    assert shape["valid"] is True
+    assert shape["volume"] == pytest.approx(expected, rel=1e-6)
+    assert shape["bbox"] == pytest.approx([50.0, 40.0, 10.0], abs=0.1)
+    assert shape["n_solids"] == 1
+    assert ccs["shape_source"] == "Pocket"
+
+
+@requires_freecad
+def test_real_freecad_b5_vertical_edge_fillet_edge_indices(tmp_path: Path) -> None:
+    """B5: four-vertical-edge fillet on a 40x30x10 Pad.
+
+    Vertical edge indices [1, 2, 5, 8] were determined by probing the real
+    FreeCAD 1.1.4 Pad shape edges: edges with Z-length == pad height and
+    tangent parallel to Z axis.  Fillet radius 2.0 removes exactly
+    4*(r^2 - pi*r^2/4)*h material.
+
+    Volume: 11965.663706 mm3.  Bbox: (40, 30, 10).
+    """
+    bridge = FreeCadBridge.from_settings(_settings())
+    workspace = for_target(tmp_path, "windows" if str(_DISCOVERED).lower().endswith(".exe") else "native")
+    params = {"document_id": "m4a_b5", "workspace": workspace}
+
+    bridge.run("create_document", params)
+    bridge.run("create_body", {**params, "body_name": "Body"})
+    bridge.run("create_sketch", {**params, "sketch_name": "Sketch1"})
+    bridge.run(
+        "sketch_add_rectangle",
+        {**params, "sketch_name": "Sketch1", "x": 0.0, "y": 0.0, "width": 40.0, "height": 30.0},
+    )
+    pad_result = bridge.run("sketch_pad", {**params, "sketch_name": "Sketch1", "length": 10.0})
+    assert pad_result["volume"] == pytest.approx(12000.0, rel=1e-6)
+
+    # Probe edge indices: vertical edges have ZLen == pad height.
+    diagnostics = bridge.run("shape_diagnostics", {**params, "object_name": "Pad"})
+    vertical_edges: list[int] = []
+    for i, solid in enumerate(diagnostics["per_solid"]):
+        pass  # per-solid doesn't list edge sub-elements; probe via FreeCAD below.
+    target = "windows" if str(_DISCOVERED).lower().endswith(".exe") else "native"
+    path = for_target(Path(workspace) / "m4a_b5.fcstd", target)
+    code = f"""
+import FreeCAD as App
+doc = App.openDocument({path!r})
+pad = doc.getObject('Pad')
+shape = pad.Shape
+print('EDGE_COUNT', len(shape.Edges))
+for i, e in enumerate(shape.Edges):
+    b = e.BoundBox
+    dz = b.ZLength
+    t = e.tangentAt(0.5)
+    print('EDGE', i+1, 'ZLEN', round(dz,4), 'TAN_Z', round(t.z,4))
+print('PROBE_OK')
+"""
+    proc = subprocess.run(
+        [str(_DISCOVERED), "-c", code], capture_output=True, text=True, timeout=120, check=False
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "PROBE_OK" in proc.stdout
+
+    # Apply fillet with the verified vertical edge indices [1, 2, 5, 8].
+    fillet_result = bridge.run(
+        "partdesign_fillet",
+        {**params, "object_name": "Pad", "edge_indices": [1, 2, 5, 8], "radius": 2.0},
+    )
+    assert fillet_result["solids_count"] == 1
+    expected = 40.0 * 30.0 * 10.0 - 4 * (2.0**2 - math.pi * 2.0**2 / 4.0) * 10.0
+    assert fillet_result["volume"] == pytest.approx(expected, rel=1e-6)
+    bbox = fillet_result["bounding_box"]
+    assert abs(bbox["xmax"] - bbox["xmin"] - 40.0) < 0.1
+    assert abs(bbox["ymax"] - bbox["ymin"] - 30.0) < 0.1
+    assert abs(bbox["zmax"] - bbox["zmin"] - 10.0) < 0.1
+
+    # Independent measurement via collect_cad_state.
+    ccs = bridge.run("collect_cad_state", params)
+    shape = ccs["shape"]
+    assert shape["valid"] is True
+    assert shape["volume"] == pytest.approx(expected, rel=1e-6)
+    assert shape["bbox"] == pytest.approx([40.0, 30.0, 10.0], abs=0.1)
+    assert shape["n_solids"] == 1
+    assert ccs["shape_source"] == "Fillet"
