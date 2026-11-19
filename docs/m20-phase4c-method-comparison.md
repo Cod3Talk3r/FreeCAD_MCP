@@ -2,9 +2,8 @@
 
 **Status:** Read-only analysis and documentation. No production code, test,
 benchmark scenario, or artifact was modified. All metrics are taken from
-recorded Method A benchmark runs (B1, B3, B4 rerun, B5) and the recorded
-Method B Phase 4B results (`docs/m20-phase4b-results.md`). Method A B2 was
-never executed against the B1–B5 goal set.
+recorded Method A benchmark runs (B1–B5) and the recorded Method B Phase 4B
+results (`docs/m20-phase4b-results.md`).
 
 **Date:** 2026-11-19
 
@@ -72,17 +71,15 @@ Method B timings on a like-for-like basis. Both are recorded separately below.
 
 | Metric | Method A | Method B |
 |--------|----------|----------|
-| Classification | **Not run** (no Method A execution against B2 goal) | `geometry_success` |
-| Independent validation | Not recorded | Passed (volume/bbox within tolerance of 18,849.56 mm³ / (40,40,15)) |
-| Volume error | Not recorded | Within tolerance |
-| Solid count | Not recorded | Not explicitly recorded |
-| Save/reopen | Not recorded | Passed; fresh-process reopen |
-| Workflow steps | Not recorded | Not applicable |
-| Elapsed time | Not recorded | Not recorded |
-| Artifact | Not recorded | Not recorded |
-
-Method A B2 has no measurement; it was excluded from the B1-only first run and
-never subsequently executed.
+| Classification | `geometry_success` | `geometry_success` |
+| Independent validation | Passed (shape valid, 1 solid, volume 18849.5559 mm³, bbox [40,40,15], 0.0% error) | Passed (volume/bbox within tolerance of 18,849.56 mm³ / (40,40,15)) |
+| Volume error | 0.0% | Within tolerance |
+| Solid count | 1 | Not explicitly recorded |
+| Save/reopen | Reopened in fresh process; `all_passed: true`, solid_count 1 | Passed; fresh-process reopen |
+| Workflow steps | 3 completed / 3 total | Not applicable (single native episode) |
+| CAD-mutating steps | 2 | Not recorded |
+| Elapsed time | 6.107 s (workflow) + 1.274 s (geometry) + 1.114 s (reopen) | Not recorded |
+| Artifact | `freecad-mcp-workspace/benchmarks_b2_run/cb15cd73f6cd/benchmarks/464c3c6f93b0/b2_cyl.fcstd` (2,217 bytes) | Not recorded |
 
 ### B3 — Box 50×40×10 mm + through-hole r=5 at (10,0)
 
@@ -135,12 +132,12 @@ never subsequently executed.
 | Scenario | Method A | Method B | Succeeded in both? |
 |----------|----------|----------|-------------------|
 | B1 box | `geometry_success` | `geometry_success` | Yes |
-| B2 cylinder | Not run | `geometry_success` | No (A not measured) |
+| B2 cylinder | `geometry_success` | `geometry_success` | Yes |
 | B3 box+hole | `geometry_success` | `geometry_success` | Yes |
 | B4 cylinder+pattern | `geometry_success` | `geometry_success` | Yes |
 | B5 box+fillet | `geometry_success` | `geometry_success` | Yes |
 
-Method A: 4/4 scenarios measured reached `geometry_success` (B1, B3, B4, B5).
+Method A: 5/5 scenarios measured reached `geometry_success` (B1, B2, B3, B4, B5).
 Method B: 5/5 scenarios reached `geometry_success` (B1–B5).
 
 ### Expected vs measured volume and bounding box
@@ -148,7 +145,7 @@ Method B: 5/5 scenarios reached `geometry_success` (B1–B5).
 | Scenario | Expected volume | Method A volume | Method A error | Method B volume | Method B error | Expected bbox | Method A bbox | Method B bbox |
 |----------|----------------|-----------------|----------------|-----------------|----------------|---------------|---------------|---------------|
 | B1 | 9,600 mm³ | 9,600.0 mm³ | 0.0% | Within tolerance | Within tolerance | 40×30×8 | [40,30,8] | Within tolerance |
-| B2 | ~18,849.56 mm³ | Not measured | — | Within tolerance | Within tolerance | 40×40×15 | Not measured | Within tolerance |
+| B2 | ~18,849.56 mm³ | 18849.5559 mm³ | 0.0% | Within tolerance | Within tolerance | 40×40×15 | [40,40,15] | Within tolerance |
 | B3 | 19,214.6018 mm³ | 19,214.6018 mm³ | 0.0% | 19,214.6018 mm³ | Analytic match | 50×40×10 | [50,40,10] | Within tolerance |
 | B4 | 31,893.4486 mm³ | 31,893.4486 mm³ | 0.0% | 31,893.44861924358 mm³ | 0.000% | 60×60×12 | [60,60,12] | [60,60,12] |
 | B5 | 11,965.663706 mm³ | 11,965.663706 mm³ | 0.0% | 11,965.663706 mm³ | Not recorded as % | 40×30×10 | [40,30,10] | 40×30×10 |
@@ -162,7 +159,7 @@ reported as percentages.
 | Scenario | Method A | Method B |
 |----------|----------|----------|
 | B1 | Fresh-process reopen, `all_passed: true`, solid_count 1 | Fresh-process reopen passed |
-| B2 | Not measured | Fresh-process reopen passed |
+| B2 | Fresh-process reopen, `all_passed: true`, solid_count 1 | Fresh-process reopen passed |
 | B3 | Fresh-process reopen, `all_passed: true`, solid_count 13 | Fresh-process reopen passed |
 | B4 | Fresh-process reopen, `all_passed: true`, solid_count 14 | Fresh-process reopen passed, raw `reopen_solid_count=14` |
 | B5 | Fresh-process reopen, `all_passed: true`, solid_count 12 | Matched in-memory result exactly |
@@ -180,7 +177,7 @@ native step counts against an expert step budget:
 | Scenario | Method A steps | Method A mutating steps | Method A elapsed | Method B steps | Method B expert steps | Method B elapsed |
 |----------|---------------|------------------------|------------------|----------------|----------------------|------------------|
 | B1 | 3 / 3 | 2 | 4.669 s + 0.908 s + 0.914 s | Not recorded | Not recorded | Not recorded |
-| B2 | Not measured | — | Not measured | Not recorded | Not recorded | Not recorded |
+| B2 | 3 / 3 | 2 | 6.107 s + 1.274 s + 1.114 s | Not recorded | Not recorded | Not recorded |
 | B3 | 9 / 9 | 8 | 11.566 s + 0.903 s + 0.921 s | 17 / 40 | 17 | Not recorded |
 | B4 | 10 / 10 | 9 | 12.918 s + 0.948 s + 0.978 s | 18 / 42 | 18 | Not recorded |
 | B5 | 7 / 7 | 6 | 9.607 s + 0.956 s + 0.963 s | 12 / 30 | Not recorded | Not recorded |
@@ -205,9 +202,8 @@ not possible.
 ## 4. Geometry correctness vs execution efficiency
 
 **Geometry correctness:** Both methods achieved `geometry_success` on every
-scenario where both were measured (B1, B3, B4, B5). Independent analytic
-volume and bounding-box validation passed with 0.0% error in Method A and
-within tolerance in Method B. Save/reopen in a fresh FreeCAD process passed
+scenario (B1–B5). Independent analytic volume and bounding-box validation
+passed with 0.0% error in Method A and within tolerance in Method B. Save/reopen in a fresh FreeCAD process passed
 in both methods for all measured scenarios. The geometries are correct by
 the independent validation criteria.
 
@@ -224,9 +220,7 @@ measurement boundaries, which do not exist in the recorded data.
 ## 5. Conclusion
 
 - All five Method B scenarios (B1–B5) reached `geometry_success`.
-- All four Method A scenarios that were executed against the B1–B5 goals
-  (B1, B3, B4, B5) reached `geometry_success`; B2 was not executed in Method
-  A.
+- All five Method A scenarios (B1–B5) reached `geometry_success`.
 - Independent geometry validation (shape validity, volume within tolerance,
   bounding box within tolerance, solid count) passed for every measured
   scenario in both methods, with Method A volumes matching analytic
@@ -238,8 +232,8 @@ measurement boundaries, which do not exist in the recorded data.
   so elapsed-time and efficiency comparison is not supported by the recorded
   data. Method A timings are not comparable to Method B timings.
 
-The evidence supports **parity in geometric correctness** on the overlapping
-scenarios (B1, B3, B4, B5), with both methods independently validated. It does
+The evidence supports **parity in geometric correctness** on all five scenarios
+(B1–B5), with both methods independently validated. It does
 **not** support declaring either method more efficient, because timing
 measurement boundaries differ and Method B wall-clock was not recorded. A fair
 efficiency comparison would require identical goals, acceptance rules, and
@@ -252,6 +246,6 @@ timing instrumentation in both harnesses.
 - No production code, test, benchmark scenario definition, artifact, or
   working-tree change was made while preparing this report.
 - All benchmark artifacts remain untouched under `freecad-mcp-workspace/`:
-  B1, B3 rerun, B4 rerun, B5, and the pre-existing B4/B5 Method B artifacts.
+  B1, B2, B3 rerun, B4 rerun, B5, and the pre-existing B4/B5 Method B artifacts.
 - No benchmarks were re-run, no test suite was executed, nothing was staged
   or committed.
