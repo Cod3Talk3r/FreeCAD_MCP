@@ -44,6 +44,27 @@
   - `tests/test_modeling_tool_params.py` — schema coverage extended to all 41
     `*Params` models (was 22).
   - `PROJECT_MEMORY/EVIDENCE.md` — evidence format and tier definitions (T1–T6).
+- **M13 — Document and model lifecycle (substantially complete):** Core lifecycle
+  operations implemented and tested: document hierarchy inspection
+  (`get_document_hierarchy`), object metadata/identity (workspace meta side-cars,
+  snapshot meta), safe object deletion (`delete_object`), Body feature reordering
+  (`reorder_body_features`), Body.Tip inspection/management (`get_body_tip`,
+  `set_body_tip`), recompute reporting, revision snapshot creation/listing
+  (`create_snapshot`, `list_snapshots`), snapshot recovery/rollback
+  (`restore_snapshot`), persistence/reopen validation (`validate_reopen`), and
+  bounded model-state summaries (`build_model_state_snapshot`). Workflow
+  pre-step snapshot + failure recovery implemented (`workflows.py`). No new M13
+  core implementation required.
+  - Sources: `src/freecad_mcp/freecad_bridge/runner.py`,
+    `src/freecad_mcp/freecad_bridge/workspace.py`,
+    `src/freecad_mcp/app/workflows.py`,
+    `src/freecad_mcp/app/workflow_contracts.py`
+  - Tests: `tests/test_document_snapshots.py`, `tests/test_snapshot_recovery.py`,
+    `tests/test_model_state_snapshot.py`, `tests/test_runner.py` (hierarchy +
+    delete/reorder tests), `tests/test_workflow_execution.py`
+  - Deferred item (NOT a core gap): M18 Phase 1 GUI manual smoke-test not yet
+    executed in a real FreeCAD GUI session. GUI work remains paused; this does
+    not affect M13 core completion.
 - `src/freecad_mcp/freecad_bridge/runner.py` owns the explicit `OPERATIONS`
   allowlist. It includes document/primitive/parameter/placement/recompute/
   inspection/validation/save/export, tank/coil, Cut/Fuse/Common, Sketcher

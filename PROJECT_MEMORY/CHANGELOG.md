@@ -2,6 +2,27 @@
 
 ## Current task
 
+- **M13 — Document and model lifecycle marked substantially complete**
+  (2026-11-19; documentation correction only): Core lifecycle operations verified
+  implemented and tested: document hierarchy inspection (`get_document_hierarchy`),
+  object metadata/identity (workspace meta side-cars, snapshot meta), safe object
+  deletion (`delete_object`), Body feature reordering (`reorder_body_features`),
+  Body.Tip inspection/management (`get_body_tip`, `set_body_tip`), recompute
+  reporting, revision snapshot creation/listing (`create_snapshot`, `list_snapshots`),
+  snapshot recovery/rollback (`restore_snapshot`), persistence/reopen validation
+  (`validate_reopen`), and bounded model-state summaries (`build_model_state_snapshot`).
+  No new M13 core implementation required. Deferred item (not a core gap): M18
+  Phase 1 GUI manual smoke-test not yet executed in a real FreeCAD GUI session;
+  GUI work remains paused.
+  - Sources: `src/freecad_mcp/freecad_bridge/runner.py`,
+    `src/freecad_mcp/freecad_bridge/workspace.py`,
+    `src/freecad_mcp/app/workflows.py`,
+    `src/freecad_mcp/app/workflow_contracts.py`
+  - Tests: `tests/test_document_snapshots.py`, `tests/test_snapshot_recovery.py`,
+    `tests/test_model_state_snapshot.py`, `tests/test_runner.py`,
+    `tests/test_workflow_execution.py`
+  - Documentation updated: `PROJECT_MEMORY/CURRENT_STATE.md`, `docs/ROADMAP.md`.
+
 - **M20 Phase 4B — native Taiga benchmarks finalized, all five scenarios
   `geometry_success`** (2026-11-18; documentation plus the previously recorded
   `NativeWorkerEnv` runtime fix):

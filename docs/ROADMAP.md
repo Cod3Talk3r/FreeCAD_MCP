@@ -294,6 +294,10 @@ documentation. Features already implemented are not repeated as new work.
 ### M13 — Document and model lifecycle
 
 - **Complexity:** Large.
+- **Status:** Substantially complete (core lifecycle operations implemented,
+  tested, and committed; only deferred item is M18 Phase 1 GUI manual smoke-test
+  execution in a real FreeCAD GUI session — GUI work remains paused, this is not
+  a core implementation gap).
 - **Scope:** complete tree/object/dependency inspection; object metadata and
   stable IDs; safe edit/delete/reorder and explicit Body.Tip management; revision
   snapshots, recompute reporting, persistence/reopen validation, recovery and
@@ -309,11 +313,15 @@ documentation. Features already implemented are not repeated as new work.
   needed for safe lifecycle work, plus basic edit/delete/reorder actions,
   recovery, recompute status and validation messages through the shared layer.
   Defer advanced selection workflows and large-model optimization to M18.
+  **Core GUI backend (get_document_hierarchy + context menu actions) implemented
+  and tested in M18 Phase 1; manual GUI smoke-test in real FreeCAD GUI session
+  deferred — GUI development paused.**
 - **Taiga:** establishes fresh state snapshots for later action selection.
 - **Tests/acceptance:** focused unit/schema tests; real create-edit-recompute-
   save-close-reopen-edit tests; Body.Tip and dependencies are correct; injected
   failure preserves prior artifact and returns a structured error; GUI manual
-  test confirms it addresses only its configured workspace document.
+  test confirms it addresses only its configured workspace document (**not yet
+  executed in real FreeCAD GUI — deferred**).
 - **Risks:** deleting/reordering dependency-linked features can invalidate
   models; active-document ambiguity in GUI; identity stability across reopen.
 
