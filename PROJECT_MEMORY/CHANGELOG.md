@@ -2,6 +2,17 @@
 
 ## Current task
 
+- **M17 — Native Assembly research gate complete (headless only)**
+  (2026-11-19; documentation clarification): All M17 runtime evidence obtained
+  through headless FreeCAD 1.1.4 via MCP bridge. Core operations verified:
+  `assembly_create`, `assembly_add_component`, `assembly_create_joint`,
+  `assembly_ground_component`, `assembly_solve`, `assembly_inspect`. Only
+  Fixed/Revolute joints (D25 scope); GroundedJoint kept distinct; original linked
+  objects verified unmodified; save/reopen persistence verified. Invalid joint
+  type (e.g. Cylindrical) rejected with structured error. GUI implementation
+  and GUI runtime validation deferred — GUI behavior not tested, not claimed as
+  verified, and not an M17 blocker. Research gate complete for Fixed/Revolute
+  scope only.
 - **M13 — Document and model lifecycle marked substantially complete**
   (2026-11-19; documentation correction only): Core lifecycle operations verified
   implemented and tested: document hierarchy inspection (`get_document_hierarchy`),

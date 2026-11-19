@@ -459,7 +459,10 @@ documentation. Features already implemented are not repeated as new work.
 - **Tests/acceptance:** actual native hierarchy and link placements recompute;
   representative joint solve/update behavior is measurable; saved assembly
   reopens with links/joints and correct placements; invalid joint/reference
-  yields structured failure. GUI and headless results explicitly distinguished.
+  yields structured failure. Evidence classification: all M17 runtime evidence
+  obtained through headless FreeCAD 1.1.4 (tested and verified); GUI behavior
+  deferred, not tested, and not claimed as verified. GUI validation is not an
+  M17 blocker under this clarification.
 - **Risks:** GUI-created Python proxies, GUI-bound solver, workbench lifecycle,
   licensing/version drift, single-root constraints and native solver semantics.
   Hard gate: no abstraction ships if core behaviors remain unverified.

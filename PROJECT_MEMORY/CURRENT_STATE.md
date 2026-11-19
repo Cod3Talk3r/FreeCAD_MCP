@@ -65,6 +65,23 @@
   - Deferred item (NOT a core gap): M18 Phase 1 GUI manual smoke-test not yet
     executed in a real FreeCAD GUI session. GUI work remains paused; this does
     not affect M13 core completion.
+- **M17 — Native Assembly foundation (research gate complete, headless only):**
+  Core native Assembly operations implemented and tested against headless
+  FreeCAD 1.1.4: `assembly_create`, `assembly_add_component`,
+  `assembly_create_joint`, `assembly_ground_component`, `assembly_solve`,
+  `assembly_inspect`. Only Fixed/Revolute joints (D25 scope); GroundedJoint kept
+  distinct; original linked objects verified unmodified; save/reopen persistence
+  verified. Invalid joint type (e.g. Cylindrical) rejected with structured error.
+  All M17 runtime evidence obtained through headless FreeCAD 1.1.4 via MCP bridge;
+  GUI behavior deferred, not tested, not claimed as verified. GUI validation is
+  not an M17 blocker. Research gate complete for Fixed/Revolute scope only.
+  - Sources: `src/freecad_mcp/freecad_bridge/runner.py`,
+    `src/freecad_mcp/app/modeling.py`, `src/freecad_mcp/app/direct.py`
+  - Tests: `tests/test_freecad_integration.py` (M17 block, headless),
+    `tests/test_runner.py` (M17 mocked handlers)
+  - Deferred item (NOT a core gap): GUI implementation and GUI runtime
+    validation for Assembly. GUI work remains paused; this does not affect M17
+    core completion.
 - `src/freecad_mcp/freecad_bridge/runner.py` owns the explicit `OPERATIONS`
   allowlist. It includes document/primitive/parameter/placement/recompute/
   inspection/validation/save/export, tank/coil, Cut/Fuse/Common, Sketcher
