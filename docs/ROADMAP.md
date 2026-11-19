@@ -84,7 +84,8 @@ GUI today: FreeCAD Workbench + dockable panel -> runner.handle_request()
 | Shared app layer and model inspection contracts | Verified / implemented | `app/contracts.py`, `app/direct.py`, `app/inspection.py`; delegates to existing bridge operations |
 | FreeCAD MCP GUI Workbench and dockable panel | Verified / implemented (early) | `Mod/freecad_mcp_gui`; broad controls call shared `handle_request`, but tree/selection/assembly/scale UX are missing |
 | Optional Taiga status/scoring and `taiga_build` | Verified / implemented with limits | Isolated child, Expert-driven build lifecycle, atomic save and post-save validation. Not a general live interactive controller |
-| Taiga live state/action enumeration/general operation execution and fair Method A/B benchmark | Missing | Guarded `workflow.py` is a skeleton; no general state/action/execution boundary or comparison harness |
+| Taiga live state/action enumeration/general operation execution | Verified via native worker/session | Native `Worker`/`HeadlessSession` action execution is exercised by the Phase 4B benchmark harness; guarded `workflow.py` remains a skeleton and is not the executed path |
+| Fair Method A/B benchmark | Missing | Method B has Phase 4B results ([record](m20-phase4b-results.md)); no Method A run exists on the same goals, so no comparison is supported |
 | Sketcher geometric/dimensional constraints and solver editing | Missing | Existing sketches are geometry workflows; fully constrained parametric sketch lifecycle is not established |
 | Native Assembly MCP automation | Missing / research-gated | Runtime module/types present; minimal console probe below could not create a native joint through `Document.addObject` |
 | FEM/CFD/thermal/piping-calculation integrations and engineering validation | Missing / external integration | No solver integration demonstrated by the project |
@@ -284,7 +285,7 @@ documentation. Features already implemented are not repeated as new work.
 - **GUI:** existing shared dispatch kept; no GUI redesign in M12.
 - **Taiga:** no required M12 changes; later integration consumes operation schemas only after its own state/action boundary is designed.
 - **Tests/acceptance (all passing):**
-  - `tests/test_m12_capability_discovery.py` — operation/tool registration parity, unknown-operation rejection, tool descriptions, input schema validity.
+  - `tests/test_capability_discovery.py` — operation/tool registration parity, unknown-operation rejection, tool descriptions, input schema validity.
   - `tests/test_modeling_tool_params.py` — schema coverage extended from 22 to 41 `*Params` models (all registered operations).
   - Probe logs distinguish import/property/recompute/validity/reopen/edit evidence (see `PROJECT_MEMORY/EVIDENCE.md`).
   - Negative operations are rejected; tests do not mistake mocks for native evidence.
@@ -473,6 +474,10 @@ documentation. Features already implemented are not repeated as new work.
 ### M19 — Method A agent workflows
 
 - **Complexity:** Large.
+- **Status:** Workflow groundwork only. No Method A run exists on the M20 B1–B5
+  goals, and the tracked Method A fixtures cover 10×5×3 box and r=2/h=4
+  cylinder primitives, so the Method A side of the required comparison is
+  unmeasured (see [`m20-phase4b-results.md`](m20-phase4b-results.md) §5).
 - **Scope:** capability/tool discovery, concise structured model state, multi-step
   execution/progress, inspect-after-action, explicit validation/recovery loops,
   stable artifact/revision references and benchmark fixtures.
@@ -493,6 +498,15 @@ documentation. Features already implemented are not repeated as new work.
 ### M20 — General Taiga-S1 decision/execution boundary
 
 - **Complexity:** Large / Research-heavy.
+- **Status:** Phase 4B benchmark infrastructure implemented and executed
+  (2026-11-18): five native episodes on the design's goals, **5/5 geometry
+  successes**. B3 and B4 initially failed (`model_failure`, `runtime_failure`)
+  because of `NativeWorkerEnv` stdout framing (FreeCAD progress fragments before
+  the `@@S1` response) plus a diagnostic Goal missing the worker-provided
+  `target`; after the framing/timeout fix and a corrected Goal input, both reruns
+  reached `geometry_success`. See
+  [`m20-phase4b-results.md`](m20-phase4b-results.md). The Method A side of the
+  required comparison is still unmeasured.
 - **Scope:** real CAD state adapter, state normalization, valid action
   enumeration, action-to-typed-operation mapping, iterative Taiga selection,
   continue/retry/finish policy, fresh execution feedback, timeout/rollback,

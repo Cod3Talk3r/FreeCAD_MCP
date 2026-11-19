@@ -64,5 +64,5 @@ Capability tables (`docs/ROADMAP.md`, `PROJECT_MEMORY/TESTING.md`) must include 
 - `docs/ROADMAP.md` — M12 scope and FreeCAD 1.1.4 capability matrix
 - `PROJECT_MEMORY/DECISIONS.md` — D24 evidence tiers
 - `PROJECT_MEMORY/TESTING.md` — test commands and verified results
-- `tests/test_m12_capability_discovery.py` — operation/tool registration parity
+- `tests/test_capability_discovery.py` — operation/tool registration parity
 - `tests/test_modeling_tool_params.py` — schema coverage for all registered operations

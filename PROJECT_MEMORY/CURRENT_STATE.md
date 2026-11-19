@@ -39,7 +39,7 @@
 - Canonical forward plan: [`docs/ROADMAP.md`](../docs/ROADMAP.md). Historical
   M0–M11 labels are preserved; planned roadmap continues at M12.
 - **M12 — Capability evidence and tool discoverability (in progress):**
-  - `tests/test_m12_capability_discovery.py` — operation/tool registration parity,
+  - `tests/test_capability_discovery.py` — operation/tool registration parity,
     unknown-operation rejection, tool description presence, schema validity.
   - `tests/test_modeling_tool_params.py` — schema coverage extended to all 41
     `*Params` models (was 22).
@@ -55,8 +55,11 @@
   operation logic. It is not yet a mature tree/selection/assembly manager.
 - Taiga status/scoring are isolated and optional; `taiga_build` executes a
   particular Expert-driven child build with atomic save and post-save validation.
-  General live state capture, action enumeration, typed interactive execution,
-  and fair Method A/B comparison remain incomplete.
+  `taiga_episode`/`taiga_benchmark` execute the native `Worker`/`HeadlessSession`
+  policy path and were benchmarked in M20 Phase 4B: **5/5 geometry successes**
+  (B1–B5) after the `NativeWorkerEnv` stdout-framing/timeout fix and a corrected
+  B3 Goal input. A fair Method A/B comparison is still missing because no Method A
+  run exists on the same goals; see `docs/m20-phase4b-results.md`.
 - Bounded disposable console probes on FreeCAD 1.1.4 Revision 20260928 verified
   imports for Part, PartDesign, Sketcher, Assembly, Import, TechDraw, Path, Fem,
   Mesh, Draft, Arch and Spreadsheet. A PartDesign Pad recomputed to a valid solid
@@ -381,6 +384,48 @@
   26 passed; real FreeCAD integration
   `tests/test_freecad_integration.py -k "sketch_edit_ellipse"` 2 passed
   (Windows `freecadcmd.exe` launched from WSL).
+
+### M20 Phase 4B native Taiga benchmarks (VERIFIED 2026-11-18)
+
+Full record: `docs/m20-phase4b-results.md`. Harness: `taiga_benchmark` →
+`integrations/taiga/benchmark.py` (native policy, no custom loop/executor).
+
+- Results: **5/5 `geometry_success`** — B1 `base_box` 40×30×8; B2 `base_cyl`
+  r20/h15; B3 box 50×40×10 + hole r5 (17/40 steps, expert 17); B4 cyl + hole +
+  polar pattern (18/42 steps, expert 18); B5 box 40×30×10 + `fillet_vertical` r2.
+- **B3 `model_failure` retracted.** The old diagnostic harness omitted the
+  worker-provided `target` from the Goal. With the real Goal the policy selects
+  `Select:Face+Z` at 0.999998 instead of `Std_Undo` (0.000002) on the identical
+  post-`Pad` state; without `target` the same state scores `Std_Undo` 0.573618.
+- **B4 `runtime_failure` superseded.** Both failures traced to `NativeWorkerEnv`
+  stdout framing: FreeCAD progress fragments left an unterminated line before the
+  `@@S1` response, which the strict line-prefix check dropped, blocking
+  `recv()` forever (timeout stored but unused). Fixed with a buffered
+  framing-tolerant reader plus enforced timeout and deterministic cleanup in
+  `src/freecad_mcp/integrations/taiga/native_worker_env.py`; no Taiga source,
+  policy, model, goals, executors or classification logic changed.
+- Fix verification: `tests/test_taiga_native_worker_env.py` 17 passed; combined
+  focused Taiga runs 47 passed and 57 passed; pyright 0 errors; `git diff --check`
+  clean; real MCP B3 and B4 reruns succeeded.
+- Independent validation: volume/bbox match analytic expectations (B3
+  `19214.6018 mm³`; B4 `31893.44861924358 mm³`, 0.000 % error, bbox
+  `[60, 60, 12]`), and save/reopen passed in a fresh process. B4 validator raw
+  output preserved as `reopen_solid_count=14`, `reopen_volume_mm3=null` (in-memory
+  solid count is 1). Native IoU is against the expert's own target and is not
+  independent proof of correctness.
+- B5 was initially misclassified: the expected volume used height 8
+  (`9565.66 mm³`) instead of 10. Correct value is
+  `12000 − 4·(4−π)·10 = 11965.663706 mm³`; the fresh-process reopen of
+  `freecad-mcp-workspace/benchmarks/ebad54364eae/b5_box_fillet_vertical.fcstd`
+  gave volume `11965.663706`, bbox `(40, 30, 10)`, 1 valid solid,
+  `Fillet.Base = (Pad, ['Edge1','Edge2','Edge5','Edge8'])`, radius `2.0`.
+- Method A/B comparison: not supported by existing data. Method A fixtures are
+  primitives (box 10×5×3, cylinder r2/h4) and no Method A run exists on the
+  B1–B5 goals, so completion/operation-count/elapsed-time comparison is
+  unmeasured.
+- Artifacts remain untracked under `freecad-mcp-workspace/benchmarks/`: B1 (×3),
+  B2, B4 (`c7685e00c4ee/b4_cyl_hole_pattern.fcstd`) and B5; no B3 artifact
+  directory is present.
 
 ### Phase 0 verification (2026-11-03) — read-only experiments
 All run against real FreeCAD 1.1.4 embedded Python and Taiga upstream at

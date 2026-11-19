@@ -8,15 +8,35 @@
 - FreeCAD-gated integration tests: `uv run pytest tests/test_freecad_integration.py -v`
   — skips when no FreeCAD console is found; set `FREECAD_MCP_FREECAD_EXECUTABLE` to override.
 - M12 capability discovery (no FreeCAD needed):
-  `uv run pytest tests/test_m12_capability_discovery.py tests/test_modeling_tool_params.py tests/test_modeling_schemas.py -q`
+  `uv run pytest tests/test_capability_discovery.py tests/test_modeling_tool_params.py tests/test_modeling_schemas.py -q`
 - Taiga unit tests (no Taiga/Torch/weights/network needed):
-  `uv run pytest tests/test_taiga_runner.py tests/test_taiga_runtime.py tests/test_taiga_adapter.py tests/test_taiga_workflow.py tests/test_taiga_goal.py tests/test_taiga_build.py tests/test_taiga_build_tool.py tests/test_taiga_child.py tests/test_taiga_diagnostic.py tests/test_config.py tests/test_server.py -q`
+  `uv run pytest tests/test_taiga_runner.py tests/test_taiga_runtime.py tests/test_taiga_adapter.py tests/test_taiga_workflow.py tests/test_taiga_goal.py tests/test_taiga_build.py tests/test_taiga_build_tool.py tests/test_taiga_child.py tests/test_taiga_diagnostic.py tests/test_taiga_native_worker_env.py tests/test_config.py tests/test_server.py -q`
 - Guarded-loop skeleton tests: `uv run pytest tests/test_taiga_workflow.py -q`.
 - Real Taiga/FreeCAD integration (opt-in, Windows only):
   `FREECAD_MCP_FREECAD_EXECUTABLE="E:\Softwares\FreeCAD\bin\freecadcmd.exe" FREECAD_MCP_TAIGA_SOURCE="G:\...\taiga-upstream-copy" uv run pytest tests/test_taiga_integration.py tests/test_taiga_diagnostic.py -q -rs`
 
 ## Verified results
 
+- 2026-11-18 (M20 Phase 4B, Windows FreeCAD 1.1.4 `R20260928` + local Taiga-S1
+  model, offline): `taiga_benchmark` native episodes -> **B1–B5 all
+  `geometry_success`** (5/5). B1, B2, B3, B4 and B5 passed independent analytic
+  volume+bbox validation and save/reopen in a fresh process. B3 (17/40 steps) and
+  B4 (18/42 steps) succeeded only after the `NativeWorkerEnv` stdout-framing and
+  timeout fix; their earlier `model_failure`/`runtime_failure` labels were
+  retracted/superseded (B3's diagnostic Goal lacked the worker-provided
+  `target`). B4 volume `31893.44861924358 mm³` (0.000 % error), bbox
+  `[60, 60, 12]`; validator raw output `reopen_solid_count=14`,
+  `reopen_volume_mm3=null` is preserved as reported (in-memory solid count 1).
+  B5 artifact re-verified in a separate read-only console process: 1 valid
+  solid, volume `11965.663706 mm³` = `12000 − 4·(4−π)·10`, bbox `(40, 30, 10)`,
+  `Fillet.Base = (Pad, ['Edge1','Edge2','Edge5','Edge8'])`, radius 2.0 mm. The
+  earlier `geometry_quality_failure` for B5 came from an expected-volume
+  constant using h=8 (`9565.66`) instead of h=10. Record:
+  `docs/m20-phase4b-results.md`.
+- 2026-11-18 (`NativeWorkerEnv` fix, focused): `python -m pytest
+  tests/test_taiga_native_worker_env.py -v` -> **17 passed**; combined focused
+  Taiga runs -> **47 passed** and **57 passed**; pyright on the changed files ->
+  0 errors; `git diff --check` clean.
 - 2026-11-09: `uv run --offline pytest -q tests/test_runner.py -k
   partdesign_chamfer` -> **17 passed** (with fillet -> **35 passed** total).
 - 2026-11-09: Windows FreeCAD 1.1.4 from WSL,
@@ -110,7 +130,7 @@
 - Never record unverified results as successful.
 
 - 2026-11-16 (M18 Phase 1): `uv run --offline python -m pytest -q tests/test_runner.py -k "get_document_hierarchy"` -> **6 passed** (new hierarchy backend tests). Combined with related tests: `tests/test_body_feature_reorder.py` (12 passed), `tests/test_body_tip_management.py` (11 passed), `tests/test_dependency_inspection.py` (10 passed) = **33 passed** for body reorder/tip/dependency backend tests. `tests/test_freecad_integration.py -k "m16 or shape_diagnostics or topology_inspection or reference_validation or remove_splitter"` -> **13 passed** (M16 E2E). `tests/test_runner.py -k "sketch_hole"` -> **14 passed**. **Total focused: 594 tests passed**. pyright clean (expected PySide6/FreeCAD missing-import errors outside FreeCAD env). **Unexecuted**: Real FreeCAD GUI manual smoke-test (panel open/close/destroy, tree refresh/state, selection sync both directions, context menu actions, assembly hierarchy, dependency inspector separation).
-- 2026-11-11 (M12): `uv run --offline pytest -q tests/test_m12_capability_discovery.py tests/test_modeling_tool_params.py tests/test_modeling_schemas.py` -> **87 passed**.
+- 2026-11-11 (M12): `uv run --offline pytest -q tests/test_capability_discovery.py tests/test_modeling_tool_params.py tests/test_modeling_schemas.py` -> **87 passed**.
   - Operation/tool registration parity verified: all 45 operations in `runner.OPERATIONS` have corresponding MCP tools (4 diagnostic ops intentionally not tool-exposed: ping, get_version, validate→validate_document alias, delete_object not yet wired).
   - All 41 `*Params` models verified to expose optional `workspace` field defaulting to None.
   - Unknown operations rejected with clear error.
