@@ -25,6 +25,7 @@ ENV/
 .coverage.*
 htmlcov/
 coverage.xml
+probe_*.py
 
 # --- Editors / IDEs ---
 .vscode/
@@ -74,6 +75,3 @@ scratch/
 # --- Agents ---
 kilo.json
 .kilo/
-
-
-probe_*.py
