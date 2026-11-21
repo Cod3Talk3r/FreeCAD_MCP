@@ -7,6 +7,9 @@ traceback.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 
 class FreeCadBridgeError(RuntimeError):
     """Base class for every FreeCAD bridge failure."""
@@ -47,13 +50,37 @@ class FreeCadExecutionError(FreeCadBridgeError):
 class FreeCadResponseError(FreeCadBridgeError):
     """FreeCAD responded, but the response envelope was missing or malformed."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        request_id: str | None = None,
+        stdout: str = "",
+        stderr: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.request_id = request_id
+        self.stdout = stdout
+        self.stderr = stderr
+
 
 class FreeCadOperationError(FreeCadBridgeError):
     """FreeCAD reported a structured failure for the requested operation."""
 
-    def __init__(self, message: str, *, error_type: str = "Error") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_type: str = "Error",
+        request_id: str | None = None,
+        stage: str | None = None,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.error_type = error_type
+        self.request_id = request_id
+        self.stage = stage
+        self.details = details
 
 
 class FreeCadLockError(FreeCadBridgeError):

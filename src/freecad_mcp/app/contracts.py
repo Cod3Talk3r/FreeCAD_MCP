@@ -10,6 +10,9 @@ from typing import Any, Mapping, Protocol
 class ApplicationError:
     message: str | None
     error_type: str | None
+    request_id: str | None = None
+    stage: str | None = None
+    details: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -18,6 +21,7 @@ class BuildRequest:
     parameters: Mapping[str, Any] = field(default_factory=dict)
     timeout: float | None = None
     document_id: str | None = None
+    request_id: str | None = None
 
 
 @dataclass(frozen=True)

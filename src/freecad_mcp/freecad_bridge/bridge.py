@@ -36,6 +36,12 @@ from .workspace import DEFAULT_WORKSPACE, WORKSPACE_ENV
 #: Trim captured streams before embedding them in error messages.
 _STREAM_TAIL = 4000
 
+#: Maximum number of keys in bounded diagnostic details.
+_DETAIL_MAX_KEYS = 8
+
+#: Maximum characters for string values in bounded diagnostic details.
+_DETAIL_MAX_VALUE_LEN = 200
+
 
 def default_runner_path() -> Path:
     """Absolute path to the FreeCAD-side runner script shipped in this package."""
@@ -76,7 +82,14 @@ class FreeCadBridge:
             )
         return cls(executable, timeout=getattr(settings, "freecad_timeout_seconds", 60.0))
 
-    def run(self, op: str, params: Mapping[str, Any] | None = None, *, timeout: float | None = None) -> dict[str, Any]:
+    def run(
+        self,
+        op: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
         """Execute ``op`` in FreeCAD and return its result payload.
 
         Raises:
@@ -86,6 +99,8 @@ class FreeCadBridge:
             FreeCadOperationError: If FreeCAD reports a structured failure.
         """
         request = {"op": op, "params": dict(params or {})}
+        if request_id is not None:
+            request["request_id"] = request_id
         effective_timeout = self.timeout if timeout is None else float(timeout)
         windows_target = os.name != "nt" and (
             is_windows_path(self.executable) or self.executable.suffix.lower() == ".exe"
@@ -110,6 +125,8 @@ class FreeCadBridge:
             env = dict(os.environ)
             env["FREECAD_MCP_REQUEST"] = str(request_path)
             env["FREECAD_MCP_RESPONSE"] = str(response_path)
+            if request_id is not None:
+                env["FREECAD_MCP_REQUEST_ID"] = request_id
 
             # Ensure the Windows FreeCAD child never receives an unusable WSL
             # workspace path: translate an explicit env var, or fall back to a
@@ -146,35 +163,63 @@ class FreeCadBridge:
                     timeout=effective_timeout,
                 ) from exc
 
+            stdout_tail = _tail(completed.stdout)
+            stderr_tail = _tail(completed.stderr)
+
             if not response_path.is_file():
                 raise FreeCadExecutionError(
                     f"FreeCAD produced no response for operation {op!r} (exit code {completed.returncode}).",
                     returncode=completed.returncode,
-                    stdout=_tail(completed.stdout),
-                    stderr=_tail(completed.stderr),
+                    stdout=stdout_tail,
+                    stderr=stderr_tail,
                 )
 
             try:
                 envelope = json.loads(response_path.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
-                raise FreeCadResponseError(f"Could not parse FreeCAD response for {op!r}: {exc}") from exc
+                raise FreeCadResponseError(
+                    f"Could not parse FreeCAD response for {op!r}: {exc}",
+                    request_id=request_id,
+                    stdout=stdout_tail,
+                    stderr=stderr_tail,
+                ) from exc
 
         if not isinstance(envelope, dict) or not isinstance(envelope.get("ok"), bool):
-            raise FreeCadResponseError(f"Unexpected FreeCAD response envelope for {op!r}: {envelope!r}")
+            raise FreeCadResponseError(
+                f"Unexpected FreeCAD response envelope for {op!r}: {envelope!r}",
+                request_id=request_id,
+                stdout=stdout_tail,
+                stderr=stderr_tail,
+            )
 
         if not envelope["ok"]:
             error = envelope.get("error")
             if isinstance(error, dict):
                 message = str(error.get("message", "FreeCAD reported a failure."))
                 error_type = str(error.get("type", "Error"))
+                env_request_id = error.get("request_id") or request_id
+                stage = error.get("stage")
+                details = _bound_details(error.get("details"), stdout_tail=stdout_tail, stderr_tail=stderr_tail)
             else:
                 message = str(error or "FreeCAD reported a failure.")
                 error_type = "Error"
-            raise FreeCadOperationError(message, error_type=error_type)
+                env_request_id = request_id
+                stage = None
+                details = _bound_details(None, stdout_tail=stdout_tail, stderr_tail=stderr_tail)
+            raise FreeCadOperationError(
+                message,
+                error_type=error_type,
+                request_id=env_request_id,
+                stage=stage,
+                details=details,
+            )
 
         if "result" not in envelope:
             raise FreeCadResponseError(
-                f"Successful FreeCAD response for {op!r} has no 'result': {envelope!r}"
+                f"Successful FreeCAD response for {op!r} has no 'result': {envelope!r}",
+                request_id=request_id,
+                stdout=stdout_tail,
+                stderr=stderr_tail,
             )
         result = envelope.get("result")
         return result if isinstance(result, dict) else {"value": result}
@@ -192,3 +237,32 @@ def _tail(text: str | None) -> str:
     if not text:
         return ""
     return text[-_STREAM_TAIL:]
+
+
+def _bound_details(
+    details: Any,
+    *,
+    stdout_tail: str = "",
+    stderr_tail: str = "",
+) -> dict[str, Any] | None:
+    """Bound diagnostic details: max 8 keys, string values max 200 chars.
+
+    Includes stdout/stderr tails when provided, then fills remaining slots
+    from the supplied details mapping.  Never includes raw request parameters.
+    """
+    bounded: dict[str, Any] = {}
+    if stdout_tail:
+        bounded["stdout_tail"] = stdout_tail
+    if stderr_tail:
+        bounded["stderr_tail"] = stderr_tail
+    if isinstance(details, dict):
+        for key, value in details.items():
+            if len(bounded) >= _DETAIL_MAX_KEYS:
+                break
+            key_str = str(key)
+            if key_str in bounded:
+                continue
+            if isinstance(value, str):
+                value = value[:_DETAIL_MAX_VALUE_LEN]
+            bounded[key_str] = value
+    return bounded or None

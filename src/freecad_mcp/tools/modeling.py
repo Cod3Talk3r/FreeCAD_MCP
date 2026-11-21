@@ -14,9 +14,11 @@ from __future__ import annotations
 import json
 import math
 import sys
+import uuid
 from collections.abc import Mapping
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
+from mcp.types import CallToolResult, TextContent
 from pydantic import BaseModel, Field
 
 from freecad_mcp.app.contracts import BuildRequest
@@ -2821,10 +2823,27 @@ def _run_bridge_op(
     params: dict[str, Any],
     *,
     timeout: Optional[float] = None,
-) -> dict[str, Any]:
-    """Run a bridge operation and return the result dict, raising on failure."""
-    result = DirectBackend(bridge).execute(BuildRequest(op, params, timeout))
-    return dict(result.data)
+) -> dict[str, Any] | CallToolResult:
+    """Run a bridge operation and return the result dict, or a CallToolResult on failure."""
+    request_id = str(uuid.uuid4())
+    try:
+        result = DirectBackend(bridge).execute(
+            BuildRequest(op, params, timeout, request_id=request_id)
+        )
+    except FreeCadOperationError as exc:
+        return CallToolResult(
+            is_error=True,
+            content=[TextContent(type="text", text=str(exc))],
+            structured_content={
+                "request_id": exc.request_id,
+                "stage": exc.stage,
+                "error_type": exc.error_type,
+                "message": str(exc),
+                "details": exc.details,
+            },
+        )
+    data = result.data or {}
+    return cast(dict[str, Any], dict(data.items()))
 
 
 # ---------------------------------------------------------------------------
@@ -2862,6 +2881,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "create_document", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         # Build object list (empty for a fresh document)
         objects = []
@@ -2902,6 +2923,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "create_box", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         info = ObjectInfo(
             name=params.object_name,
@@ -2943,6 +2966,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "create_cylinder", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         info = ObjectInfo(
             name=params.object_name,
@@ -2983,6 +3008,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "set_parameter", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         info = ObjectInfo(
             name=params.object_name,
@@ -3043,6 +3070,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
         if params.rotation_quaternion is not None:
             bridge_params["rotation_quaternion"] = params.rotation_quaternion
         result = _run_bridge_op(bridge, "set_placement", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         info = ObjectInfo(
             name=params.object_name,
@@ -3156,6 +3185,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "create_wire", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         raw_info = result.get("info", result) if isinstance(result, dict) else {}
         info = ObjectInfo(
@@ -3192,7 +3223,10 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "body_name": params.body_name,
             "workspace": params.workspace or "",
         }
-        return _run_bridge_op(bridge, "get_body_tip", bridge_params)
+        result = _run_bridge_op(bridge, "get_body_tip", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return result
 
     # ------------------------------------------------------------------
     # set_body_tip
@@ -3219,7 +3253,10 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "tip_name": params.tip_name,
             "workspace": params.workspace or "",
         }
-        return _run_bridge_op(bridge, "set_body_tip", bridge_params)
+        result = _run_bridge_op(bridge, "set_body_tip", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return result
 
     # ------------------------------------------------------------------
     # reorder_body_features
@@ -3249,7 +3286,10 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "new_order": params.new_order,
             "workspace": params.workspace or "",
         }
-        return _run_bridge_op(bridge, "reorder_body_features", bridge_params)
+        result = _run_bridge_op(bridge, "reorder_body_features", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return result
 
     # ------------------------------------------------------------------
     # recompute
@@ -3271,7 +3311,10 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "document_id": params.document_id,
             "workspace": params.workspace or "",
         }
-        return _run_bridge_op(bridge, "recompute", bridge_params)
+        result = _run_bridge_op(bridge, "recompute", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return result
 
     # ------------------------------------------------------------------
     # list_objects
@@ -3293,6 +3336,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "list_objects", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         objects = []
         for obj in result.get("objects", []):
@@ -3343,6 +3388,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "inspect_object", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
         raw_info = result.get("info", {}) or {}
         return ObjectInfo(
             name=raw_info.get("name", params.object_name),
@@ -3389,6 +3436,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "get_document_hierarchy", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
         return DocumentHierarchy(
             document_id=result["result"]["document_id"],
             hierarchy=result["result"]["hierarchy"],
@@ -3420,6 +3469,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "freecad_inspect_document", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
         payload = result if isinstance(result, dict) else {}
         objects = [
             DocumentObjectInfo(**obj_entry)
@@ -3454,6 +3505,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "validate", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         objects = result.get("objects", [])
         obj_dicts = []
@@ -3495,6 +3548,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "save_document", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SaveDocumentResult(
             document_id=result["document_id"],
@@ -3528,6 +3583,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "validate_reopen", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return ValidateReopenResult(
             document_id=params.document_id,
@@ -3563,7 +3620,10 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "object_name": params.object_name,
             "workspace": params.workspace or "",
         }
-        return _run_bridge_op(bridge, "delete_object", bridge_params)
+        result = _run_bridge_op(bridge, "delete_object", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return result
 
     # ------------------------------------------------------------------
     # export_step
@@ -3591,6 +3651,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "export_step", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return StepExportResult(
             document_id=params.document_id,
@@ -3631,6 +3693,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "boolean_cut", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return BooleanCutResult(
             document_id=params.document_id,
@@ -3675,6 +3739,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "boolean_fuse", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return BooleanFuseResult(
             document_id=params.document_id,
@@ -3720,6 +3786,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "boolean_common", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return BooleanCommonResult(
             document_id=params.document_id,
@@ -3758,6 +3826,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "create_sketch", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return CreateSketchResult(
             document_id=params.document_id,
@@ -3791,6 +3861,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "create_body", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return CreateBodyResult(
             document_id=params.document_id,
@@ -3841,6 +3913,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_add_rectangle", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchAddRectangleResult(
             document_id=params.document_id,
@@ -3886,6 +3960,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_add_circle", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchAddCircleResult(
             document_id=params.document_id,
@@ -3943,6 +4019,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_add_triangle", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchAddTriangleResult(
             document_id=params.document_id,
@@ -3999,6 +4077,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_add_ellipse", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchAddEllipseResult(
             document_id=params.document_id,
@@ -4054,6 +4134,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_add_regular_polygon", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchAddRegularPolygonResult(
             document_id=params.document_id,
@@ -4098,6 +4180,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_add_polygon", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchAddPolygonResult(
             document_id=params.document_id,
@@ -4134,6 +4218,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "inspect_sketch", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return InspectSketchResult(
             document_id=params.document_id,
@@ -4174,6 +4260,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "inspect_sketch_profiles", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return InspectSketchProfilesResult(
             document_id=params.document_id,
@@ -4212,6 +4300,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "select_sketch_profile", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SelectSketchProfileResult(
             document_id=params.document_id,
@@ -4260,6 +4350,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
         if params.name is not None:
             bridge_params["name"] = params.name
         result = _run_bridge_op(bridge, "sketch_add_constraint", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchAddConstraintResult(
             document_id=params.document_id,
@@ -4304,6 +4396,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_delete_constraint", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchDeleteConstraintResult(
             document_id=params.document_id,
@@ -4358,6 +4452,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
         if params.name is not None:
             bridge_params["name"] = params.name
         result = _run_bridge_op(bridge, "sketch_edit_constraint", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchEditConstraintResult(
             document_id=params.document_id,
@@ -4401,6 +4497,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_delete_geometry", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchDeleteGeometryResult(
             document_id=params.document_id,
@@ -4451,6 +4549,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_edit_line", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchEditLineResult(
             document_id=params.document_id,
@@ -4499,6 +4599,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_edit_circle", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchEditCircleResult(
             document_id=params.document_id,
@@ -4558,6 +4660,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_edit_ellipse", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchEditEllipseResult(
             document_id=params.document_id,
@@ -4620,6 +4724,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_edit_rectangle", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchEditRectangleResult(
             document_id=params.document_id,
@@ -4675,6 +4781,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_edit_triangle", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchEditTriangleResult(
             document_id=params.document_id,
@@ -4734,6 +4842,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_edit_regular_polygon", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchEditRegularPolygonResult(
             document_id=params.document_id,
@@ -4791,6 +4901,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_edit_polygon", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchEditPolygonResult(
             document_id=params.document_id,
@@ -4840,6 +4952,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_pad", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchPadResult(
             document_id=params.document_id,
@@ -4893,6 +5007,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_pocket", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchPocketResult(
             document_id=params.document_id,
@@ -4938,6 +5054,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_attach_support", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchAttachSupportResult(
             document_id=params.document_id,
@@ -4988,6 +5106,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_add_external_geometry", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchAddExternalGeometryResult(
             document_id=params.document_id,
@@ -5042,6 +5162,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_revolution", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchRevolutionResult(
             document_id=params.document_id,
@@ -5095,6 +5217,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_groove", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchGrooveResult(
             document_id=params.document_id,
@@ -5144,6 +5268,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_additive_pipe", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchAdditivePipeResult(
             document_id=params.document_id,
@@ -5193,6 +5319,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_subtractive_pipe", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchSubtractivePipeResult(
             document_id=params.document_id,
@@ -5241,6 +5369,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_additive_loft", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchAdditiveLoftResult(
             document_id=params.document_id,
@@ -5291,6 +5421,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_subtractive_loft", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchSubtractiveLoftResult(
             document_id=params.document_id,
@@ -5342,6 +5474,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "sketch_hole", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SketchHoleResult(
             document_id=params.document_id,
@@ -5391,6 +5525,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "partdesign_fillet", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return PartDesignFilletResult(
             document_id=params.document_id,
@@ -5439,6 +5575,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "partdesign_chamfer", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return PartDesignChamferResult(
             document_id=params.document_id,
@@ -5489,6 +5627,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "partdesign_linear_pattern", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return PartDesignLinearPatternResult(
             document_id=params.document_id,
@@ -5549,6 +5689,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "partdesign_polar_pattern", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return PartDesignPolarPatternResult(
             document_id=params.document_id,
@@ -5597,6 +5739,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "partdesign_mirrored", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return PartDesignMirroredResult(
             document_id=params.document_id,
@@ -5653,6 +5797,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "partdesign_thickness", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return PartDesignThicknessResult(
             document_id=params.document_id,
@@ -5702,6 +5848,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "tank", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         info = ObjectInfo(
             name=params.object_name,
@@ -5743,6 +5891,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "tubular_coil", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         info = ObjectInfo(
             name=params.object_name,
@@ -5786,6 +5936,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "freecad_sweep_wire", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return SweepWireResult(
             document_id=params.document_id,
@@ -5826,6 +5978,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "create_snapshot", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return CreateSnapshotResult(
             document_id=params.document_id,
@@ -5855,6 +6009,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "list_snapshots", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return ListSnapshotsResult(
             document_id=params.document_id,
@@ -5887,6 +6043,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "restore_snapshot", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return RestoreSnapshotResult(
             document_id=result["document_id"],
@@ -5922,6 +6080,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "shape_diagnostics", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return ShapeDiagnosticsResult(
             document_id=params.document_id,
@@ -5966,6 +6126,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
         if params.subelement_name is not None:
             bridge_params["subelement_name"] = params.subelement_name
         result = _run_bridge_op(bridge, "topology_inspection", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return TopologyInspectionResult(
             document_id=params.document_id,
@@ -6005,6 +6167,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "reference_validation", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return ReferenceValidationResult(
             document_id=params.document_id,
@@ -6048,6 +6212,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "remove_splitter", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return RemoveSplitterResult(
             document_id=params.document_id,
@@ -6089,6 +6255,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "assembly_create", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return AssemblyCreateResult(
             document_id=params.document_id,
@@ -6133,6 +6301,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "assembly_add_component", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return AssemblyAddComponentResult(
             document_id=params.document_id,
@@ -6183,6 +6353,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "assembly_create_joint", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return AssemblyCreateJointResult(
             document_id=params.document_id,
@@ -6229,6 +6401,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "assembly_ground_component", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return AssemblyGroundComponentResult(
             document_id=params.document_id,
@@ -6264,6 +6438,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "assembly_solve", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return AssemblySolveResult(
             document_id=params.document_id,
@@ -6301,6 +6477,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "assembly_inspect", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
 
         return AssemblyInspectResult(
             document_id=params.document_id,

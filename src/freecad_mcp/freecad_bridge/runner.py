@@ -16446,7 +16446,9 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
 }
 
 
-def _canonical_envelope(op: str, handler_result: Any) -> dict[str, Any]:
+def _canonical_envelope(
+    op: str, handler_result: Any, *, request_id: str | None = None
+) -> dict[str, Any]:
     """Return a canonical response envelope for a handler's return value.
 
     Handlers for newer operations build their own envelope (``{"ok": ..., "result": ...}``)
@@ -16459,13 +16461,18 @@ def _canonical_envelope(op: str, handler_result: Any) -> dict[str, Any]:
         # carries it as an envelope so a malformed ``{"ok": False}`` cannot be
         # wrapped as an outer success.
         if not isinstance(handler_result["ok"], bool):
-            return _error_envelope(op, "ResponseError", "Handler returned a non-boolean 'ok'.")
+            return _error_envelope(
+                op, "ResponseError", "Handler returned a non-boolean 'ok'.", request_id=request_id
+            )
         envelope = dict(handler_result)
         envelope.setdefault("op", op)
         if envelope["ok"]:
             if "result" not in envelope:
                 return _error_envelope(
-                    op, "ResponseError", "Handler returned a success envelope without 'result'."
+                    op,
+                    "ResponseError",
+                    "Handler returned a success envelope without 'result'.",
+                    request_id=request_id,
                 )
         else:
             error = envelope.get("error")
@@ -16474,6 +16481,8 @@ def _canonical_envelope(op: str, handler_result: Any) -> dict[str, Any]:
                     "type": "OperationError",
                     "message": str(error) if error else "FreeCAD operation failed",
                 }
+            if request_id is not None and "request_id" not in envelope.get("error", {}):
+                envelope["error"]["request_id"] = request_id
         return envelope
 
     return {"ok": True, "op": op, "result": handler_result}
@@ -16483,25 +16492,38 @@ def handle_request(request: Mapping[str, Any]) -> dict[str, Any]:
     """Dispatch a request envelope. Never raises; failures become error envelopes."""
     op = request.get("op")
     params = request.get("params") or {}
+    request_id = request.get("request_id")
     if not isinstance(op, str):
-        return _error_envelope(None, "RequestError", "Missing or non-string 'op'.")
+        return _error_envelope(None, "RequestError", "Missing or non-string 'op'.", request_id=request_id)
     if not isinstance(params, dict):
-        return _error_envelope(op, "RequestError", "'params' must be an object.")
+        return _error_envelope(op, "RequestError", "'params' must be an object.", request_id=request_id)
 
     handler = OPERATIONS.get(op)
     if handler is None:
         known = ", ".join(sorted(OPERATIONS))
-        return _error_envelope(op, "UnknownOperationError", f"Unknown operation {op!r}. Known: {known}.")
+        return _error_envelope(op, "UnknownOperationError", f"Unknown operation {op!r}. Known: {known}.", request_id=request_id)
 
     try:
         handler_result = handler(params)
     except Exception as exc:  # noqa: BLE001 - report any handler failure to the parent
-        return _error_envelope(op, type(exc).__name__, str(exc))
-    return _canonical_envelope(op, handler_result)
+        return _error_envelope(op, type(exc).__name__, str(exc), request_id=request_id)
+    return _canonical_envelope(op, handler_result, request_id=request_id)
 
 
-def _error_envelope(op: str | None, error_type: str, message: str) -> dict[str, Any]:
-    return {"ok": False, "op": op, "error": {"type": error_type, "message": message}}
+def _error_envelope(
+    op: str | None,
+    error_type: str,
+    message: str,
+    *,
+    request_id: str | None = None,
+    stage: str | None = None,
+) -> dict[str, Any]:
+    error: dict[str, Any] = {"type": error_type, "message": message}
+    if request_id is not None:
+        error["request_id"] = request_id
+    if stage is not None:
+        error["stage"] = stage
+    return {"ok": False, "op": op, "error": error}
 
 
 def main(argv: list[str] | None = None) -> int:

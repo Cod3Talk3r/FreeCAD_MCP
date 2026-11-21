@@ -907,10 +907,22 @@ class DirectBackend:
                     if isinstance(error, dict):
                         message = str(error.get("message", "FreeCAD operation failed"))
                         error_type = str(error.get("type", "Error"))
+                        req_id = error.get("request_id")
+                        stage = error.get("stage")
+                        details = error.get("details")
                     else:
                         message = str(error or "FreeCAD operation failed")
                         error_type = "Error"
-                    raise FreeCadOperationError(message, error_type=error_type)
+                        req_id = None
+                        stage = None
+                        details = None
+                    raise FreeCadOperationError(
+                        message,
+                        error_type=error_type,
+                        request_id=req_id,
+                        stage=stage,
+                        details=details,
+                    )
             if not isinstance(result, dict):
                 raise FreeCadOperationError(
                     f"Unexpected bridge response format: {result!r}", error_type="BridgeError"
