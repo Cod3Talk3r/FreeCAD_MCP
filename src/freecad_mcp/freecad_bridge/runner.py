@@ -53,6 +53,7 @@ OP_BOOLEAN_CUT = "boolean_cut"
 OP_BOOLEAN_FUSE = "boolean_fuse"
 OP_BOOLEAN_COMMON = "boolean_common"
 OP_SET_PLACEMENT = "set_placement"
+OP_CREATE_WIRE = "create_wire"
 OP_GET_BODY_TIP = "get_body_tip"
 OP_SET_BODY_TIP = "set_body_tip"
 OP_REORDER_BODY_FEATURES = "reorder_body_features"
@@ -701,6 +702,49 @@ def _op_inspect_object(params: dict[str, Any]) -> dict[str, Any]:
                 info["placement_x"] = float(placement.Base.x)
                 info["placement_y"] = float(placement.Base.y)
                 info["placement_z"] = float(placement.Base.z)
+                rotation_quaternion = None
+                rotation_axis = None
+                rotation_angle_deg = None
+                try:
+                    rotation = placement.Rotation
+                    try:
+                        q = rotation.Q
+                        rotation_quaternion = [float(q[0]), float(q[1]), float(q[2]), float(q[3])]
+                    except Exception:
+                        rotation_quaternion = None
+                    try:
+                        axis = rotation.Axis
+                        angle = rotation.Angle
+                        if axis is not None:
+                            rotation_axis = [float(axis.x), float(axis.y), float(axis.z)]
+                        if angle is not None:
+                            rotation_angle_deg = float(angle)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+                if rotation_quaternion is not None:
+                    info["rotation_quaternion"] = rotation_quaternion
+                if rotation_axis is not None:
+                    info["rotation_axis"] = rotation_axis
+                if rotation_angle_deg is not None:
+                    info["rotation_angle_deg"] = rotation_angle_deg
+            except Exception:
+                pass
+        if hasattr(obj, "Shape") and obj.Shape is not None:
+            try:
+                bbox = obj.Shape.BoundBox
+                info["bounding_box"] = {
+                    "xmin": float(bbox.XMin),
+                    "xmax": float(bbox.XMax),
+                    "ymin": float(bbox.YMin),
+                    "ymax": float(bbox.YMax),
+                    "zmin": float(bbox.ZMin),
+                    "zmax": float(bbox.ZMax),
+                    "x_length": float(bbox.XLength),
+                    "y_length": float(bbox.YLength),
+                    "z_length": float(bbox.ZLength),
+                }
             except Exception:
                 pass
         if hasattr(obj, "Material"):
@@ -1773,9 +1817,12 @@ def _op_set_placement(params: dict[str, Any]) -> dict[str, Any]:
     x = params.get("x")
     y = params.get("y")
     z = params.get("z")
+    rotation_axis = params.get("rotation_axis")
+    rotation_angle_deg = params.get("rotation_angle_deg")
+    rotation_quaternion = params.get("rotation_quaternion")
     workspace_str = params.get("workspace") or ""
 
-    # Validate numeric inputs: must be present, finite numbers (reject NaN/inf).
+    # Validate numeric inputs: x, y, z must be present, finite numbers (reject NaN/inf).
     try:
         x_val = float(x)
         y_val = float(y)
@@ -1785,6 +1832,72 @@ def _op_set_placement(params: dict[str, Any]) -> dict[str, Any]:
     for name, val in (("x", x_val), ("y", y_val), ("z", z_val)):
         if math.isnan(val) or math.isinf(val):
             return {"ok": False, "op": "set_placement", "error": f"{name} must be a finite number."}
+
+    # Rotation validation: axis-angle and quaternion are mutually exclusive.
+    has_axis_angle = rotation_axis is not None or rotation_angle_deg is not None
+    has_quaternion = rotation_quaternion is not None
+    if has_axis_angle and has_quaternion:
+        return {
+            "ok": False,
+            "op": "set_placement",
+            "error": "rotation_axis/rotation_angle_deg and rotation_quaternion are mutually exclusive; provide only one rotation form.",
+        }
+
+    rotation = None  # None means preserve the object's existing rotation.
+    if has_axis_angle:
+        if rotation_axis is None or rotation_angle_deg is None:
+            return {
+                "ok": False,
+                "op": "set_placement",
+                "error": "rotation_axis and rotation_angle_deg must both be provided when using axis-angle rotation.",
+            }
+        if not isinstance(rotation_axis, list) or len(rotation_axis) != 3:
+            return {
+                "ok": False,
+                "op": "set_placement",
+                "error": "rotation_axis must be a list of 3 numbers [x, y, z].",
+            }
+        try:
+            axis_vals = [float(c) for c in rotation_axis]
+        except (TypeError, ValueError):
+            return {"ok": False, "op": "set_placement", "error": "rotation_axis components must be numeric."}
+        for c in axis_vals:
+            if math.isnan(c) or math.isinf(c):
+                return {"ok": False, "op": "set_placement", "error": "rotation_axis components must be finite numbers."}
+        axis_magnitude = math.sqrt(axis_vals[0] * axis_vals[0] + axis_vals[1] * axis_vals[1] + axis_vals[2] * axis_vals[2])
+        if axis_magnitude == 0.0:
+            return {"ok": False, "op": "set_placement", "error": "rotation_axis must be a non-zero vector."}
+        try:
+            angle_val = float(rotation_angle_deg)
+        except (TypeError, ValueError):
+            return {"ok": False, "op": "set_placement", "error": "rotation_angle_deg must be numeric."}
+        if math.isnan(angle_val) or math.isinf(angle_val):
+            return {"ok": False, "op": "set_placement", "error": "rotation_angle_deg must be a finite number."}
+        rotation = ("axis_angle", axis_vals, angle_val)
+    elif has_quaternion:
+        if not isinstance(rotation_quaternion, list) or len(rotation_quaternion) != 4:
+            return {
+                "ok": False,
+                "op": "set_placement",
+                "error": "rotation_quaternion must be a list of 4 numbers [x, y, z, w].",
+            }
+        try:
+            quat_vals = [float(c) for c in rotation_quaternion]
+        except (TypeError, ValueError):
+            return {"ok": False, "op": "set_placement", "error": "rotation_quaternion components must be numeric."}
+        for c in quat_vals:
+            if math.isnan(c) or math.isinf(c):
+                return {"ok": False, "op": "set_placement", "error": "rotation_quaternion components must be finite numbers."}
+        quat_magnitude = math.sqrt(sum(c * c for c in quat_vals))
+        if quat_magnitude == 0.0:
+            return {"ok": False, "op": "set_placement", "error": "rotation_quaternion must be a non-zero quaternion."}
+        if abs(quat_magnitude - 1.0) > 1e-6:
+            return {
+                "ok": False,
+                "op": "set_placement",
+                "error": f"rotation_quaternion must be unit-length (magnitude {quat_magnitude:.6f}, expected 1.0).",
+            }
+        rotation = ("quaternion", quat_vals, None)
 
     SUPPORTED_TYPES = {"Box", "Cylinder", "Feature"}
 
@@ -1846,8 +1959,15 @@ def _op_set_placement(params: dict[str, Any]) -> dict[str, Any]:
                 pass
 
         current_placement = obj.Placement
-        rotation = current_placement.Rotation
-        obj.Placement = _FC.Placement(_FC.Vector(x_val, y_val, z_val), rotation)
+        if rotation is None:
+            rotation_obj = current_placement.Rotation
+        elif rotation[0] == "axis_angle":
+            _, axis_vals, angle_val = rotation
+            rotation_obj = _FC.Rotation(_FC.Vector(axis_vals[0], axis_vals[1], axis_vals[2]), angle_val)
+        else:
+            _, quat_vals, _ = rotation
+            rotation_obj = _FC.Rotation(quat_vals[0], quat_vals[1], quat_vals[2], quat_vals[3])
+        obj.Placement = _FC.Placement(_FC.Vector(x_val, y_val, z_val), rotation_obj)
         doc.recompute()
 
         fcstd_path = wks.document_path(normalized)
@@ -1867,15 +1987,325 @@ def _op_set_placement(params: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "op": "set_placement", "error": f"FreeCAD error: {exc}"}
 
     ws_mod.release_lock(lock_path, pid)
+    try:
+        result_rotation = obj.Placement.Rotation
+        result_q = result_rotation.Q
+        result_quaternion = [float(result_q[0]), float(result_q[1]), float(result_q[2]), float(result_q[3])]
+        result_axis = [float(result_rotation.Axis.x), float(result_rotation.Axis.y), float(result_rotation.Axis.z)]
+        result_angle = float(result_rotation.Angle)
+    except Exception:
+        result_quaternion = None
+        result_axis = None
+        result_angle = None
+    result_payload: dict[str, Any] = {
+        "document_id": normalized,
+        "object_name": object_name,
+        "x": x_val,
+        "y": y_val,
+        "z": z_val,
+        "placement_x": x_val,
+        "placement_y": y_val,
+        "placement_z": z_val,
+        "meta_before": meta_before,
+    }
+    if result_quaternion is not None:
+        result_payload["rotation_quaternion"] = result_quaternion
+    if result_axis is not None:
+        result_payload["rotation_axis"] = result_axis
+    if result_angle is not None:
+        result_payload["rotation_angle_deg"] = result_angle
     return {
         "ok": True,
         "op": "set_placement",
+        "result": result_payload,
+    }
+
+
+# ---------------------------------------------------------------------------
+# New operation handlers for Wire / Spine creation
+# ---------------------------------------------------------------------------
+
+def _op_create_wire(params: dict[str, Any]) -> dict[str, Any]:
+    """Create a standalone Part::Feature holding a Wire from a list of points.
+
+    The wire is created as a standalone ``Part::Feature`` (``doc.addObject(
+    "Part::Feature", wire_name)``) and is deliberately *not* added to any
+    ``Body.Group``, keeping it suitable as a spine for
+    ``sketch_additive_pipe`` / ``sketch_subtractive_pipe`` (FreeCAD 1.1.4
+    rejects adding a wire-holding ``Part::Feature`` to a Body).
+
+    ``points`` must contain at least 2 {x, y, z} entries with finite
+    coordinates and no zero-length consecutive segments.  When ``closed`` is
+    true the last point connects back to the first (first != last is required).
+
+    The document is locked, recomputed, saved atomically, and its revision is
+    bumped on success.  On failure the lock is released and the on-disk
+    document is left unmodified.
+    """
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+
+    document_id = params.get("document_id") or ""
+    wire_name_raw = params.get("wire_name", "") or ""
+    segments_raw = params.get("segments")
+    points_raw = params.get("points")
+    closed_raw = params.get("closed", False)
+    workspace_str = params.get("workspace") or ""
+
+    if not wire_name_raw.strip():
+        return {"ok": False, "op": "create_wire", "error": "wire_name must not be empty."}
+    wire_name = str(wire_name_raw)
+
+    if not isinstance(closed_raw, bool):
+        return {"ok": False, "op": "create_wire", "error": "closed must be a boolean."}
+    closed = bool(closed_raw)
+
+    import FreeCAD as _FC  # noqa: PLC0415 - imported lazily inside FreeCAD runtime
+    import Part as _Part  # noqa: PLC0415 - Part module needed for wire construction
+
+    _CONNECT_TOL = 1e-6
+
+    def _vec_from_point(pt: Any, field: str) -> _FC.Vector:
+        if not isinstance(pt, dict):
+            raise ValueError(f"{field} must be an object with 'x', 'y', 'z'.")
+        try:
+            px = float(pt.get("x"))
+            py = float(pt.get("y"))
+            pz = float(pt.get("z"))
+        except (TypeError, ValueError):
+            raise ValueError(f"{field} coordinates must be numeric.")
+        if math.isnan(px) or math.isinf(px) or math.isnan(py) or math.isinf(py) or math.isnan(pz) or math.isinf(pz):
+            raise ValueError(f"{field} must contain finite numbers.")
+        return _FC.Vector(px, py, pz)
+
+    def _points_equal(a: _FC.Vector, b: _FC.Vector) -> bool:
+        return (
+            abs(a.x - b.x) <= _CONNECT_TOL
+            and abs(a.y - b.y) <= _CONNECT_TOL
+            and abs(a.z - b.z) <= _CONNECT_TOL
+        )
+
+    segments: list[dict[str, Any]] = []
+    if segments_raw is not None:
+        # Segment-based API (supports lines and arcs).
+        if not isinstance(segments_raw, list) or len(segments_raw) < 1:
+            return {
+                "ok": False,
+                "op": "create_wire",
+                "error": "segments must be a non-empty list of wire segments.",
+            }
+        for idx, seg in enumerate(segments_raw):
+            field = f"segments[{idx}]"
+            if not isinstance(seg, dict):
+                return {
+                    "ok": False,
+                    "op": "create_wire",
+                    "error": f"{field} must be an object.",
+                }
+            seg_type = seg.get("type")
+            if seg_type not in ("line", "arc"):
+                return {
+                    "ok": False,
+                    "op": "create_wire",
+                    "error": f"{field}.type must be 'line' or 'arc', got {seg_type!r}.",
+                }
+            try:
+                start = _vec_from_point(seg.get("start"), f"{field}.start")
+                end = _vec_from_point(seg.get("end"), f"{field}.end")
+            except ValueError as exc:
+                return {"ok": False, "op": "create_wire", "error": str(exc)}
+            middle = None
+            if seg_type == "arc":
+                if seg.get("middle") is None:
+                    return {
+                        "ok": False,
+                        "op": "create_wire",
+                        "error": f"{field}.middle is required for arc segments.",
+                    }
+                try:
+                    middle = _vec_from_point(seg.get("middle"), f"{field}.middle")
+                except ValueError as exc:
+                    return {"ok": False, "op": "create_wire", "error": str(exc)}
+            segments.append({"type": seg_type, "start": start, "end": end, "middle": middle})
+    else:
+        # Backward-compatible points-based API.
+        if not isinstance(points_raw, list) or len(points_raw) < 2:
+            return {
+                "ok": False,
+                "op": "create_wire",
+                "error": "points must be a list of at least 2 {x, y, z} objects.",
+            }
+        seen_points: list[_FC.Vector] = []
+        for idx, pt in enumerate(points_raw):
+            try:
+                vectors_pt = _vec_from_point(pt, f"points[{idx}]")
+            except ValueError as exc:
+                return {"ok": False, "op": "create_wire", "error": str(exc)}
+            seen_points.append(vectors_pt)
+        pair_count = len(seen_points) if closed else len(seen_points) - 1
+        for i in range(pair_count):
+            a = seen_points[i]
+            b = seen_points[(i + 1) % len(seen_points)]
+            if _points_equal(a, b):
+                return {
+                    "ok": False,
+                    "op": "create_wire",
+                    "error": f"points[{i}] and points[{(i + 1) % len(seen_points)}] are identical (zero-length segment).",
+                }
+        for i in range(len(seen_points) - 1):
+            segments.append(
+                {"type": "line", "start": seen_points[i], "end": seen_points[i + 1], "middle": None}
+            )
+        if closed:
+            segments.append({"type": "line", "start": seen_points[-1], "end": seen_points[0], "middle": None})
+
+    # Build edges from segments.
+    edges: list[Any] = []
+    for idx, seg in enumerate(segments):
+        field = f"segments[{idx}]"
+        try:
+            if seg["type"] == "line":
+                edge = _Part.makeLine(seg["start"], seg["end"])
+            else:
+                arc = _Part.Arc(seg["start"], seg["middle"], seg["end"])
+                edge = arc.toShape()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "op": "create_wire",
+                "error": f"{field}: failed to create {seg['type']} edge: {exc}",
+            }
+        if edge is None or edge.isNull():
+            return {
+                "ok": False,
+                "op": "create_wire",
+                "error": f"{field}: {seg['type']} edge is null or degenerate.",
+            }
+        edges.append(edge)
+
+    # Validate connectivity between consecutive edges.
+    for i in range(len(edges) - 1):
+        end_pt = edges[i].Vertexes[-1].Point
+        start_pt = edges[i + 1].Vertexes[0].Point
+        if not _points_equal(end_pt, start_pt):
+            return {
+                "ok": False,
+                "op": "create_wire",
+                "error": (
+                    f"segments[{i}] end ({end_pt.x:.6f},{end_pt.y:.6f},{end_pt.z:.6f}) "
+                    f"does not connect to segments[{i+1}] start "
+                    f"({start_pt.x:.6f},{start_pt.y:.6f},{start_pt.z:.6f}). "
+                    f"Consecutive edges must connect within {_CONNECT_TOL} mm."
+                ),
+            }
+
+    # For closed wires, require the last edge to connect back to the first.
+    if closed and len(edges) > 1:
+        end_pt = edges[-1].Vertexes[-1].Point
+        start_pt = edges[0].Vertexes[0].Point
+        if not _points_equal(end_pt, start_pt):
+            return {
+                "ok": False,
+                "op": "create_wire",
+                "error": (
+                    f"closed wire: last segment end ({end_pt.x:.6f},{end_pt.y:.6f},{end_pt.z:.6f}) "
+                    f"does not connect to first segment start "
+                    f"({start_pt.x:.6f},{start_pt.y:.6f},{start_pt.z:.6f})."
+                ),
+            }
+
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "op": "create_wire", "error": str(exc)}
+
+    try:
+        wks = (
+            ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+        )
+    except Exception as exc:
+        return {"ok": False, "op": "create_wire", "error": f"workspace error: {exc}"}
+
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    lock_status = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if lock_status.get("status") != "acquired" and lock_status.get("status") != "reacquired":
+        return {"ok": False, "op": "create_wire", "error": lock_status.get("error", "lock failed")}
+
+    meta_before = ws_mod.read_meta(wks.meta_path(normalized))
+
+    def _fail(message: str) -> dict[str, Any]:
+        ws_mod.release_lock(lock_path, pid)
+        return {"ok": False, "op": "create_wire", "error": message}
+
+    try:
+        doc = _open_existing_document(_FC, wks, normalized)
+
+        if doc.getObject(wire_name) is not None:
+            return _fail(f"object '{wire_name}' already exists in document '{normalized}'.")
+
+        # Assemble ordered edges into a single Part::Wire.
+        wire = _Part.Wire(edges)
+        if wire is None:
+            return _fail("Wire creation returned no shape.")
+        try:
+            if not bool(wire.isValid()):
+                return _fail("Created wire is not valid.")
+        except Exception:
+            pass
+        if getattr(wire, "ShapeType", "") != "Wire":
+            return _fail(f"Created shape is not a Wire (type: {getattr(wire, 'ShapeType', '')}).")
+        edge_count = len(edges)
+
+        # Allocate the object name without touching existing objects.
+        actual_name = wire_name
+        counter = 0
+        while doc.getObject(actual_name) is not None:
+            counter += 1
+            actual_name = f"{wire_name}_{counter}"
+
+        result_obj = doc.addObject("Part::Feature", actual_name)
+        result_obj.Shape = wire
+        doc.recompute()
+
+        fcstd_path = wks.document_path(normalized)
+
+        def _write_tmp(tmp_path: str) -> None:
+            doc.saveAs(str(tmp_path))
+
+        ws_mod.atomic_save(fcstd_path, _write_tmp)
+
+        meta = ws_mod.read_meta(wks.meta_path(normalized))
+        meta["revision"] = meta.get("revision", 0) + 1
+        meta["last_modified_at"] = datetime.now(timezone.utc).isoformat()
+        ws_mod.write_meta(wks.meta_path(normalized), meta)
+
+        bbox = wire.BoundBox
+    except Exception as exc:
+        return _fail(f"FreeCAD error: {exc}")
+
+    ws_mod.release_lock(lock_path, pid)
+    return {
+        "ok": True,
+        "op": "create_wire",
         "result": {
             "document_id": normalized,
-            "object_name": object_name,
-            "x": x_val,
-            "y": y_val,
-            "z": z_val,
+            "object_name": actual_name,
+            "wire_name": actual_name,
+            "type": "Part::Feature",
+            "shape_type": "Wire",
+            "edge_count": edge_count,
+            "is_closed": closed,
+            "bounding_box": {
+                "xmin": float(bbox.XMin),
+                "xmax": float(bbox.XMax),
+                "ymin": float(bbox.YMin),
+                "ymax": float(bbox.YMax),
+                "zmin": float(bbox.ZMin),
+                "zmax": float(bbox.ZMax),
+                "x_length": float(bbox.XLength),
+                "y_length": float(bbox.YLength),
+                "z_length": float(bbox.ZLength),
+            },
             "meta_before": meta_before,
         },
     }
@@ -15524,6 +15954,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_BOOLEAN_FUSE: _op_boolean_fuse,
     OP_BOOLEAN_COMMON: _op_boolean_common,
     OP_SET_PLACEMENT: _op_set_placement,
+    OP_CREATE_WIRE: _op_create_wire,
     OP_GET_BODY_TIP: _op_get_body_tip,
     OP_SET_BODY_TIP: _op_set_body_tip,
     OP_REORDER_BODY_FEATURES: _op_reorder_body_features,

@@ -37,6 +37,7 @@ class ShapeInfo:
     face_count: int | None = None
     edge_count: int | None = None
     vertex_count: int | None = None
+    bounding_box: dict[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +109,12 @@ def _build_shape_info(info: Mapping[str, Any]) -> ShapeInfo:
     width = info.get("width")
     height = info.get("height")
 
+    bbox = info.get("bounding_box")
+    if isinstance(bbox, Mapping):
+        bounding_box = {str(k): float(v) for k, v in bbox.items()}
+    else:
+        bounding_box = None
+
     return ShapeInfo(
         shape_type=str(shape_type),
         valid=bool(valid) if valid is not None else None,
@@ -120,6 +127,7 @@ def _build_shape_info(info: Mapping[str, Any]) -> ShapeInfo:
         face_count=None,
         edge_count=None,
         vertex_count=None,
+        bounding_box=bounding_box,
     )
 
 

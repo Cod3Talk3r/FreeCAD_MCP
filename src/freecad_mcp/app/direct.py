@@ -34,6 +34,126 @@ def validate_direct_request(op: str, params: Any) -> None:
                 )
         if "value" in params and params["value"] <= 0:
             raise ValueError("value must be positive")
+    elif op == "set_placement":
+        for key in ("x", "y", "z"):
+            try:
+                value = float(params.get(key))
+            except (TypeError, ValueError):
+                raise ValueError(f"{key} must be a finite number.")
+            if not math.isfinite(value):
+                raise ValueError(f"{key} must be a finite number.")
+        rotation_axis = params.get("rotation_axis")
+        rotation_angle_deg = params.get("rotation_angle_deg")
+        rotation_quaternion = params.get("rotation_quaternion")
+        has_axis_angle = rotation_axis is not None or rotation_angle_deg is not None
+        has_quaternion = rotation_quaternion is not None
+        if has_axis_angle and has_quaternion:
+            raise ValueError(
+                "rotation_axis/rotation_angle_deg and rotation_quaternion are "
+                "mutually exclusive; provide only one rotation form."
+            )
+        if has_axis_angle:
+            if rotation_axis is None or rotation_angle_deg is None:
+                raise ValueError(
+                    "rotation_axis and rotation_angle_deg must both be provided "
+                    "when using axis-angle rotation."
+                )
+            if not isinstance(rotation_axis, list) or len(rotation_axis) != 3:
+                raise ValueError("rotation_axis must be a list of 3 numbers [x, y, z].")
+            for c in rotation_axis:
+                try:
+                    cval = float(c)
+                except (TypeError, ValueError):
+                    raise ValueError("rotation_axis components must be numeric.")
+                if not math.isfinite(cval):
+                    raise ValueError("rotation_axis components must be finite numbers.")
+            magnitude = math.sqrt(sum(float(c) * float(c) for c in rotation_axis))
+            if magnitude == 0.0:
+                raise ValueError("rotation_axis must be a non-zero vector.")
+            try:
+                angle_val = float(rotation_angle_deg)
+            except (TypeError, ValueError):
+                raise ValueError("rotation_angle_deg must be numeric.")
+            if not math.isfinite(angle_val):
+                raise ValueError("rotation_angle_deg must be a finite number.")
+        if has_quaternion:
+            if not isinstance(rotation_quaternion, list) or len(rotation_quaternion) != 4:
+                raise ValueError("rotation_quaternion must be a list of 4 numbers [x, y, z, w].")
+            for c in rotation_quaternion:
+                try:
+                    cval = float(c)
+                except (TypeError, ValueError):
+                    raise ValueError("rotation_quaternion components must be numeric.")
+                if not math.isfinite(cval):
+                    raise ValueError("rotation_quaternion components must be finite numbers.")
+            magnitude = math.sqrt(sum(float(c) * float(c) for c in rotation_quaternion))
+            if magnitude == 0.0:
+                raise ValueError("rotation_quaternion must be a non-zero quaternion.")
+            if abs(magnitude - 1.0) > 1e-6:
+                raise ValueError(
+                    f"rotation_quaternion must be unit-length (magnitude {magnitude:.6f}, expected 1.0)."
+                )
+    elif op == "create_wire":
+        if not params.get("wire_name", "").strip():
+            raise ValueError("wire_name must not be empty.")
+        segments = params.get("segments")
+        closed = params.get("closed", False)
+        if not isinstance(closed, bool):
+            raise ValueError("closed must be a boolean.")
+        if segments is not None:
+            if not isinstance(segments, list) or len(segments) < 1:
+                raise ValueError("segments must be a non-empty list of wire segments.")
+            for idx, seg in enumerate(segments):
+                if not isinstance(seg, dict):
+                    raise ValueError(f"segments[{idx}] must be an object.")
+                if seg.get("type") not in ("line", "arc"):
+                    raise ValueError(f"segments[{idx}].type must be 'line' or 'arc'.")
+                for key in ("start", "end"):
+                    pt = seg.get(key)
+                    if not isinstance(pt, dict):
+                        raise ValueError(f"segments[{idx}].{key} must be an object with 'x', 'y', 'z'.")
+                    for c in ("x", "y", "z"):
+                        try:
+                            val = float(pt.get(c))
+                        except (TypeError, ValueError):
+                            raise ValueError(f"segments[{idx}].{key}.{c} must be numeric.")
+                        if not math.isfinite(val):
+                            raise ValueError(f"segments[{idx}].{key}.{c} must be finite.")
+                if seg.get("type") == "arc":
+                    mid = seg.get("middle")
+                    if not isinstance(mid, dict):
+                        raise ValueError(f"segments[{idx}].middle is required for arc segments.")
+                    for c in ("x", "y", "z"):
+                        try:
+                            val = float(mid.get(c))
+                        except (TypeError, ValueError):
+                            raise ValueError(f"segments[{idx}].middle.{c} must be numeric.")
+                        if not math.isfinite(val):
+                            raise ValueError(f"segments[{idx}].middle.{c} must be finite.")
+        else:
+            points = params.get("points")
+            if not isinstance(points, list) or len(points) < 2:
+                raise ValueError("points must be a list of at least 2 {x, y, z} objects.")
+            seen = []
+            for idx, pt in enumerate(points):
+                if not isinstance(pt, dict):
+                    raise ValueError(f"points[{idx}] must be an object with 'x', 'y', 'z'.")
+                try:
+                    px = float(pt.get("x"))
+                    py = float(pt.get("y"))
+                    pz = float(pt.get("z"))
+                except (TypeError, ValueError):
+                    raise ValueError(f"points[{idx}] coordinates must be numeric.")
+                for name, val in (("x", px), ("y", py), ("z", pz)):
+                    if not math.isfinite(val):
+                        raise ValueError(f"points[{idx}].{name} must be a finite number.")
+                seen.append((px, py, pz))
+            pair_count = len(seen) if closed else len(seen) - 1
+            for i in range(pair_count):
+                if seen[i] == seen[(i + 1) % len(seen)]:
+                    raise ValueError(
+                        f"points[{i}] and points[{(i + 1) % len(seen)}] are identical (zero-length segment)."
+                    )
     elif op == "boolean_cut":
         if "base_object" in params and "tool_object" in params and params["base_object"] == params["tool_object"]:
             raise ValueError("base_object and tool_object must be different")

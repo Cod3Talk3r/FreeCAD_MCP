@@ -36,6 +36,24 @@ from freecad_mcp.freecad_bridge.workspace import (
 _BOX_PROPS = {"Length", "Width", "Height"}
 _CYLINDER_PROPS = {"Radius", "Height"}
 
+_WIRE_CONNECT_TOLERANCE = 1e-6
+
+
+def _parse_wire_point(value: Any, field_name: str) -> tuple[float, float, float]:
+    """Parse a {x, y, z} point dict into a tuple of three finite floats."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{field_name} must be an object with 'x', 'y', 'z'.")
+    try:
+        px = float(value.get("x"))
+        py = float(value.get("y"))
+        pz = float(value.get("z"))
+    except (TypeError, ValueError):
+        raise ValueError(f"{field_name} coordinates must be numeric.")
+    for name, val in (("x", px), ("y", py), ("z", pz)):
+        if math.isnan(val) or math.isinf(val):
+            raise ValueError(f"{field_name}.{name} must be a finite number.")
+    return (px, py, pz)
+
 # ---------------------------------------------------------------------------
 # Output schemas
 # ---------------------------------------------------------------------------
@@ -84,6 +102,44 @@ class ObjectInfo(BaseModel):
         description=(
             "Names of objects that depend on this object (native InList). "
             "Stable internal object names, not mutable Labels."
+        ),
+    )
+    placement_x: Optional[float] = Field(
+        default=None, description="Placement translation X in mm, when available."
+    )
+    placement_y: Optional[float] = Field(
+        default=None, description="Placement translation Y in mm, when available."
+    )
+    placement_z: Optional[float] = Field(
+        default=None, description="Placement translation Z in mm, when available."
+    )
+    rotation_quaternion: Optional[list[float]] = Field(
+        default=None,
+        description=(
+            "Placement rotation as a quaternion [x, y, z, w], when available. "
+            "Omitted/null when the object has no readable Placement."
+        ),
+    )
+    rotation_axis: Optional[list[float]] = Field(
+        default=None,
+        description=(
+            "Placement rotation axis [x, y, z] (axis-angle form), when available. "
+            "Omitted/null when the object has no readable Placement."
+        ),
+    )
+    rotation_angle_deg: Optional[float] = Field(
+        default=None,
+        description=(
+            "Placement rotation angle in degrees (axis-angle form), when "
+            "available. Omitted/null when the object has no readable Placement."
+        ),
+    )
+    bounding_box: Optional[dict[str, float]] = Field(
+        default=None,
+        description=(
+            "Object bounding box with keys xmin/xmax/ymin/ymax/zmin/zmax and "
+            "x_length/y_length/z_length, when a readable Shape exists. "
+            "Omitted/null when unavailable."
         ),
     )
 
@@ -1486,8 +1542,86 @@ class SetPlacementParams(BaseModel):
     x: float = Field(description="New X position in millimetres.")
     y: float = Field(description="New Y position in millimetres.")
     z: float = Field(description="New Z position in millimetres.")
+    rotation_axis: Optional[list[float]] = Field(
+        default=None,
+        description=(
+            "Rotation axis [x, y, z] used together with rotation_angle_deg "
+            "(axis-angle form). Mutually exclusive with rotation_quaternion."
+        ),
+    )
+    rotation_angle_deg: Optional[float] = Field(
+        default=None,
+        description=(
+            "Rotation angle in degrees used together with rotation_axis "
+            "(axis-angle form). Mutually exclusive with rotation_quaternion."
+        ),
+    )
+    rotation_quaternion: Optional[list[float]] = Field(
+        default=None,
+        description=(
+            "Rotation as a quaternion [x, y, z, w]. Mutually exclusive with "
+            "rotation_axis + rotation_angle_deg."
+        ),
+    )
     workspace: Optional[str] = Field(
         default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace."
+    )
+
+
+class CreateWireParams(BaseModel):
+    """Parameters for creating a standalone Wire (spine) from a list of points."""
+
+    document_id: str = Field(description="Existing document to add the wire to.")
+    wire_name: str = Field(default="Wire1", description="Name for the new wire object.")
+    points: list[dict[str, Any]] = Field(
+        default=[],
+        description=(
+            "Ordered list of at least 2 {x, y, z} vertex coordinates in "
+            "millimetres. Consecutive duplicates (zero-length segments) are "
+            "rejected.  Ignored when ``segments`` is provided."
+        ),
+    )
+    closed: bool = Field(
+        default=False,
+        description=(
+            "When true, the last point connects back to the first, forming a "
+            "closed loop.  Requires first != last.  Only meaningful with the "
+            "``points``-based API."
+        ),
+    )
+    segments: Optional[list["WireSegment"]] = Field(
+        default=None,
+        description=(
+            "Ordered list of wire segments (lines and arcs) used instead of "
+            "``points`` when provided.  Segments are assembled in caller order "
+            "into a single connected wire.  Each segment must connect to the "
+            "next within a geometric tolerance of 1e-6 mm; for closed wires "
+            "the final edge must also connect back to the first."
+        ),
+    )
+    workspace: Optional[str] = Field(
+        default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace."
+    )
+
+
+class WireSegment(BaseModel):
+    """A single wire segment: either a straight line or a circular arc."""
+
+    type: str = Field(
+        description="Segment type: 'line' or 'arc'."
+    )
+    start: dict[str, Any] = Field(
+        description="Start point {x, y, z} in millimetres."
+    )
+    end: dict[str, Any] = Field(
+        description="End point {x, y, z} in millimetres."
+    )
+    middle: Optional[dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "Middle point on the arc {x, y, z} in millimetres.  Required for "
+            "arc segments; ignored for line segments."
+        ),
     )
 
 
@@ -2720,6 +2854,15 @@ def _register_tools(server: Any, settings: Settings) -> None:
             if math.isnan(value) or math.isinf(value):
                 raise ValueError(f"{name} must be a finite number.")
 
+        # Mutual-exclusivity pre-check for rotation forms.
+        has_axis_angle = params.rotation_axis is not None or params.rotation_angle_deg is not None
+        has_quaternion = params.rotation_quaternion is not None
+        if has_axis_angle and has_quaternion:
+            raise ValueError(
+                "rotation_axis/rotation_angle_deg and rotation_quaternion are "
+                "mutually exclusive; provide only one rotation form."
+            )
+
         bridge = _make_bridge(settings)
         bridge_params: dict[str, Any] = {
             "document_id": params.document_id,
@@ -2729,6 +2872,12 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "z": params.z,
             "workspace": params.workspace or "",
         }
+        if params.rotation_axis is not None:
+            bridge_params["rotation_axis"] = params.rotation_axis
+        if params.rotation_angle_deg is not None:
+            bridge_params["rotation_angle_deg"] = params.rotation_angle_deg
+        if params.rotation_quaternion is not None:
+            bridge_params["rotation_quaternion"] = params.rotation_quaternion
         result = _run_bridge_op(bridge, "set_placement", bridge_params)
 
         info = ObjectInfo(
@@ -2740,6 +2889,120 @@ def _register_tools(server: Any, settings: Settings) -> None:
             width=result.get("width"),
             height=result.get("height"),
             radius=result.get("radius"),
+            placement_x=result.get("placement_x"),
+            placement_y=result.get("placement_y"),
+            placement_z=result.get("placement_z"),
+            rotation_quaternion=result.get("rotation_quaternion"),
+            rotation_axis=result.get("rotation_axis"),
+            rotation_angle_deg=result.get("rotation_angle_deg"),
+        )
+        return info
+
+    # ------------------------------------------------------------------
+    # create_wire
+    # ------------------------------------------------------------------
+    @server.tool(
+        name="create_wire",
+        title="Create wire",
+        description=(
+            "Create a standalone Part::Feature holding a Wire from a list of "
+            "points or from ordered line/arc segments.  The wire is kept "
+            "outside any PartDesign Body.Group so it can be used as a spine "
+            "for sketch_additive_pipe / sketch_subtractive_pipe.  Points must "
+            "number at least 2 with finite coordinates and no zero-length "
+            "consecutive segments.  When closed is true, the last point "
+            "connects back to the first.  Alternatively, ``segments`` provides "
+            "an ordered list of line and arc segments (arc defined by start, "
+            "middle, end points) assembled into one connected wire.  The "
+            "document is locked, recomputed, saved atomically, and its "
+            "revision is bumped."
+        ),
+        structured_output=True,
+    )
+    def create_wire_tool(params: CreateWireParams) -> ObjectInfo:
+        """Create a wire from points or segments and return its info."""
+        # Manual validation before delegating to the bridge.
+        if not params.wire_name.strip():
+            raise ValueError("wire_name must not be empty.")
+        if not isinstance(params.closed, bool):
+            raise ValueError("closed must be a boolean.")
+
+        segments = params.segments
+        if segments is not None:
+            if not isinstance(segments, list) or len(segments) < 1:
+                raise ValueError("segments must be a non-empty list of wire segments.")
+            seen_segments: list[dict[str, Any]] = []
+            for idx, segment in enumerate(segments):
+                seg = segment.model_dump()
+                seg_type = seg.get("type")
+                if seg_type not in ("line", "arc"):
+                    raise ValueError(
+                        f"segments[{idx}].type must be 'line' or 'arc', got {seg_type!r}."
+                    )
+                _parse_wire_point(seg.get("start"), f"segments[{idx}].start")
+                _parse_wire_point(seg.get("end"), f"segments[{idx}].end")
+                if seg_type == "arc":
+                    if seg.get("middle") is None:
+                        raise ValueError(
+                            f"segments[{idx}].middle is required for arc segments."
+                        )
+                    _parse_wire_point(
+                        seg.get("middle"), f"segments[{idx}].middle"
+                    )
+                seen_segments.append(seg)
+        else:
+            # Backward-compatible points-based API.
+            if not isinstance(params.points, list) or len(params.points) < 2:
+                raise ValueError(
+                    "points must be a list of at least 2 {x, y, z} objects."
+                )
+            seen_segments = []
+            seen_points: list[tuple[float, float, float]] = []
+            for idx, pt in enumerate(params.points):
+                px, py, pz = _parse_wire_point(pt, f"points[{idx}]")
+                seen_points.append((px, py, pz))
+            pair_count = len(seen_points) if params.closed else len(seen_points) - 1
+            for i in range(pair_count):
+                a = seen_points[i]
+                b = seen_points[(i + 1) % len(seen_points)]
+                if a == b:
+                    raise ValueError(
+                        f"points[{i}] and points[{(i + 1) % len(seen_points)}] are "
+                        f"identical (zero-length segment)."
+                    )
+            for i in range(len(seen_points) - 1):
+                a = seen_points[i]
+                b = seen_points[i + 1]
+                seen_segments.append(
+                    {
+                        "type": "line",
+                        "start": {"x": a[0], "y": a[1], "z": a[2]},
+                        "end": {"x": b[0], "y": b[1], "z": b[2]},
+                        "middle": None,
+                    }
+                )
+
+        bridge = _make_bridge(settings)
+        bridge_params: dict[str, Any] = {
+            "document_id": params.document_id,
+            "wire_name": params.wire_name,
+            "segments": seen_segments if segments is not None else None,
+            "points": params.points,
+            "closed": params.closed,
+            "workspace": params.workspace or "",
+        }
+        result = _run_bridge_op(bridge, "create_wire", bridge_params)
+
+        raw_info = result.get("info", result) if isinstance(result, dict) else {}
+        info = ObjectInfo(
+            name=result.get("object_name", params.wire_name),
+            type=result.get("type", ""),
+            shape_type=result.get("shape_type"),
+            volume=result.get("volume"),
+            placement_x=result.get("placement_x"),
+            placement_y=result.get("placement_y"),
+            placement_z=result.get("placement_z"),
+            bounding_box=result.get("bounding_box"),
         )
         return info
 
@@ -2929,6 +3192,13 @@ def _register_tools(server: Any, settings: Settings) -> None:
             radius=raw_info.get("radius"),
             depends_on=raw_info.get("depends_on", []),
             depended_on_by=raw_info.get("depended_on_by", []),
+            placement_x=raw_info.get("placement_x"),
+            placement_y=raw_info.get("placement_y"),
+            placement_z=raw_info.get("placement_z"),
+            rotation_quaternion=raw_info.get("rotation_quaternion"),
+            rotation_axis=raw_info.get("rotation_axis"),
+            rotation_angle_deg=raw_info.get("rotation_angle_deg"),
+            bounding_box=raw_info.get("bounding_box"),
         )
 
     # ------------------------------------------------------------------
