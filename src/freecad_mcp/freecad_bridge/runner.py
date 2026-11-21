@@ -49,6 +49,7 @@ OP_SAVE_DOCUMENT = "save_document"
 OP_EXPORT_STEP = "export_step"
 OP_TANK = "tank"
 OP_TUBULAR_COIL = "tubular_coil"
+OP_SWEEP_WIRE = "freecad_sweep_wire"
 OP_BOOLEAN_CUT = "boolean_cut"
 OP_BOOLEAN_FUSE = "boolean_fuse"
 OP_BOOLEAN_COMMON = "boolean_common"
@@ -1313,6 +1314,197 @@ def _op_tubular_coil(params: dict[str, Any]) -> dict[str, Any]:
             "tube_radius": tube_radius,
             "num_turns": num_turns,
             "pitch": pitch,
+            "meta_before": meta_before,
+        },
+    }
+
+
+def _op_sweep_wire(params: dict[str, Any]) -> dict[str, Any]:
+    """Sweep a circular profile along an existing standalone Wire into one solid.
+
+    Uses the native FreeCAD Part API: ``Part.makeCircle`` for the profile,
+    positioned perpendicular to the spine tangent at the wire's start point,
+    then ``Wire.makePipeShell([profile], isSolid=True, isFrenet=False,
+    transition=0)`` to sweep the complete wire in one continuous pass and
+    produce a single Solid.  No PartDesign Body or base Pad is required and the
+    result is a standalone ``Part::Feature`` that is not fused into anything.
+
+    The document is locked exclusively, recomputed, saved atomically, and its
+    revision is bumped on success.  On failure the lock is released and the
+    on-disk document is left unmodified.
+    """
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+
+    document_id = params.get("document_id") or ""
+    spine_object_name_raw = params.get("spine_object_name", "")
+    diameter_raw = params.get("diameter")
+    object_name_raw = params.get("object_name", "ProcessCoilTube")
+    workspace_str = params.get("workspace") or ""
+
+    if not str(spine_object_name_raw).strip():
+        return {"ok": False, "op": "freecad_sweep_wire", "error": "spine_object_name must not be empty."}
+    spine_object_name = str(spine_object_name_raw)
+
+    if not str(object_name_raw).strip():
+        return {"ok": False, "op": "freecad_sweep_wire", "error": "object_name must not be empty."}
+    object_name = str(object_name_raw)
+
+    try:
+        diameter = float(diameter_raw)
+    except (TypeError, ValueError):
+        return {"ok": False, "op": "freecad_sweep_wire", "error": "diameter must be a number."}
+    if math.isnan(diameter) or math.isinf(diameter):
+        return {"ok": False, "op": "freecad_sweep_wire", "error": "diameter must be a finite number."}
+    if diameter <= 0:
+        return {"ok": False, "op": "freecad_sweep_wire", "error": "diameter must be positive."}
+    radius = diameter / 2.0
+
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "op": "freecad_sweep_wire", "error": str(exc)}
+
+    try:
+        wks = (
+            ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+        )
+    except Exception as exc:
+        return {"ok": False, "op": "freecad_sweep_wire", "error": f"workspace error: {exc}"}
+
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    lock_status = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if lock_status.get("status") != "acquired" and lock_status.get("status") != "reacquired":
+        return {"ok": False, "op": "freecad_sweep_wire", "error": lock_status.get("error", "lock failed")}
+
+    meta_before = ws_mod.read_meta(wks.meta_path(normalized))
+
+    def _fail(message: str) -> dict[str, Any]:
+        ws_mod.release_lock(lock_path, pid)
+        return {"ok": False, "op": "freecad_sweep_wire", "error": message}
+
+    try:
+        import FreeCAD as _FC  # noqa: PLC0415 - imported lazily inside FreeCAD runtime
+        import Part as _Part  # noqa: PLC0415 - Part module needed for circle/wire/pipe
+
+        doc = _open_existing_document(_FC, wks, normalized)
+
+        spine_obj = doc.getObject(spine_object_name)
+        if spine_obj is None:
+            return _fail(f"spine object '{spine_object_name}' not found")
+
+        spine_shape = getattr(spine_obj, "Shape", None)
+        if spine_shape is None or getattr(spine_shape, "isNull", lambda: False)():
+            return _fail(f"spine object '{spine_object_name}' has no Part shape.")
+        try:
+            if not bool(spine_shape.isValid()):
+                return _fail(f"spine object '{spine_object_name}' shape is not valid.")
+        except Exception:
+            pass
+        if getattr(spine_shape, "ShapeType", "") != "Wire":
+            return _fail(
+                f"spine object '{spine_object_name}' is not a Wire (type: {getattr(spine_shape, 'ShapeType', '')})."
+            )
+        try:
+            spine_edges = list(getattr(spine_shape, "Edges", []) or [])
+        except Exception:
+            spine_edges = []
+        if not spine_edges:
+            return _fail(f"spine object '{spine_object_name}' Shape has no edges.")
+
+        # Position the circular profile perpendicular to the spine tangent at the
+        # wire's start point: circle centre = start vertex, circle normal =
+        # start tangent.  makePipeShell does not re-orient the profile, so the
+        # profile normal must match the spine tangent at the start.
+        start_point = spine_shape.Vertexes[0].Point
+        first_edge = spine_edges[0]
+        start_param = getattr(first_edge, "FirstParameter", 0.0)
+        tangent = first_edge.tangentAt(start_param)
+        tangent_mag = math.sqrt(tangent.x * tangent.x + tangent.y * tangent.y + tangent.z * tangent.z)
+        if tangent_mag == 0.0:
+            return _fail(f"spine object '{spine_object_name}' has a zero-length tangent at its start.")
+        inv = 1.0 / tangent_mag
+        tangent = _FC.Vector(tangent.x * inv, tangent.y * inv, tangent.z * inv)
+
+        profile_edge = _Part.makeCircle(radius, start_point, tangent)
+        profile_wire = _Part.Wire([profile_edge])
+
+        # Sweep the complete wire in one continuous pipe shell into a Solid.
+        # isSolid=True caps the ends and returns a single Solid; isFrenet=False
+        # (the default) avoids Frenet frame behaviour; transition=0 is default.
+        try:
+            solid = spine_shape.makePipeShell([profile_wire], True, False, 0)
+        except Exception as exc:
+            return _fail(f"sweep failed: {exc}")
+
+        if solid is None or getattr(solid, "isNull", lambda: False)():
+            return _fail("sweep produced no shape.")
+        try:
+            if not bool(solid.isValid()):
+                return _fail("sweep produced an invalid shape.")
+        except Exception:
+            pass
+        if getattr(solid, "ShapeType", "") != "Solid":
+            return _fail(f"sweep result is not a Solid (type: {getattr(solid, 'ShapeType', '')}).")
+        solids = list(getattr(solid, "Solids", []) or [])
+        if len(solids) != 1:
+            return _fail(f"sweep produced {len(solids)} solids; expected exactly one.")
+        volume = float(solid.Volume)
+        if volume <= 0:
+            return _fail("sweep produced a zero-volume solid.")
+
+        # Allocate the result object name without touching existing objects.
+        actual_name = object_name
+        counter = 0
+        while doc.getObject(actual_name) is not None:
+            counter += 1
+            actual_name = f"{object_name}_{counter}"
+
+        result_obj = doc.addObject("Part::Feature", actual_name)
+        result_obj.Shape = solid
+        doc.recompute()
+
+        fcstd_path = wks.document_path(normalized)
+
+        def _write_tmp(tmp_path: str) -> None:
+            doc.saveAs(str(tmp_path))
+
+        ws_mod.atomic_save(fcstd_path, _write_tmp)
+
+        meta = ws_mod.read_meta(wks.meta_path(normalized))
+        meta["revision"] = meta.get("revision", 0) + 1
+        meta["last_modified_at"] = datetime.now(timezone.utc).isoformat()
+        ws_mod.write_meta(wks.meta_path(normalized), meta)
+
+        bbox = solid.BoundBox
+    except Exception as exc:
+        return _fail(f"FreeCAD error: {exc}")
+
+    ws_mod.release_lock(lock_path, pid)
+    return {
+        "ok": True,
+        "op": "freecad_sweep_wire",
+        "result": {
+            "document_id": normalized,
+            "object_name": actual_name,
+            "type": "Part::Feature",
+            "shape_type": "Solid",
+            "spine_object_name": spine_object_name,
+            "diameter": diameter,
+            "radius": radius,
+            "volume": volume,
+            "solids_count": 1,
+            "bounding_box": {
+                "xmin": float(bbox.XMin),
+                "xmax": float(bbox.XMax),
+                "ymin": float(bbox.YMin),
+                "ymax": float(bbox.YMax),
+                "zmin": float(bbox.ZMin),
+                "zmax": float(bbox.ZMax),
+                "x_length": float(bbox.XLength),
+                "y_length": float(bbox.YLength),
+                "z_length": float(bbox.ZLength),
+            },
             "meta_before": meta_before,
         },
     }
@@ -15950,6 +16142,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_EXPORT_STEP: _op_export_step,
     OP_TANK: _op_tank,
     OP_TUBULAR_COIL: _op_tubular_coil,
+    OP_SWEEP_WIRE: _op_sweep_wire,
     OP_BOOLEAN_CUT: _op_boolean_cut,
     OP_BOOLEAN_FUSE: _op_boolean_fuse,
     OP_BOOLEAN_COMMON: _op_boolean_common,

@@ -2641,6 +2641,45 @@ class TubularCoilParams(BaseModel):
         default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace."
     )
 
+
+class SweepWireParams(BaseModel):
+    """Parameters for sweeping a circular profile along an existing standalone Wire."""
+
+    document_id: str = Field(description="Existing document containing the spine Wire.")
+    spine_object_name: str = Field(
+        description="Name of the existing standalone object whose Shape is a Wire (e.g. 'ProcessCoilCenterline')."
+    )
+    diameter: float = Field(
+        description="Profile diameter in millimetres (must be positive). For the IWBH ProcessCoilTube this is 76.2."
+    )
+    object_name: str = Field(
+        default="ProcessCoilTube", description="Name for the new standalone Part::Feature solid."
+    )
+    workspace: Optional[str] = Field(
+        default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace."
+    )
+
+
+class SweepWireResult(BaseModel):
+    """Result of freecad_sweep_wire: one standalone solid swept along a Wire spine."""
+
+    document_id: str = Field(description="Validated document identifier.")
+    object_name: str = Field(description="Name of the new standalone Part::Feature solid.")
+    type: str = Field(description="FreeCAD TypeId, 'Part::Feature'.")
+    shape_type: str = Field(description="Shape.ShapeType of the resulting shape ('Solid').")
+    spine_object_name: str = Field(description="Name of the Wire used as the sweep spine.")
+    diameter: float = Field(description="Profile diameter in millimetres.")
+    radius: float = Field(description="Profile radius in millimetres (diameter / 2).")
+    volume: float = Field(description="Volume of the resulting solid in mm^3.")
+    solids_count: int = Field(description="Number of solids in the resulting shape (always 1).")
+    bounding_box: Optional[dict[str, float]] = Field(
+        default=None, description="Bounding box of the resulting solid, when available."
+    )
+    meta_before: Optional[dict[str, Any]] = Field(
+        default=None, description="Document metadata side-car before the operation."
+    )
+
+
 # ---------------------------------------------------------------------------
 # Bridge helper
 # ---------------------------------------------------------------------------
@@ -5550,6 +5589,54 @@ def _register_tools(server: Any, settings: Settings) -> None:
             radius=result.get("radius"),
         )
         return info
+
+    # ------------------------------------------------------------------
+    # freecad_sweep_wire
+    # ------------------------------------------------------------------
+    @server.tool(
+        name="freecad_sweep_wire",
+        title="Sweep a circular profile along a Wire into one standalone solid",
+        description=(
+            "Sweep a circular profile along an existing standalone Wire spine "
+            "using the native FreeCAD Part pipe API and produce a single "
+            "standalone ``Part::Feature`` solid named *object_name*.  No "
+            "PartDesign Body or base Pad is required, and the result is not "
+            "fused into any other solid.  The profile diameter is *diameter* "
+            "millimetres and is positioned perpendicular to the spine tangent "
+            "at the wire's start point.  The complete wire is swept in one "
+            "continuous pass (no splitting into separate solids).  The document "
+            "is locked exclusively, recomputed, saved atomically, and its "
+            "revision is bumped."
+        ),
+        structured_output=True,
+    )
+    def freecad_sweep_wire_tool(params: SweepWireParams) -> SweepWireResult:
+        """Sweep a circular profile along an existing Wire and return the solid info."""
+        validate_direct_request("freecad_sweep_wire", params.model_dump())
+
+        bridge = _make_bridge(settings)
+        bridge_params: dict[str, Any] = {
+            "document_id": params.document_id,
+            "spine_object_name": params.spine_object_name,
+            "diameter": params.diameter,
+            "object_name": params.object_name,
+            "workspace": params.workspace or "",
+        }
+        result = _run_bridge_op(bridge, "freecad_sweep_wire", bridge_params)
+
+        return SweepWireResult(
+            document_id=params.document_id,
+            object_name=result.get("object_name", params.object_name),
+            type=result.get("type", "Part::Feature"),
+            shape_type=result.get("shape_type", "Solid"),
+            spine_object_name=result.get("spine_object_name", params.spine_object_name),
+            diameter=result.get("diameter", params.diameter),
+            radius=result.get("radius", params.diameter / 2.0),
+            volume=result.get("volume", 0.0),
+            solids_count=result.get("solids_count", 1),
+            bounding_box=result.get("bounding_box"),
+            meta_before=result.get("meta_before", {}),
+        )
 
     # ------------------------------------------------------------------
     # create_snapshot

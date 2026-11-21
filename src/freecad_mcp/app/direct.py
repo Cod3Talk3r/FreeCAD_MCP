@@ -161,6 +161,17 @@ def validate_direct_request(op: str, params: Any) -> None:
         for key, default in (("coil_radius", 10), ("tube_radius", 2), ("num_turns", 5), ("pitch", 5)):
             if params.get(key, default) <= 0:
                 raise ValueError(f"{key} must be positive")
+    elif op == "freecad_sweep_wire":
+        if not params.get("spine_object_name", "").strip():
+            raise ValueError("spine_object_name must not be empty.")
+        if not params.get("object_name", "ProcessCoilTube").strip():
+            raise ValueError("object_name must not be empty.")
+        try:
+            diameter = float(params.get("diameter"))
+        except (TypeError, ValueError):
+            raise ValueError("diameter must be a finite number.")
+        if not math.isfinite(diameter) or diameter <= 0:
+            raise ValueError("diameter must be a positive finite number.")
     elif op == "create_sketch":
         if not params.get("sketch_name", "").strip():
             raise ValueError("sketch_name must not be empty.")
