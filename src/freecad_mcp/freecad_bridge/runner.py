@@ -102,6 +102,7 @@ OP_PARTDESIGN_THICKNESS = "partdesign_thickness"
 OP_CREATE_SNAPSHOT = "create_snapshot"
 OP_LIST_SNAPSHOTS = "list_snapshots"
 OP_RESTORE_SNAPSHOT = "restore_snapshot"
+OP_INSPECT_DOCUMENT = "freecad_inspect_document"
 
 # M16 — Topology References and Shape Robustness
 OP_SHAPE_DIAGNOSTICS = "shape_diagnostics"
@@ -719,7 +720,7 @@ def _op_inspect_object(params: dict[str, Any]) -> dict[str, Any]:
                         if axis is not None:
                             rotation_axis = [float(axis.x), float(axis.y), float(axis.z)]
                         if angle is not None:
-                            rotation_angle_deg = float(angle)
+                            rotation_angle_deg = math.degrees(float(angle))
                     except Exception:
                         pass
                 except Exception:
@@ -783,6 +784,240 @@ def _op_inspect_object(params: dict[str, Any]) -> dict[str, Any]:
         "ok": True,
         "op": "inspect_object",
         "result": {"document_id": normalized, "object_name": object_name, "info": info},
+    }
+
+
+def _op_inspect_document(params: dict[str, Any]) -> dict[str, Any]:
+    """Return a complete read-only inventory of every object in a document.
+
+    Lists all objects with their group / Body membership, hierarchy
+    (parents / children), dependency references (InList / OutList), and
+    optional geometry and placement information.  One failing object
+    inspection does not abort the rest of the inventory.  No object is
+    created, deleted, moved, or saved; the document is not recomputed and
+    its revision is not mutated.
+    """
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+
+    document_id = params.get("document_id") or ""
+    workspace_str = params.get("workspace") or ""
+    include_geometry = bool(params.get("include_geometry", True))
+    include_placement = bool(params.get("include_placement", True))
+    include_dependencies = bool(params.get("include_dependencies", True))
+
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "op": "inspect_document", "error": str(exc)}
+
+    try:
+        wks = (
+            ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+        )
+    except Exception as exc:
+        return {"ok": False, "op": "inspect_document", "error": f"workspace error: {exc}"}
+
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    lock_status = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if lock_status.get("status") not in ("acquired", "reacquired"):
+        return {"ok": False, "op": "inspect_document", "error": lock_status.get("error", "lock failed")}
+
+    def _fail(message: str) -> dict[str, Any]:
+        ws_mod.release_lock(lock_path, pid)
+        return {"ok": False, "op": "inspect_document", "error": message}
+
+    try:
+        import FreeCAD as _FC  # noqa: PLC0415 - imported lazily inside FreeCAD runtime
+        doc = _open_existing_document(_FC, wks, normalized)
+
+        all_objs = list(getattr(doc, "Objects", []) or [])
+        by_name = {getattr(o, "Name", ""): o for o in all_objs if getattr(o, "Name", None)}
+
+        # First pass: identify containers (Body / Assembly) and every object that
+        # is a member of some container group.  Build per-container member lists
+        # and a member -> container parent map.
+        container_names: set[str] = set()
+        member_names: set[str] = set()
+        group_members_of: dict[str, list[str]] = {}
+        for obj in all_objs:
+            name = getattr(obj, "Name", "")
+            type_id = getattr(obj, "TypeId", "")
+            type_name = type_id.split("::")[-1]
+            members: list[str] = []
+            try:
+                group = list(getattr(obj, "Group", []) or [])
+            except Exception:
+                group = []
+            for m in group:
+                mname = getattr(m, "Name", str(m))
+                members.append(mname)
+                member_names.add(mname)
+            group_members_of[name] = members
+            if type_name in ("Body", "AssemblyObject"):
+                container_names.add(name)
+
+        parent_of: dict[str, str] = {}
+        for obj in all_objs:
+            cname = getattr(obj, "Name", "")
+            if cname not in container_names:
+                continue
+            for mname in group_members_of.get(cname, []):
+                parent_of.setdefault(mname, cname)
+
+        root_objects = sorted(
+            name for name in by_name if name in container_names or name not in member_names
+        )
+
+        def _shape_info(obj: Any) -> dict[str, Any]:
+            info: dict[str, Any] = {}
+            shape = getattr(obj, "Shape", None)
+            if shape is None:
+                return None
+            try:
+                info["shape_type"] = getattr(shape, "ShapeType", None)
+            except Exception:
+                info["shape_type"] = None
+            try:
+                info["is_valid"] = bool(shape.isValid())
+            except Exception:
+                info["is_valid"] = None
+            try:
+                info["solid_count"] = len(list(getattr(shape, "Solids", []) or []))
+            except Exception:
+                info["solid_count"] = None
+            try:
+                info["face_count"] = len(list(getattr(shape, "Faces", []) or []))
+            except Exception:
+                info["face_count"] = None
+            try:
+                info["edge_count"] = len(list(getattr(shape, "Edges", []) or []))
+            except Exception:
+                info["edge_count"] = None
+            try:
+                info["vertex_count"] = len(list(getattr(shape, "Vertexes", []) or []))
+            except Exception:
+                info["vertex_count"] = None
+            try:
+                info["volume"] = float(shape.Volume)
+            except Exception:
+                info["volume"] = None
+            try:
+                bbox = shape.BoundBox
+                info["bounding_box"] = {
+                    "xmin": float(bbox.XMin),
+                    "xmax": float(bbox.XMax),
+                    "ymin": float(bbox.YMin),
+                    "ymax": float(bbox.YMax),
+                    "zmin": float(bbox.ZMin),
+                    "zmax": float(bbox.ZMax),
+                    "x_length": float(bbox.XLength),
+                    "y_length": float(bbox.YLength),
+                    "z_length": float(bbox.ZLength),
+                }
+            except Exception:
+                info["bounding_box"] = None
+            return info
+
+        def _placement_info(obj: Any) -> dict[str, Any]:
+            info: dict[str, Any] = {}
+            if not hasattr(obj, "Placement") or obj.Placement is None:
+                return None
+            try:
+                placement = obj.Placement
+                base = placement.Base
+                info["position"] = [float(base.x), float(base.y), float(base.z)]
+            except Exception:
+                base = None
+            try:
+                rotation = placement.Rotation
+                try:
+                    q = rotation.Q
+                    info["rotation_quaternion"] = [float(q[0]), float(q[1]), float(q[2]), float(q[3])]
+                except Exception:
+                    info["rotation_quaternion"] = None
+                try:
+                    axis = rotation.Axis
+                    if axis is not None:
+                        info["rotation_axis"] = [float(axis.x), float(axis.y), float(axis.z)]
+                except Exception:
+                    info["rotation_axis"] = None
+                try:
+                    angle = rotation.Angle
+                    if angle is not None:
+                        info["rotation_angle_deg"] = math.degrees(float(angle))
+                except Exception:
+                    info["rotation_angle_deg"] = None
+            except Exception:
+                pass
+            return info
+
+        objects_out: list[dict[str, Any]] = []
+        for obj in sorted(all_objs, key=lambda o: getattr(o, "Name", "")):
+            name = getattr(obj, "Name", "")
+            label = getattr(obj, "Label", None)
+            type_id = getattr(obj, "TypeId", "")
+            entry: dict[str, Any] = {
+                "name": name,
+                "label": label,
+                "type_id": type_id,
+                "parents": [parent_of[name]] if name in parent_of else [],
+                "children": list(group_members_of.get(name, [])),
+                "group_members": list(group_members_of.get(name, [])),
+                "body_membership": None,
+                "depends_on": [],
+                "depended_on_by": [],
+                "geometry": None,
+                "placement": None,
+                "inspection_error": None,
+            }
+            # Explicit Body membership: if the parent container is a Body.
+            parent = parent_of.get(name)
+            if parent is not None:
+                p_container = by_name.get(parent)
+                if p_container is not None and getattr(p_container, "TypeId", "").split("::")[-1] == "Body":
+                    entry["body_membership"] = parent
+            if include_dependencies:
+                try:
+                    outlist = list(getattr(obj, "OutList", []) or [])
+                    entry["depends_on"] = [getattr(o, "Name", str(o)) for o in outlist]
+                except Exception:
+                    entry["depends_on"] = []
+                try:
+                    inlist = list(getattr(obj, "InList", []) or [])
+                    entry["depended_on_by"] = [getattr(o, "Name", str(o)) for o in inlist]
+                except Exception:
+                    entry["depended_on_by"] = []
+            if include_geometry:
+                try:
+                    entry["geometry"] = _shape_info(obj)
+                except Exception as exc:
+                    entry["geometry"] = None
+                    entry["inspection_error"] = f"geometry inspection failed: {exc}"
+            if include_placement:
+                try:
+                    entry["placement"] = _placement_info(obj)
+                except Exception as exc:
+                    entry["placement"] = None
+                    if entry["inspection_error"] is None:
+                        entry["inspection_error"] = f"placement inspection failed: {exc}"
+                    else:
+                        entry["inspection_error"] += f"; placement inspection failed: {exc}"
+            objects_out.append(entry)
+
+    except Exception as exc:
+        return _fail(f"FreeCAD error: {exc}")
+
+    ws_mod.release_lock(lock_path, pid)
+    return {
+        "ok": True,
+        "op": OP_INSPECT_DOCUMENT,
+        "result": {
+            "document_id": normalized,
+            "object_count": len(objects_out),
+            "root_objects": root_objects,
+            "objects": objects_out,
+        },
     }
 
 
@@ -2184,7 +2419,7 @@ def _op_set_placement(params: dict[str, Any]) -> dict[str, Any]:
         result_q = result_rotation.Q
         result_quaternion = [float(result_q[0]), float(result_q[1]), float(result_q[2]), float(result_q[3])]
         result_axis = [float(result_rotation.Axis.x), float(result_rotation.Axis.y), float(result_rotation.Axis.z)]
-        result_angle = float(result_rotation.Angle)
+        result_angle = math.degrees(float(result_rotation.Angle))
     except Exception:
         result_quaternion = None
         result_axis = None
@@ -16152,6 +16387,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_SET_BODY_TIP: _op_set_body_tip,
     OP_REORDER_BODY_FEATURES: _op_reorder_body_features,
     OP_GET_DOCUMENT_HIERARCHY: _op_get_document_hierarchy,
+    OP_INSPECT_DOCUMENT: _op_inspect_document,
     OP_COLLECT_CAD_STATE: _op_collect_cad_state,
     OP_CREATE_BODY: _op_create_body,
     OP_VALIDATE_REOPEN: _op_validate_reopen,

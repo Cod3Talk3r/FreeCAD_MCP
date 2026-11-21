@@ -312,6 +312,9 @@ class _FakeBoundBox:
         self.XMax = xmax
         self.YMax = ymax
         self.ZMax = zmax
+        self.XLength = xmax - xmin
+        self.YLength = ymax - ymin
+        self.ZLength = zmax - zmin
 
 
 class _FakeVector:

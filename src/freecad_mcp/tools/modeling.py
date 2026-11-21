@@ -197,6 +197,131 @@ class DocumentHierarchy(BaseModel):
 HierarchyNode.model_rebuild()
 
 
+class PlacementInfo(BaseModel):
+    """Placement of a single document object."""
+
+    position: Optional[list[float]] = Field(
+        default=None,
+        description="Translation [x, y, z] in millimetres, when a Placement is readable.",
+    )
+    rotation_quaternion: Optional[list[float]] = Field(
+        default=None,
+        description="Rotation as quaternion [x, y, z, w], when available.",
+    )
+    rotation_axis: Optional[list[float]] = Field(
+        default=None,
+        description="Rotation axis [x, y, z] (axis-angle form), when available.",
+    )
+    rotation_angle_deg: Optional[float] = Field(
+        default=None,
+        description="Rotation angle in degrees (axis-angle form), when available.",
+    )
+
+
+class BoundingBoxInfo(BaseModel):
+    """Bounding box of a shape."""
+
+    xmin: Optional[float] = Field(default=None, description="Minimum X of the bounding box.")
+    xmax: Optional[float] = Field(default=None, description="Maximum X of the bounding box.")
+    ymin: Optional[float] = Field(default=None, description="Minimum Y of the bounding box.")
+    ymax: Optional[float] = Field(default=None, description="Maximum Y of the bounding box.")
+    zmin: Optional[float] = Field(default=None, description="Minimum Z of the bounding box.")
+    zmax: Optional[float] = Field(default=None, description="Maximum Z of the bounding box.")
+    x_length: Optional[float] = Field(default=None, description="Bounding-box length along X.")
+    y_length: Optional[float] = Field(default=None, description="Bounding-box length along Y.")
+    z_length: Optional[float] = Field(default=None, description="Bounding-box length along Z.")
+
+
+class GeometryInfo(BaseModel):
+    """Selected geometric metadata of a shape, when readable."""
+
+    shape_type: Optional[str] = Field(
+        default=None, description="Shape.ShapeType (e.g. 'Solid', 'Wire')."
+    )
+    is_valid: Optional[bool] = Field(default=None, description="Whether the shape is valid.")
+    solid_count: Optional[int] = Field(default=None, description="Number of solids in the shape.")
+    face_count: Optional[int] = Field(default=None, description="Number of faces.")
+    edge_count: Optional[int] = Field(default=None, description="Number of edges.")
+    vertex_count: Optional[int] = Field(default=None, description="Number of vertices.")
+    volume: Optional[float] = Field(default=None, description="Shape volume in mm^3.")
+    bounding_box: Optional[BoundingBoxInfo] = Field(
+        default=None, description="Shape bounding box, when available."
+    )
+
+
+class DocumentObjectInfo(BaseModel):
+    """Inventory entry for a single document object."""
+
+    name: str = Field(description="Object name (internal FreeCAD Name).")
+    label: Optional[str] = Field(default=None, description="User-facing Label.")
+    type_id: str = Field(description="FreeCAD TypeId, e.g. 'Part::Box'.")
+    parents: list[str] = Field(
+        default_factory=list, description="Names of direct container(s), if any."
+    )
+    children: list[str] = Field(
+        default_factory=list, description="Names of direct Group children, if any."
+    )
+    group_members: list[str] = Field(
+        default_factory=list,
+        description="Names of Group members, when this object is a container.",
+    )
+    body_membership: Optional[str] = Field(
+        default=None,
+        description="Name of the PartDesign::Body containing this object, if any.",
+    )
+    depends_on: list[str] = Field(
+        default_factory=list,
+        description="Names of objects this object references (native OutList).",
+    )
+    depended_on_by: list[str] = Field(
+        default_factory=list,
+        description="Names of objects that reference this object (native InList).",
+    )
+    geometry: Optional[GeometryInfo] = Field(
+        default=None,
+        description="Selected geometric metadata, when available and requested.",
+    )
+    placement: Optional[PlacementInfo] = Field(
+        default=None,
+        description="Placement and rotation, when available and requested.",
+    )
+    inspection_error: Optional[str] = Field(
+        default=None,
+        description="Per-object inspection error, if any; other objects are still reported.",
+    )
+
+
+class InspectDocumentParams(BaseModel):
+    """Parameters for freecad_inspect_document."""
+
+    document_id: str = Field(description="Document to inventory.")
+    include_geometry: bool = Field(
+        default=True, description="Include per-object geometric metadata."
+    )
+    include_placement: bool = Field(
+        default=True, description="Include per-object placement and rotation."
+    )
+    include_dependencies: bool = Field(
+        default=True, description="Include dependency references (InList / OutList)."
+    )
+    workspace: Optional[str] = Field(
+        default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace."
+    )
+
+
+class InspectDocumentResult(BaseModel):
+    """Result of freecad_inspect_document: complete document inventory."""
+
+    document_id: str = Field(description="Validated document identifier.")
+    object_count: int = Field(description="Number of objects in the document.")
+    root_objects: list[str] = Field(
+        description="Names of root objects (containers and ungrouped objects)."
+    )
+    objects: list[DocumentObjectInfo] = Field(
+        description="One entry per document object, ordered by name."
+    )
+
+
 class ValidationResult(BaseModel):
     """Result of validate_document."""
 
@@ -3267,6 +3392,44 @@ def _register_tools(server: Any, settings: Settings) -> None:
         return DocumentHierarchy(
             document_id=result["result"]["document_id"],
             hierarchy=result["result"]["hierarchy"],
+        )
+
+    # ------------------------------------------------------------------
+    # freecad_inspect_document
+    # ------------------------------------------------------------------
+    @server.tool(
+        name="freecad_inspect_document",
+        title="Inspect document",
+        description=(
+            "Return a complete read-only inventory of every object in a "
+            "FreeCAD document, including group / Body membership, hierarchy "
+            "(parents / children), dependency references, and optional "
+            "geometry and placement information.  One failing object "
+            "inspection does not abort the rest of the inventory."
+        ),
+        structured_output=True,
+    )
+    def freecad_inspect_document_tool(params: InspectDocumentParams) -> InspectDocumentResult:
+        """Inspect an entire document and return its full object inventory."""
+        bridge = _make_bridge(settings)
+        bridge_params: dict[str, Any] = {
+            "document_id": params.document_id,
+            "include_geometry": params.include_geometry,
+            "include_placement": params.include_placement,
+            "include_dependencies": params.include_dependencies,
+            "workspace": params.workspace or "",
+        }
+        result = _run_bridge_op(bridge, "freecad_inspect_document", bridge_params)
+        payload = result if isinstance(result, dict) else {}
+        objects = [
+            DocumentObjectInfo(**obj_entry)
+            for obj_entry in (payload.get("objects") or [])
+        ]
+        return InspectDocumentResult(
+            document_id=params.document_id,
+            object_count=payload.get("object_count", len(objects)),
+            root_objects=payload.get("root_objects", []),
+            objects=objects,
         )
 
     # ------------------------------------------------------------------
