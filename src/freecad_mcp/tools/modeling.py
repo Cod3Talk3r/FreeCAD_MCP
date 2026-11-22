@@ -2777,7 +2777,12 @@ class SweepWireParams(BaseModel):
         description="Name of the existing standalone object whose Shape is a Wire (e.g. 'ProcessCoilCenterline')."
     )
     diameter: float = Field(
-        description="Profile diameter in millimetres (must be positive). For the IWBH ProcessCoilTube this is 76.2."
+        description="Outer profile diameter in millimetres (must be positive). For the IWBH ProcessCoilTube this is 76.2."
+    )
+    inner_diameter: Optional[float] = Field(
+        default=None,
+        description="Optional inner diameter in millimetres for a hollow pipe sweep. "
+        "When provided, must be positive and strictly smaller than diameter.",
     )
     object_name: str = Field(
         default="ProcessCoilTube", description="Name for the new standalone Part::Feature solid."
@@ -2795,8 +2800,15 @@ class SweepWireResult(BaseModel):
     type: str = Field(description="FreeCAD TypeId, 'Part::Feature'.")
     shape_type: str = Field(description="Shape.ShapeType of the resulting shape ('Solid').")
     spine_object_name: str = Field(description="Name of the Wire used as the sweep spine.")
-    diameter: float = Field(description="Profile diameter in millimetres.")
-    radius: float = Field(description="Profile radius in millimetres (diameter / 2).")
+    diameter: float = Field(description="Outer profile diameter in millimetres.")
+    radius: float = Field(description="Outer profile radius in millimetres (diameter / 2).")
+    inner_diameter: Optional[float] = Field(
+        default=None, description="Inner profile diameter in millimetres (hollow pipe only)."
+    )
+    wall_thickness: Optional[float] = Field(
+        default=None, description="Pipe wall thickness in millimetres ((diameter - inner_diameter) / 2)."
+    )
+    is_hollow: bool = Field(default=False, description="Whether the result is a hollow pipe.")
     volume: float = Field(description="Volume of the resulting solid in mm^3.")
     solids_count: int = Field(description="Number of solids in the resulting shape (always 1).")
     bounding_box: Optional[dict[str, float]] = Field(
@@ -5916,10 +5928,12 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "PartDesign Body or base Pad is required, and the result is not "
             "fused into any other solid.  The profile diameter is *diameter* "
             "millimetres and is positioned perpendicular to the spine tangent "
-            "at the wire's start point.  The complete wire is swept in one "
-            "continuous pass (no splitting into separate solids).  The document "
-            "is locked exclusively, recomputed, saved atomically, and its "
-            "revision is bumped."
+            "at the wire's start point.  Optionally provide *inner_diameter* "
+            "to sweep two concentric circular profiles and boolean-cut the "
+            "inner from the outer, producing a hollow pipe.  The complete wire "
+            "is swept in one continuous pass (no splitting into separate "
+            "solids).  The document is locked exclusively, recomputed, saved "
+            "atomically, and its revision is bumped."
         ),
         structured_output=True,
     )
@@ -5935,6 +5949,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "object_name": params.object_name,
             "workspace": params.workspace or "",
         }
+        if params.inner_diameter is not None:
+            bridge_params["inner_diameter"] = params.inner_diameter
         result = _run_bridge_op(bridge, "freecad_sweep_wire", bridge_params)
         if isinstance(result, CallToolResult):
             return result  # type: ignore[return-value]
@@ -5947,6 +5963,9 @@ def _register_tools(server: Any, settings: Settings) -> None:
             spine_object_name=result.get("spine_object_name", params.spine_object_name),
             diameter=result.get("diameter", params.diameter),
             radius=result.get("radius", params.diameter / 2.0),
+            inner_diameter=result.get("inner_diameter"),
+            wall_thickness=result.get("wall_thickness"),
+            is_hollow=result.get("is_hollow", False),
             volume=result.get("volume", 0.0),
             solids_count=result.get("solids_count", 1),
             bounding_box=result.get("bounding_box"),

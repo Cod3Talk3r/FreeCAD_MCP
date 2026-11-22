@@ -172,6 +172,18 @@ def validate_direct_request(op: str, params: Any) -> None:
             raise ValueError("diameter must be a finite number.")
         if not math.isfinite(diameter) or diameter <= 0:
             raise ValueError("diameter must be a positive finite number.")
+        inner_diameter_raw = params.get("inner_diameter")
+        if inner_diameter_raw is not None:
+            try:
+                inner_diameter = float(inner_diameter_raw)
+            except (TypeError, ValueError):
+                raise ValueError("inner_diameter must be a finite number.")
+            if not math.isfinite(inner_diameter):
+                raise ValueError("inner_diameter must be a finite number.")
+            if inner_diameter <= 0:
+                raise ValueError("inner_diameter must be positive.")
+            if inner_diameter >= diameter:
+                raise ValueError("inner_diameter must be strictly smaller than diameter.")
     elif op == "create_sketch":
         if not params.get("sketch_name", "").strip():
             raise ValueError("sketch_name must not be empty.")

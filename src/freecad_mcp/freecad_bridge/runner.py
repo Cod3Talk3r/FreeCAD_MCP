@@ -1594,6 +1594,24 @@ def _op_sweep_wire(params: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "op": "freecad_sweep_wire", "error": "diameter must be positive."}
     radius = diameter / 2.0
 
+    inner_diameter_raw = params.get("inner_diameter")
+    inner_diameter = None
+    if inner_diameter_raw is not None:
+        try:
+            inner_diameter = float(inner_diameter_raw)
+        except (TypeError, ValueError):
+            return {"ok": False, "op": "freecad_sweep_wire", "error": "inner_diameter must be a finite number."}
+        if math.isnan(inner_diameter) or math.isinf(inner_diameter):
+            return {"ok": False, "op": "freecad_sweep_wire", "error": "inner_diameter must be a finite number."}
+        if inner_diameter <= 0:
+            return {"ok": False, "op": "freecad_sweep_wire", "error": "inner_diameter must be positive."}
+        if inner_diameter >= diameter:
+            return {
+                "ok": False,
+                "op": "freecad_sweep_wire",
+                "error": "inner_diameter must be strictly smaller than diameter.",
+            }
+
     try:
         normalized = ws_mod.validate_document_id(document_id)
     except ValueError as exc:
@@ -1688,6 +1706,65 @@ def _op_sweep_wire(params: dict[str, Any]) -> dict[str, Any]:
         if volume <= 0:
             return _fail("sweep produced a zero-volume solid.")
 
+        is_hollow = False
+        wall_thickness = None
+        if inner_diameter is not None:
+            inner_radius = inner_diameter / 2.0
+            try:
+                inner_edge = _Part.makeCircle(inner_radius, start_point, tangent)
+                inner_wire = _Part.Wire([inner_edge])
+            except Exception as exc:
+                return _fail(f"inner profile creation failed: {exc}")
+            try:
+                inner_solid = spine_shape.makePipeShell([inner_wire], True, False, 0)
+            except Exception as exc:
+                return _fail(f"inner sweep failed: {exc}")
+            if inner_solid is None or getattr(inner_solid, "isNull", lambda: False)():
+                return _fail("inner sweep produced no shape.")
+            try:
+                if not bool(inner_solid.isValid()):
+                    return _fail("inner sweep produced an invalid shape.")
+            except Exception:
+                pass
+            if getattr(inner_solid, "ShapeType", "") != "Solid":
+                return _fail(
+                    f"inner sweep result is not a Solid (type: {getattr(inner_solid, 'ShapeType', '')})."
+                )
+            try:
+                hollow = solid.cut(inner_solid)
+            except Exception as exc:
+                return _fail(f"boolean cut failed: {exc}")
+            if hollow is None or getattr(hollow, "isNull", lambda: False)():
+                return _fail("boolean cut produced no shape.")
+            try:
+                if not bool(hollow.isValid()):
+                    return _fail("boolean cut produced an invalid shape.")
+            except Exception:
+                pass
+            # Unwrap a one-solid Compound to a bare Solid.
+            if getattr(hollow, "ShapeType", "") == "Compound":
+                hollow_solids = list(getattr(hollow, "Solids", []) or [])
+                if len(hollow_solids) == 1:
+                    hollow = hollow_solids[0]
+                else:
+                    return _fail(
+                        f"boolean cut produced a Compound with {len(hollow_solids)} solids; expected exactly one."
+                    )
+            if getattr(hollow, "ShapeType", "") != "Solid":
+                return _fail(
+                    f"boolean cut result is not a Solid (type: {getattr(hollow, 'ShapeType', '')})."
+                )
+            hollow_solids = list(getattr(hollow, "Solids", []) or [])
+            if len(hollow_solids) != 1:
+                return _fail(f"boolean cut produced {len(hollow_solids)} solids; expected exactly one.")
+            hollow_volume = float(hollow.Volume)
+            if hollow_volume <= 0:
+                return _fail("boolean cut produced a zero-volume solid.")
+            solid = hollow
+            volume = hollow_volume
+            is_hollow = True
+            wall_thickness = (diameter - inner_diameter) / 2.0
+
         # Allocate the result object name without touching existing objects.
         actual_name = object_name
         counter = 0
@@ -1727,6 +1804,9 @@ def _op_sweep_wire(params: dict[str, Any]) -> dict[str, Any]:
             "spine_object_name": spine_object_name,
             "diameter": diameter,
             "radius": radius,
+            "inner_diameter": inner_diameter,
+            "wall_thickness": wall_thickness,
+            "is_hollow": is_hollow,
             "volume": volume,
             "solids_count": 1,
             "bounding_box": {
