@@ -2843,16 +2843,22 @@ def _run_bridge_op(
             BuildRequest(op, params, timeout, request_id=request_id)
         )
     except FreeCadOperationError as exc:
+        diagnostic = {
+            "op": op,
+            "error_type": exc.error_type,
+            "stage": exc.stage,
+            "message": str(exc),
+            "details": exc.details,
+            "request_id": exc.request_id,
+            "params": {
+                key: params[key]
+                for key in ("document_id", "object_name")
+                if key in params
+            },
+        }
         return CallToolResult(
             is_error=True,
-            content=[TextContent(type="text", text=str(exc))],
-            structured_content={
-                "request_id": exc.request_id,
-                "stage": exc.stage,
-                "error_type": exc.error_type,
-                "message": str(exc),
-                "details": exc.details,
-            },
+            content=[TextContent(type="text", text=json.dumps(diagnostic, default=str))],
         )
     data = result.data or {}
     return cast(dict[str, Any], dict(data.items()))

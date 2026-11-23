@@ -1,13 +1,9 @@
-"""Focused tests for MCP error-visibility fix.
-
-Verifies that ``FreeCadOperationError`` diagnostics are exposed to MCP clients
-through ``CallToolResult(is_error=True, structured_content={...})`` without
-modifying the SDK, successful response schemas, or adding per-tool error logic.
-"""
+"""Focused tests for MCP error visibility without invalid structured output."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 from unittest.mock import patch
 
@@ -58,8 +54,8 @@ def test_run_bridge_op_error_returns_call_tool_result() -> None:
 # Requirement 3: all five diagnostic fields survive in structured_content
 # ---------------------------------------------------------------------------
 
-def test_structured_content_has_all_five_fields() -> None:
-    """structured_content contains request_id, stage, error_type, message, details."""
+def test_error_diagnostics_are_in_text_without_structured_content() -> None:
+    """Error text retains bridge diagnostics without violating success schemas."""
     exc = FreeCadOperationError(
         "Object not found",
         error_type="NotFound",
@@ -70,12 +66,15 @@ def test_structured_content_has_all_five_fields() -> None:
     bridge = _make_bridge_that_raises_direct(exc)
     result = modeling._run_bridge_op(bridge, "inspect_object", {"document_id": "doc1", "object_name": "MissingBox"})
 
-    sc = result.structured_content
-    assert sc["request_id"] == "req-123"
-    assert sc["stage"] == "lookup"
-    assert sc["error_type"] == "NotFound"
-    assert sc["message"] == "Object not found"
-    assert sc["details"] == {"object_name": "MissingBox"}
+    assert result.structured_content is None
+    diagnostic = json.loads(result.content[0].text)
+    assert diagnostic["op"] == "inspect_object"
+    assert diagnostic["request_id"] == "req-123"
+    assert diagnostic["stage"] == "lookup"
+    assert diagnostic["error_type"] == "NotFound"
+    assert diagnostic["message"] == "Object not found"
+    assert diagnostic["details"] == {"object_name": "MissingBox"}
+    assert diagnostic["params"] == {"document_id": "doc1", "object_name": "MissingBox"}
 
 
 # ---------------------------------------------------------------------------
@@ -83,7 +82,7 @@ def test_structured_content_has_all_five_fields() -> None:
 # ---------------------------------------------------------------------------
 
 def test_structured_content_preserves_none_values() -> None:
-    """None stage and details survive in structured_content."""
+    """None stage and details remain visible in diagnostic text."""
     exc = FreeCadOperationError(
         "Bridge failed",
         error_type="BridgeError",
@@ -94,12 +93,13 @@ def test_structured_content_preserves_none_values() -> None:
     bridge = _make_bridge_that_raises_direct(exc)
     result = modeling._run_bridge_op(bridge, "create_box", {"document_id": "doc1"})
 
-    sc = result.structured_content
-    assert sc["request_id"] == "req-456"
-    assert sc["stage"] is None
-    assert sc["error_type"] == "BridgeError"
-    assert sc["message"] == "Bridge failed"
-    assert sc["details"] is None
+    assert result.structured_content is None
+    diagnostic = json.loads(result.content[0].text)
+    assert diagnostic["request_id"] == "req-456"
+    assert diagnostic["stage"] is None
+    assert diagnostic["error_type"] == "BridgeError"
+    assert diagnostic["message"] == "Bridge failed"
+    assert diagnostic["details"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -107,14 +107,15 @@ def test_structured_content_preserves_none_values() -> None:
 # ---------------------------------------------------------------------------
 
 def test_content_contains_exception_message() -> None:
-    """Content TextContent text equals str(exc)."""
+    """Diagnostic text retains the original exception message."""
     exc = FreeCadOperationError("Something went wrong", error_type="Error")
     bridge = _make_bridge_that_raises_direct(exc)
     result = modeling._run_bridge_op(bridge, "create_box", {"document_id": "doc1"})
 
     assert len(result.content) == 1
     assert isinstance(result.content[0], TextContent)
-    assert result.content[0].text == "Something went wrong"
+    diagnostic = json.loads(result.content[0].text)
+    assert diagnostic["message"] == "Something went wrong"
 
 
 # ---------------------------------------------------------------------------
@@ -158,8 +159,8 @@ async def _call_mcp_tool(server: Any, name: str, arguments: dict[str, Any]) -> A
         return await client.call_tool(name, arguments)
 
 
-def test_mcp_tool_call_path_returns_structured_error() -> None:
-    """Calling a failing tool through the MCP client returns is_error=True with structured_content."""
+def test_mcp_tool_call_path_returns_schema_compatible_error() -> None:
+    """Failing typed tool call passes through as text-only isError result."""
     exc = FreeCadOperationError(
         "Object not found",
         error_type="NotFound",
@@ -175,13 +176,13 @@ def test_mcp_tool_call_path_returns_structured_error() -> None:
         }))
 
         assert result.is_error is True
-        sc = result.structured_content
-        assert sc is not None
-        assert sc["request_id"] == "req-mcp"
-        assert sc["stage"] == "lookup"
-        assert sc["error_type"] == "NotFound"
-        assert sc["message"] == "Object not found"
-        assert sc["details"] == {"object_name": "MissingBox"}
+        assert result.structured_content is None
+        diagnostic = json.loads(result.content[0].text)
+        assert diagnostic["request_id"] == "req-mcp"
+        assert diagnostic["stage"] == "lookup"
+        assert diagnostic["error_type"] == "NotFound"
+        assert diagnostic["message"] == "Object not found"
+        assert diagnostic["details"] == {"object_name": "MissingBox"}
     finally:
         import unittest.mock
         for p in list(unittest.mock._patch._active_patches):  # type: ignore[attr-defined]
@@ -239,7 +240,9 @@ def test_output_validation_skipped_for_error_result() -> None:
     converted = fn_metadata.convert_result(result)
     assert converted is result
     assert converted.is_error is True
-    assert converted.structured_content["request_id"] == "req-val"
+    assert converted.structured_content is None
+    diagnostic = json.loads(converted.content[0].text)
+    assert diagnostic["request_id"] == "req-val"
 
 
 def test_output_validation_active_for_success_result() -> None:
