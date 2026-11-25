@@ -847,6 +847,25 @@ def validate_direct_request(op: str, params: Any) -> None:
             seen_faces.add(f)
             if f < 1:
                 raise ValueError(f"faces[{i}] must be >= 1: {f}.")
+    elif op == "shape_to_shape":
+        if not params.get("object_name", "").strip():
+            raise ValueError("object_name must not be empty.")
+        if not params.get("second_object_name", "").strip():
+            raise ValueError("second_object_name must not be empty.")
+        if params["object_name"] == params["second_object_name"]:
+            raise ValueError("object_name and second_object_name must be different.")
+    elif op == "copy_shape":
+        if not params.get("source_document_id", "").strip():
+            raise ValueError("source_document_id must not be empty.")
+        if not params.get("source_object_name", "").strip():
+            raise ValueError("source_object_name must not be empty.")
+        if not params.get("target_document_id", "").strip():
+            raise ValueError("target_document_id must not be empty.")
+        if not params.get("target_object_name", "").strip():
+            raise ValueError("target_object_name must not be empty.")
+        if params["source_document_id"] == params["target_document_id"] and \
+           params["source_object_name"] == params["target_object_name"]:
+            raise ValueError("source and target object names must differ when copying within the same document.")
     elif op in ("assembly_create", "assembly_add_component", "assembly_create_joint",
                 "assembly_ground_component", "assembly_solve", "assembly_inspect"):
         if op == "assembly_add_component":

@@ -433,14 +433,32 @@ class _FakeShape:
         self.BoundBox = _FakeBoundBox()
 
     def isValid(self) -> bool:
+        override = getattr(self, "_is_valid_override", None)
+        if override is not None:
+            return bool(override)
         return True
 
     def isNull(self) -> bool:
+        override = getattr(self, "_is_null_override", None)
+        if override is not None:
+            return bool(override)
         return False
 
     def removeSplitter(self) -> object:
         """Return a new fake shape (removeSplitter does not mutate in-place)."""
         return _FakeShape(volume=self._volume)
+
+    def copy(self) -> object:
+        """Return an independent copy of this fake shape."""
+        return _FakeShape(volume=self._volume)
+
+    def common(self, other: object) -> object:
+        """Return the intersection shape (controllable via _common_volume)."""
+        return _FakeShape(volume=getattr(self, "_common_volume", 0.0))
+
+    def distToShape(self, other: object) -> tuple[float, list]:
+        """Return (minimum distance, closest points) (controllable via _dist_distance)."""
+        return (float(getattr(self, "_dist_distance", 10.0)), [])
 
     def getElement(self, name: str) -> object:
         """Native-like subelement lookup: Face1..FaceN, Edge1..EdgeN, Wire1..WireN."""
@@ -16931,6 +16949,556 @@ def test_op_remove_splitter_object_not_found(
     assert result["ok"] is False
     assert result["op"] == "remove_splitter"
     assert "not found" in result["error"].lower()
+
+
+# ---------------------------------------------------------------------------
+# shape_to_shape (M16.5 — read-only shape-to-shape geometry validation)
+# ---------------------------------------------------------------------------
+
+
+def test_op_shape_to_shape_separated_solids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two separated solids: no intersection, no touch, positive min distance."""
+    doc = _FakeDoc()
+    doc.Name = "shapetest"
+    box1 = doc.addObject("Part::Box", "Box1")
+    box1.Shape = _FakeShape(volume=64.0)
+    box1.Shape._common_volume = 0.0
+    box1.Shape._dist_distance = 15.0
+    box2 = doc.addObject("Part::Box", "Box2")
+    box2.Shape = _FakeShape(volume=64.0)
+    box2.Shape._common_volume = 0.0
+    box2.Shape._dist_distance = 15.0
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "shapetest", "workspace": str(tmp_path)})
+
+    result = runner._op_shape_to_shape(
+        {
+            "document_id": "shapetest",
+            "object_name": "Box1",
+            "second_object_name": "Box2",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is True
+    assert result["op"] == "shape_to_shape"
+    res = result["result"]
+    assert res["object1_has_shape"] is True
+    assert res["object2_has_shape"] is True
+    assert res["object1_is_null"] is False
+    assert res["object2_is_null"] is False
+    assert res["object1_is_valid"] is True
+    assert res["object2_is_valid"] is True
+    assert res["intersects"] is False
+    assert res["intersection_volume_mm3"] == 0.0
+    assert res["touching"] is False
+    assert res["min_distance_mm"] == 15.0
+    assert res["reliable"] is True
+    assert res["unavailable_reason"] is None
+
+
+def test_op_shape_to_shape_overlapping_solids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two overlapping solids: positive-volume intersection."""
+    doc = _FakeDoc()
+    doc.Name = "shapetest2"
+    box1 = doc.addObject("Part::Box", "Box1")
+    box1.Shape = _FakeShape(volume=64.0)
+    box1.Shape._common_volume = 42.0
+    box2 = doc.addObject("Part::Box", "Box2")
+    box2.Shape = _FakeShape(volume=64.0)
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "shapetest2", "workspace": str(tmp_path)})
+
+    result = runner._op_shape_to_shape(
+        {
+            "document_id": "shapetest2",
+            "object_name": "Box1",
+            "second_object_name": "Box2",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is True
+    res = result["result"]
+    assert res["intersects"] is True
+    assert res["intersection_volume_mm3"] == 42.0
+    assert res["touching"] is False
+    assert res["reliable"] is True
+
+
+def test_op_shape_to_shape_touching_solids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two touching solids: zero min distance, touching=True."""
+    doc = _FakeDoc()
+    doc.Name = "shapetest3"
+    box1 = doc.addObject("Part::Box", "Box1")
+    box1.Shape = _FakeShape(volume=64.0)
+    box1.Shape._common_volume = 0.0
+    box1.Shape._dist_distance = 0.0
+    box2 = doc.addObject("Part::Box", "Box2")
+    box2.Shape = _FakeShape(volume=64.0)
+    box2.Shape._common_volume = 0.0
+    box2.Shape._dist_distance = 0.0
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "shapetest3", "workspace": str(tmp_path)})
+
+    result = runner._op_shape_to_shape(
+        {
+            "document_id": "shapetest3",
+            "object_name": "Box1",
+            "second_object_name": "Box2",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is True
+    res = result["result"]
+    assert res["intersects"] is False
+    assert res["intersection_volume_mm3"] == 0.0
+    assert res["touching"] is True
+    assert res["min_distance_mm"] == 0.0
+    assert res["reliable"] is True
+
+
+def test_op_shape_to_shape_invalid_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One invalid shape: reliable=False with unavailable_reason."""
+    doc = _FakeDoc()
+    doc.Name = "shapetest4"
+    box1 = doc.addObject("Part::Box", "Box1")
+    box1.Shape = _FakeShape(volume=64.0)
+    box1.Shape._is_valid_override = False
+    box2 = doc.addObject("Part::Box", "Box2")
+    box2.Shape = _FakeShape(volume=64.0)
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "shapetest4", "workspace": str(tmp_path)})
+
+    result = runner._op_shape_to_shape(
+        {
+            "document_id": "shapetest4",
+            "object_name": "Box1",
+            "second_object_name": "Box2",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is True
+    res = result["result"]
+    assert res["reliable"] is False
+    assert "invalid" in res["unavailable_reason"].lower()
+
+
+def test_op_shape_to_shape_object_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing first object returns structured error."""
+    doc = _FakeDoc()
+    doc.Name = "shapetest5"
+    box1 = doc.addObject("Part::Box", "Box1")
+    box1.Shape = _FakeShape(volume=64.0)
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "shapetest5", "workspace": str(tmp_path)})
+
+    result = runner._op_shape_to_shape(
+        {
+            "document_id": "shapetest5",
+            "object_name": "Missing",
+            "second_object_name": "Box2",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is False
+    assert result["op"] == "shape_to_shape"
+    assert "not found" in result["error"].lower()
+
+
+def test_op_shape_to_shape_intersection_operation_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """common() raising returns structured error."""
+    doc = _FakeDoc()
+    doc.Name = "shapetest6"
+
+    class _RaisingShape:
+        def isNull(self) -> bool:
+            return False
+
+        def isValid(self) -> bool:
+            return True
+
+        def common(self, other: object) -> object:
+            raise RuntimeError("OCC failure")
+
+    box1 = doc.addObject("Part::Box", "Box1")
+    box1.Shape = _RaisingShape()
+    box2 = doc.addObject("Part::Box", "Box2")
+    box2.Shape = _FakeShape(volume=64.0)
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "shapetest6", "workspace": str(tmp_path)})
+
+    result = runner._op_shape_to_shape(
+        {
+            "document_id": "shapetest6",
+            "object_name": "Box1",
+            "second_object_name": "Box2",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is False
+    assert result["op"] == "shape_to_shape"
+    assert "intersection operation failed" in result["error"].lower()
+
+
+# ---------------------------------------------------------------------------
+# copy_shape (cross-document exact geometry copy)
+# ---------------------------------------------------------------------------
+
+
+def test_op_copy_shape_valid_solid_same_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Copy a valid solid within the same document."""
+    doc = _FakeDoc()
+    doc.Name = "copytest"
+    source = doc.addObject("Part::Box", "SourceBox")
+    source.Shape = _FakeShape(volume=100.0)
+    wks = Workspace(root=tmp_path)
+    doc.saveAs(str(wks.document_path("copytest")))
+    _install_fake_freecad(monkeypatch, doc)
+
+    result = runner._op_copy_shape(
+        {
+            "source_document_id": "copytest",
+            "source_object_name": "SourceBox",
+            "target_document_id": "copytest",
+            "target_object_name": "TargetBox",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is True
+    assert result["op"] == "copy_shape"
+    res = result["result"]
+    assert res["same_document"] is True
+    assert res["source_document_id"] == "copytest"
+    assert res["source_object_name"] == "SourceBox"
+    assert res["target_document_id"] == "copytest"
+    assert res["target_object_name"] == "TargetBox"
+    assert res["source_shape_type"] == "Solid"
+    assert res["source_is_valid"] is True
+    assert res["source_volume_mm3"] == 100.0
+    assert res["source_solid_count"] == 1
+    assert res["source_bounding_box"] is not None
+    assert res["target_shape_type"] == "Solid"
+    assert res["target_is_valid"] is True
+    assert res["target_volume_mm3"] == 100.0
+    assert res["target_solid_count"] == 1
+    assert res["saved_path"] == str(wks.document_path("copytest"))
+    assert res["revision"] is not None
+    # Target object exists in the document
+    assert doc.getObject("TargetBox") is not None
+    # Source object unchanged
+    assert doc.getObject("SourceBox") is not None
+
+
+def test_op_copy_shape_hollow_solid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Copy a hollow solid (multiple solids / lower volume)."""
+    doc = _FakeDoc()
+    doc.Name = "copytest2"
+    source = doc.addObject("Part::Feature", "HollowSource")
+    source.Shape = _FakeShape(volume=50.0)
+    source.Shape.ShapeType = "Shell"
+    wks = Workspace(root=tmp_path)
+    doc.saveAs(str(wks.document_path("copytest2")))
+    _install_fake_freecad(monkeypatch, doc)
+
+    result = runner._op_copy_shape(
+        {
+            "source_document_id": "copytest2",
+            "source_object_name": "HollowSource",
+            "target_document_id": "copytest2",
+            "target_object_name": "HollowTarget",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is True
+    res = result["result"]
+    assert res["source_volume_mm3"] == 50.0
+    assert res["target_volume_mm3"] == 50.0
+
+
+def test_op_copy_shape_cross_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Copy from one document to a different (auto-created) target document."""
+    doc = _FakeDoc()
+    doc.Name = "srcdoc"
+    source = doc.addObject("Part::Box", "SrcBox")
+    source.Shape = _FakeShape(volume=200.0)
+    wks = Workspace(root=tmp_path)
+    doc.saveAs(str(wks.document_path("srcdoc")))
+    _install_fake_freecad(monkeypatch, doc)
+
+    result = runner._op_copy_shape(
+        {
+            "source_document_id": "srcdoc",
+            "source_object_name": "SrcBox",
+            "target_document_id": "tgtdoc",
+            "target_object_name": "TgtBox",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is True
+    res = result["result"]
+    assert res["same_document"] is False
+    assert res["source_document_id"] == "srcdoc"
+    assert res["target_document_id"] == "tgtdoc"
+    assert res["source_volume_mm3"] == 200.0
+    assert res["target_volume_mm3"] == 200.0
+    assert doc.getObject("SrcBox") is not None
+
+
+def test_op_copy_shape_preserves_placement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Source object placement is preserved on the copied target."""
+    doc = _FakeDoc()
+    doc.Name = "copytest3"
+    source = doc.addObject("Part::Box", "PlacedSource")
+    source.Shape = _FakeShape(volume=75.0)
+    source.Placement = _FakePlacement(_FakeVector(10.0, 20.0, 30.0), _FakeRotation())
+    wks = Workspace(root=tmp_path)
+    doc.saveAs(str(wks.document_path("copytest3")))
+    _install_fake_freecad(monkeypatch, doc)
+
+    result = runner._op_copy_shape(
+        {
+            "source_document_id": "copytest3",
+            "source_object_name": "PlacedSource",
+            "target_document_id": "copytest3",
+            "target_object_name": "PlacedTarget",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is True
+    target = doc.getObject("PlacedTarget")
+    assert target is not None
+    assert target.Placement is source.Placement
+
+
+def test_op_copy_shape_missing_source_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Source document that does not exist returns a structured error."""
+    doc = _FakeDoc()
+    doc.Name = "nodoc"
+    _install_fake_freecad(monkeypatch, doc)
+
+    result = runner._op_copy_shape(
+        {
+            "source_document_id": "nonexistent",
+            "source_object_name": "AnyObject",
+            "target_document_id": "tgt",
+            "target_object_name": "TgtObj",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is False
+    assert result["op"] == "copy_shape"
+    assert "not found" in result["error"].lower()
+
+
+def test_op_copy_shape_missing_source_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Source object not found in the document returns a structured error."""
+    doc = _FakeDoc()
+    doc.Name = "copytest4"
+    wks = Workspace(root=tmp_path)
+    doc.saveAs(str(wks.document_path("copytest4")))
+    _install_fake_freecad(monkeypatch, doc)
+
+    result = runner._op_copy_shape(
+        {
+            "source_document_id": "copytest4",
+            "source_object_name": "MissingObject",
+            "target_document_id": "copytest4",
+            "target_object_name": "TargetObj",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is False
+    assert result["op"] == "copy_shape"
+    assert "not found" in result["error"].lower()
+
+
+def test_op_copy_shape_duplicate_target_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Target object that already exists returns a structured error."""
+    doc = _FakeDoc()
+    doc.Name = "copytest5"
+    source = doc.addObject("Part::Box", "SourceBox")
+    source.Shape = _FakeShape(volume=100.0)
+    # Pre-create the target name so it collides
+    doc.addObject("Part::Box", "ExistingTarget")
+    wks = Workspace(root=tmp_path)
+    doc.saveAs(str(wks.document_path("copytest5")))
+    _install_fake_freecad(monkeypatch, doc)
+
+    result = runner._op_copy_shape(
+        {
+            "source_document_id": "copytest5",
+            "source_object_name": "SourceBox",
+            "target_document_id": "copytest5",
+            "target_object_name": "ExistingTarget",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is False
+    assert result["op"] == "copy_shape"
+    assert "already exists" in result["error"].lower()
+    # Source unchanged
+    assert doc.getObject("SourceBox") is not None
+
+
+def test_op_copy_shape_null_source_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Source object with a null shape returns a structured error."""
+    doc = _FakeDoc()
+    doc.Name = "copytest6"
+    source = doc.addObject("Part::Box", "NullSource")
+    null_shape = _FakeShape(volume=0.0)
+    null_shape._is_null_override = True
+    source.Shape = null_shape
+    wks = Workspace(root=tmp_path)
+    doc.saveAs(str(wks.document_path("copytest6")))
+    _install_fake_freecad(monkeypatch, doc)
+
+    result = runner._op_copy_shape(
+        {
+            "source_document_id": "copytest6",
+            "source_object_name": "NullSource",
+            "target_document_id": "copytest6",
+            "target_object_name": "Target",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is False
+    assert result["op"] == "copy_shape"
+    assert "null" in result["error"].lower()
+
+
+def test_op_copy_shape_invalid_source_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Source object with an invalid shape returns a structured error."""
+    doc = _FakeDoc()
+    doc.Name = "copytest7"
+    source = doc.addObject("Part::Box", "InvalidSource")
+    invalid_shape = _FakeShape(volume=0.0)
+    invalid_shape._is_valid_override = False
+    source.Shape = invalid_shape
+    wks = Workspace(root=tmp_path)
+    doc.saveAs(str(wks.document_path("copytest7")))
+    _install_fake_freecad(monkeypatch, doc)
+
+    result = runner._op_copy_shape(
+        {
+            "source_document_id": "copytest7",
+            "source_object_name": "InvalidSource",
+            "target_document_id": "copytest7",
+            "target_object_name": "Target",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is False
+    assert result["op"] == "copy_shape"
+    assert "invalid" in result["error"].lower()
+
+
+def test_op_copy_shape_independence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Modifying the source shape after copy does not affect the copied target."""
+    doc = _FakeDoc()
+    doc.Name = "copytest8"
+    source = doc.addObject("Part::Box", "IndependentSource")
+    source.Shape = _FakeShape(volume=100.0)
+    wks = Workspace(root=tmp_path)
+    doc.saveAs(str(wks.document_path("copytest8")))
+    _install_fake_freecad(monkeypatch, doc)
+
+    result = runner._op_copy_shape(
+        {
+            "source_document_id": "copytest8",
+            "source_object_name": "IndependentSource",
+            "target_document_id": "copytest8",
+            "target_object_name": "IndependentTarget",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is True
+    target = doc.getObject("IndependentTarget")
+    assert target is not None
+    assert target.Shape is not source.Shape  # distinct object instances
+    # Mutate source; target must be unaffected
+    source.Shape._volume = 999.0
+    assert target.Shape._volume == 100.0
+
+
+def test_op_copy_shape_source_document_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Source document object inventory is unchanged after the copy."""
+    doc = _FakeDoc()
+    doc.Name = "copytest9"
+    source = doc.addObject("Part::Box", "PreservedSource")
+    source.Shape = _FakeShape(volume=100.0)
+    wks = Workspace(root=tmp_path)
+    doc.saveAs(str(wks.document_path("copytest9")))
+    _install_fake_freecad(monkeypatch, doc)
+
+    before_names = sorted(doc.objects.keys())
+    before_count = len(before_names)
+
+    result = runner._op_copy_shape(
+        {
+            "source_document_id": "copytest9",
+            "source_object_name": "PreservedSource",
+            "target_document_id": "copytest9",
+            "target_object_name": "AddedTarget",
+            "workspace": str(tmp_path),
+        }
+    )
+
+    assert result["ok"] is True
+    after_names = sorted(doc.objects.keys())
+    after_count = len(after_names)
+    # Same document: source inventory unchanged (target added to same doc)
+    assert after_count == before_count + 1
+    assert "PreservedSource" in after_names
+    assert "AddedTarget" in after_names
 
 
 # ---------------------------------------------------------------------------

@@ -124,6 +124,13 @@ OP_GET_DOCUMENT_HIERARCHY = "get_document_hierarchy"
 # M20 — Read-only Taiga-oriented CAD state collection
 OP_COLLECT_CAD_STATE = "collect_cad_state"
 
+# Read-only shape-to-shape geometry validation (no document modification).
+OP_SHAPE_TO_SHAPE = "shape_to_shape"
+
+# Cross-document exact geometry copy: copy a source object's Shape into a
+# target document as an independent Part::Feature.
+OP_COPY_SHAPE = "copy_shape"
+
 #: Verified joint types only (M17 scope). Indices match the installed
 #: ``Assembly/JointObject.py`` JointType enum ordering.
 ASSEMBLY_JOINT_TYPE_INDICES: dict[str, int] = {"Fixed": 0, "Revolute": 1}
@@ -16442,6 +16449,445 @@ def _op_collect_cad_state(params: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "op": OP_COLLECT_CAD_STATE, "result": payload}
 
 
+def _op_shape_to_shape(params: dict[str, Any]) -> dict[str, Any]:
+    """Read-only: compare two shapes without modifying the document.
+
+    Reports whether each object has a valid, non-null Shape, whether the two
+    Shapes intersect (positive volume), touch (contact with zero volume), and
+    the minimum distance between them.  Units are millimetres (mm) for distance
+    and cubic millimetres (mm^3) for volume.
+
+    Never creates, deletes, moves, or saves objects; does not recompute the
+    document and does not bump its revision.
+    """
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+
+    document_id = params.get("document_id") or ""
+    object_name = params.get("object_name") or ""
+    second_object_name = params.get("second_object_name") or ""
+    workspace_str = params.get("workspace") or ""
+
+    if not object_name:
+        return {"ok": False, "op": OP_SHAPE_TO_SHAPE, "error": "object_name is required"}
+    if not second_object_name:
+        return {"ok": False, "op": OP_SHAPE_TO_SHAPE, "error": "second_object_name is required"}
+    if object_name == second_object_name:
+        return {
+            "ok": False,
+            "op": OP_SHAPE_TO_SHAPE,
+            "error": "object_name and second_object_name must be different",
+        }
+
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "op": OP_SHAPE_TO_SHAPE, "error": str(exc)}
+
+    try:
+        wks = (
+            ws_mod.Workspace.from_env()
+            if not workspace_str
+            else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+        )
+    except Exception as exc:
+        return {"ok": False, "op": OP_SHAPE_TO_SHAPE, "error": f"workspace error: {exc}"}
+
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    lock_status = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if lock_status.get("status") not in ("acquired", "reacquired"):
+        return {
+            "ok": False,
+            "op": OP_SHAPE_TO_SHAPE,
+            "error": lock_status.get("error", "lock failed"),
+        }
+
+    def _fail(message: str) -> dict[str, Any]:
+        ws_mod.release_lock(lock_path, pid)
+        return {"ok": False, "op": OP_SHAPE_TO_SHAPE, "error": message}
+
+    try:
+        import FreeCAD as _FC  # noqa: PLC0415 - imported lazily inside FreeCAD
+        doc = _open_existing_document(_FC, wks, normalized)
+    except Exception as exc:
+        return _fail(f"FreeCAD error: {exc}")
+
+    # --- Read both objects; never mutate them. ---
+    obj1 = doc.getObject(object_name)
+    if obj1 is None:
+        return _fail(f"object '{object_name}' not found")
+    obj2 = doc.getObject(second_object_name)
+    if obj2 is None:
+        return _fail(f"object '{second_object_name}' not found")
+
+    shape1 = getattr(obj1, "Shape", None)
+    shape2 = getattr(obj2, "Shape", None)
+
+    obj1_has_shape = shape1 is not None
+    obj2_has_shape = shape2 is not None
+
+    obj1_is_null: Optional[bool] = None
+    obj1_is_valid: Optional[bool] = None
+    obj2_is_null: Optional[bool] = None
+    obj2_is_valid: Optional[bool] = None
+
+    def _shape_flags(shape: Any) -> tuple[Optional[bool], Optional[bool]]:
+        is_null: Optional[bool] = None
+        is_valid: Optional[bool] = None
+        try:
+            is_null = bool(shape.isNull())
+        except Exception:
+            is_null = None
+        try:
+            is_valid = bool(shape.isValid())
+        except Exception:
+            is_valid = None
+        return is_null, is_valid
+
+    if obj1_has_shape:
+        obj1_is_null, obj1_is_valid = _shape_flags(shape1)
+    if obj2_has_shape:
+        obj2_is_null, obj2_is_valid = _shape_flags(shape2)
+
+    intersects: Optional[bool] = None
+    intersection_volume_mm3: Optional[float] = None
+    touching: Optional[bool] = None
+    min_distance_mm: Optional[float] = None
+    reliable = True
+    unavailable_reason: Optional[str] = None
+
+    # Only attempt geometric comparison when both shapes are present,
+    # non-null, and valid.  Otherwise report unavailable.
+    both_usable = (
+        obj1_has_shape
+        and obj2_has_shape
+        and obj1_is_null is False
+        and obj2_is_null is False
+        and obj1_is_valid is True
+        and obj2_is_valid is True
+    )
+
+    if both_usable:
+        try:
+            # Positive-volume intersection via native boolean common.
+            try:
+                common_shape = shape1.common(shape2)
+            except Exception as exc:
+                return _fail(f"intersection operation failed: {exc}")
+
+            common_valid = False
+            common_volume = 0.0
+            if common_shape is not None:
+                try:
+                    common_valid = bool(common_shape.isValid())
+                except Exception:
+                    common_valid = False
+                try:
+                    common_volume = float(getattr(common_shape, "Volume", 0.0) or 0.0)
+                except Exception:
+                    common_volume = 0.0
+
+            if common_valid and common_volume > 0:
+                intersects = True
+                intersection_volume_mm3 = common_volume
+                touching = False
+            else:
+                intersects = False
+                intersection_volume_mm3 = 0.0
+                # Contact (touching) is detected via minimum distance == 0.
+                try:
+                    dist_result = shape1.distToShape(shape2)
+                except Exception as exc:
+                    return _fail(f"distance operation failed: {exc}")
+
+                distance: Optional[float] = None
+                if isinstance(dist_result, tuple) and len(dist_result) >= 1:
+                    try:
+                        distance = float(dist_result[0])
+                    except (TypeError, ValueError):
+                        distance = None
+                if distance is not None:
+                    min_distance_mm = distance
+                    touching = distance == 0.0
+                else:
+                    touching = None
+        except Exception as exc:  # noqa: BLE001 - surface geometric failures explicitly
+            reliable = False
+            unavailable_reason = f"geometric comparison failed: {exc}"
+    else:
+        reliable = False
+        reasons: list[str] = []
+        if not obj1_has_shape:
+            reasons.append("object 1 has no shape")
+        if not obj2_has_shape:
+            reasons.append("object 2 has no shape")
+        if obj1_has_shape and obj1_is_null is True:
+            reasons.append("object 1 shape is null")
+        if obj2_has_shape and obj2_is_null is True:
+            reasons.append("object 2 shape is null")
+        if obj1_has_shape and obj1_is_valid is False:
+            reasons.append("object 1 shape is invalid")
+        if obj2_has_shape and obj2_is_valid is False:
+            reasons.append("object 2 shape is invalid")
+        unavailable_reason = "; ".join(reasons) if reasons else "one or both shapes are unavailable"
+
+    ws_mod.release_lock(lock_path, pid)
+    return {
+        "ok": True,
+        "op": OP_SHAPE_TO_SHAPE,
+        "result": {
+            "document_id": normalized,
+            "object_name": object_name,
+            "second_object_name": second_object_name,
+            "object1_has_shape": obj1_has_shape,
+            "object1_is_null": obj1_is_null,
+            "object1_is_valid": obj1_is_valid,
+            "object2_has_shape": obj2_has_shape,
+            "object2_is_null": obj2_is_null,
+            "object2_is_valid": obj2_is_valid,
+            "intersects": intersects,
+            "intersection_volume_mm3": intersection_volume_mm3,
+            "touching": touching,
+            "min_distance_mm": min_distance_mm,
+            "reliable": reliable,
+            "unavailable_reason": unavailable_reason,
+        },
+    }
+
+
+def _op_copy_shape(params: dict[str, Any]) -> dict[str, Any]:
+    """Copy an exact geometric Shape from one document into another.
+
+    Creates an independent ``Part::Feature`` in the target document whose
+    ``Shape`` is a deep copy of the source object's shape.  The source object
+    and its document are never modified; the target object is not linked to
+    the source object.
+
+    Parameters
+    ----------
+    source_document_id : str
+        Identifier of the document whose object's shape to copy.
+    source_object_name : str
+        Name of the source object carrying the shape to copy.
+    target_document_id : str
+        Identifier of the document receiving the copied shape.
+    target_object_name : str
+        Name for the new object holding the copied shape in the target.
+    workspace : str, optional
+        Workspace path.
+
+    Returns
+    -------
+    dict
+        Result envelope with ``ok``, ``op``, and ``result`` containing source
+        and target object information (bounding boxes, volume, solid count,
+        validity).
+    """
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+
+    source_document_id = params.get("source_document_id") or ""
+    source_object_name = params.get("source_object_name") or ""
+    target_document_id = params.get("target_document_id") or ""
+    target_object_name = params.get("target_object_name") or ""
+    workspace_str = params.get("workspace") or ""
+
+    if not source_object_name:
+        return {"ok": False, "op": OP_COPY_SHAPE, "error": "source_object_name is required"}
+    if not target_object_name:
+        return {"ok": False, "op": OP_COPY_SHAPE, "error": "target_object_name is required"}
+
+    try:
+        source_doc_id = ws_mod.validate_document_id(source_document_id)
+    except ValueError as exc:
+        return {"ok": False, "op": OP_COPY_SHAPE, "error": str(exc)}
+    try:
+        target_doc_id = ws_mod.validate_document_id(target_document_id)
+    except ValueError as exc:
+        return {"ok": False, "op": OP_COPY_SHAPE, "error": str(exc)}
+
+    same_document = source_doc_id == target_doc_id
+
+    try:
+        wks = (
+            ws_mod.Workspace.from_env()
+            if not workspace_str
+            else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+        )
+    except Exception as exc:
+        return {"ok": False, "op": OP_COPY_SHAPE, "error": f"workspace error: {exc}"}
+
+    pid = os.getpid()
+    source_lock_path = wks.lock_path(source_doc_id)
+    source_lock_status = ws_mod.try_acquire_lock(source_lock_path, pid=pid)
+    if source_lock_status.get("status") not in ("acquired", "reacquired"):
+        return {
+            "ok": False,
+            "op": OP_COPY_SHAPE,
+            "error": source_lock_status.get("error", "source lock failed"),
+        }
+
+    target_lock_path = wks.lock_path(target_doc_id)
+    target_locked = False
+    if not same_document:
+        target_lock_status = ws_mod.try_acquire_lock(target_lock_path, pid=pid)
+        if target_lock_status.get("status") not in ("acquired", "reacquired"):
+            ws_mod.release_lock(source_lock_path, pid)
+            return {
+                "ok": False,
+                "op": OP_COPY_SHAPE,
+                "error": target_lock_status.get("error", "target lock failed"),
+            }
+        target_locked = True
+
+    source_doc = None
+    target_doc = None
+    target_created_here = False
+
+    def _fail(message: str) -> dict[str, Any]:
+        if target_locked:
+            try:
+                ws_mod.release_lock(target_lock_path, pid)
+            except Exception:
+                pass
+        try:
+            ws_mod.release_lock(source_lock_path, pid)
+        except Exception:
+            pass
+        return {"ok": False, "op": OP_COPY_SHAPE, "error": message}
+
+    try:
+        import FreeCAD as _FC  # noqa: PLC0415 - imported lazily inside FreeCAD
+        import Part as _Part  # noqa: PLC0415 - imported lazily inside FreeCAD
+
+        source_doc = _open_existing_document(_FC, wks, source_doc_id)
+    except Exception as exc:
+        return _fail(f"source document error: {exc}")
+
+    try:
+        if same_document:
+            target_doc = source_doc
+        else:
+            target_doc = _open_or_create_document(_FC, wks, target_doc_id)
+            target_created_here = True
+    except Exception as exc:
+        return _fail(f"target document error: {exc}")
+
+    # --- Read source object; verify it carries a valid non-null shape. ---
+    source_obj = source_doc.getObject(source_object_name)
+    if source_obj is None:
+        return _fail(f"source object '{source_object_name}' not found in document '{source_doc_id}'")
+
+    source_shape = getattr(source_obj, "Shape", None)
+    if source_shape is None:
+        return _fail(f"source object '{source_object_name}' has no Shape")
+    try:
+        source_is_null = bool(source_shape.isNull())
+    except Exception:
+        source_is_null = None
+    if source_is_null is True:
+        return _fail(f"source object '{source_object_name}' has a null Shape")
+    try:
+        source_is_valid = bool(source_shape.isValid())
+    except Exception:
+        source_is_valid = None
+    if source_is_valid is False:
+        return _fail(f"source object '{source_object_name}' has an invalid Shape")
+
+    # --- Reject duplicate target name. ---
+    if target_doc.getObject(target_object_name) is not None:
+        return _fail(f"target object '{target_object_name}' already exists in document '{target_doc_id}'")
+
+    # --- Create independent copy: Part::Feature with a deep-copied shape. ---
+    try:
+        new_obj = target_doc.addObject("Part::Feature", target_object_name)
+        new_obj.Shape = source_shape.copy()
+        try:
+            new_obj.Placement = source_obj.Placement
+        except Exception:
+            pass
+        target_doc.recompute()
+    except Exception as exc:
+        return _fail(f"shape copy failed: {exc}")
+
+    # --- Save target document atomically and bump revision. ---
+    fcstd_path = wks.document_path(target_doc_id)
+
+    def _write_tmp(tmp_path: str) -> None:
+        target_doc.saveAs(str(tmp_path))
+
+    try:
+        ws_mod.atomic_save(fcstd_path, _write_tmp)
+    except Exception as exc:
+        return _fail(f"target save failed: {exc}")
+
+    meta = ws_mod.read_meta(wks.meta_path(target_doc_id))
+    meta["revision"] = meta.get("revision", 0) + 1
+    meta["last_saved_at"] = datetime.now(timezone.utc).isoformat()
+    ws_mod.write_meta(wks.meta_path(target_doc_id), meta)
+
+    # --- Release locks. ---
+    try:
+        ws_mod.release_lock(target_lock_path, pid) if target_locked else None
+    except Exception:
+        pass
+    try:
+        ws_mod.release_lock(source_lock_path, pid)
+    except Exception:
+        pass
+
+    # --- Report source and target info. ---
+    def _bbox(shape: Any) -> Optional[dict[str, float]]:
+        try:
+            bb = shape.BoundBox
+            return {
+                "xmin": float(bb.XMin),
+                "ymin": float(bb.YMin),
+                "zmin": float(bb.ZMin),
+                "xmax": float(bb.XMax),
+                "ymax": float(bb.YMax),
+                "zmax": float(bb.ZMax),
+            }
+        except Exception:
+            return None
+
+    def _volume(shape: Any) -> Optional[float]:
+        try:
+            return float(getattr(shape, "Volume", 0.0) or 0.0)
+        except Exception:
+            return None
+
+    def _solids(shape: Any) -> Optional[int]:
+        try:
+            return len(getattr(shape, "Solids", []) or [])
+        except Exception:
+            return None
+
+    target_shape = getattr(new_obj, "Shape", None)
+    return {
+        "ok": True,
+        "op": OP_COPY_SHAPE,
+        "result": {
+            "source_document_id": source_doc_id,
+            "source_object_name": source_object_name,
+            "target_document_id": target_doc_id,
+            "target_object_name": target_object_name,
+            "same_document": same_document,
+            "source_shape_type": getattr(source_shape, "ShapeType", None),
+            "source_is_valid": source_is_valid,
+            "source_volume_mm3": _volume(source_shape),
+            "source_solid_count": _solids(source_shape),
+            "source_bounding_box": _bbox(source_shape),
+            "target_shape_type": getattr(target_shape, "ShapeType", None),
+            "target_is_valid": bool(target_shape.isValid()) if target_shape is not None else None,
+            "target_volume_mm3": _volume(target_shape) if target_shape is not None else None,
+            "target_solid_count": _solids(target_shape) if target_shape is not None else None,
+            "target_bounding_box": _bbox(target_shape) if target_shape is not None else None,
+            "saved_path": str(fcstd_path),
+            "revision": meta.get("revision"),
+        },
+    }
+
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
@@ -16469,6 +16915,8 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_GET_DOCUMENT_HIERARCHY: _op_get_document_hierarchy,
     OP_INSPECT_DOCUMENT: _op_inspect_document,
     OP_COLLECT_CAD_STATE: _op_collect_cad_state,
+    OP_SHAPE_TO_SHAPE: _op_shape_to_shape,
+    OP_COPY_SHAPE: _op_copy_shape,
     OP_CREATE_BODY: _op_create_body,
     OP_VALIDATE_REOPEN: _op_validate_reopen,
     OP_CREATE_SKETCH: _op_create_sketch,

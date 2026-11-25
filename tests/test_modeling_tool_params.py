@@ -192,6 +192,10 @@ MODELING_PARAMS_CASES: tuple[tuple[Any, dict[str, Any]], ...] = (
         modeling.AssemblyInspectParams,
         {"document_id": "doc", "assembly_name": "Assembly"},
     ),
+    (
+        modeling.ShapeToShapeParams,
+        {"document_id": "doc", "object_name": "Box1", "second_object_name": "Box2"},
+    ),
 )
 
 _MODELING_PARAMS_MODELS = tuple(model for model, _ in MODELING_PARAMS_CASES)

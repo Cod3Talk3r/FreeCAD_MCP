@@ -1367,6 +1367,68 @@ class RemoveSplitterResult(BaseModel):
     )
 
 
+class ShapeToShapeResult(BaseModel):
+    """Result of shape_to_shape: read-only comparison of two shapes.
+
+    Units are millimetres (mm) for distance and cubic millimetres (mm^3)
+    for volume.  ``reliable`` is False when either shape is missing, null,
+    or invalid, or when a native geometric operation raised an exception.
+    """
+
+    document_id: str = Field(description="Validated document identifier.")
+    object_name: str = Field(description="Name of the first object compared.")
+    second_object_name: str = Field(description="Name of the second object compared.")
+
+    object1_has_shape: bool = Field(description="Whether the first object has a Shape attribute.")
+    object1_is_null: Optional[bool] = Field(
+        default=None, description="Whether the first object's shape is null (empty)."
+    )
+    object1_is_valid: Optional[bool] = Field(
+        default=None, description="Whether the first object's shape is valid."
+    )
+    object2_has_shape: bool = Field(description="Whether the second object has a Shape attribute.")
+    object2_is_null: Optional[bool] = Field(
+        default=None, description="Whether the second object's shape is null (empty)."
+    )
+    object2_is_valid: Optional[bool] = Field(
+        default=None, description="Whether the second object's shape is valid."
+    )
+
+    intersects: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Whether the two shapes intersect with positive volume. "
+            "Touching/contact (zero-volume) is reported separately via ``touching``."
+        ),
+    )
+    intersection_volume_mm3: Optional[float] = Field(
+        default=None,
+        description="Common/intersection volume in cubic millimetres, when positive."
+    )
+    touching: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Whether the shapes touch (contact with zero volume) but do not "
+            "overlap.  Distinct from a positive-volume intersection."
+        ),
+    )
+    min_distance_mm: Optional[float] = Field(
+        default=None, description="Minimum distance between the shapes in millimetres."
+    )
+    reliable: bool = Field(
+        description=(
+            "Whether the geometric comparison is reliable. False when a shape "
+            "is missing/null/invalid or a native operation failed."
+        )
+    )
+    unavailable_reason: Optional[str] = Field(
+        default=None,
+        description=(
+            "Human-readable reason the comparison is unavailable, when reliable is False."
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Input schemas (per-operation) — minimal fields; validation is done manually
 # in the tool handlers because Pydantic V2-style @validator is not guaranteed.
@@ -1418,6 +1480,17 @@ class RemoveSplitterParams(BaseModel):
     document_id: str = Field(description="Existing document containing the object.")
     object_name: str = Field(description="Name of the object whose shape to refine.")
     result_name: str = Field(default="SplitterRemoved", description="Name for the new result object.")
+    workspace: Optional[str] = Field(
+        default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace."
+    )
+
+
+class ShapeToShapeParams(BaseModel):
+    """Parameters for shape_to_shape: read-only comparison of two shapes."""
+
+    document_id: str = Field(description="Existing document containing both objects.")
+    object_name: str = Field(description="Name of the first object to compare.")
+    second_object_name: str = Field(description="Name of the second object to compare.")
     workspace: Optional[str] = Field(
         default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace."
     )
@@ -2574,6 +2647,40 @@ class SaveDocumentParams(BaseModel):
     )
 
 
+class CopyShapeParams(BaseModel):
+    """Parameters for copying an exact shape from one document to another."""
+
+    source_document_id: str = Field(description="Document whose object's shape to copy.")
+    source_object_name: str = Field(description="Name of the source object carrying the shape to copy.")
+    target_document_id: str = Field(description="Document receiving the copied shape.")
+    target_object_name: str = Field(description="Name for the new object holding the copied shape in the target.")
+    workspace: Optional[str] = Field(
+        default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace."
+    )
+
+
+class CopyShapeResult(BaseModel):
+    """Result of copying a shape between documents."""
+
+    source_document_id: str = Field(description="Source document identifier.")
+    source_object_name: str = Field(description="Source object name.")
+    target_document_id: str = Field(description="Target document identifier.")
+    target_object_name: str = Field(description="Target object name.")
+    same_document: bool = Field(description="Whether source and target are the same document.")
+    source_shape_type: Optional[str] = Field(description="ShapeType of the source object.")
+    source_is_valid: Optional[bool] = Field(description="Whether the source shape is valid.")
+    source_volume_mm3: Optional[float] = Field(description="Source shape volume in cubic millimetres.")
+    source_solid_count: Optional[int] = Field(description="Number of solids in the source shape.")
+    source_bounding_box: Optional[dict[str, float]] = Field(description="Source bounding box with xmin/ymin/zmin/xmax/ymax/zmax.")
+    target_shape_type: Optional[str] = Field(description="ShapeType of the copied target object.")
+    target_is_valid: Optional[bool] = Field(description="Whether the copied target shape is valid.")
+    target_volume_mm3: Optional[float] = Field(description="Copied target shape volume in cubic millimetres.")
+    target_solid_count: Optional[int] = Field(description="Number of solids in the copied target shape.")
+    target_bounding_box: Optional[dict[str, float]] = Field(description="Copied target bounding box.")
+    saved_path: str = Field(description="Filesystem path to the saved target document.")
+    revision: Optional[int] = Field(description="Target document revision after the copy.")
+
+
 class CreateSnapshotParams(BaseModel):
     """Parameters for creating a revision snapshot of a saved document."""
 
@@ -3428,6 +3535,103 @@ def _register_tools(server: Any, settings: Settings) -> None:
             rotation_axis=raw_info.get("rotation_axis"),
             rotation_angle_deg=raw_info.get("rotation_angle_deg"),
             bounding_box=raw_info.get("bounding_box"),
+        )
+
+    # ------------------------------------------------------------------
+    # copy_shape
+    # ------------------------------------------------------------------
+    @server.tool(
+        name="copy_shape",
+        title="Copy shape between documents",
+        description=(
+            "Copy an exact geometric Shape from one document into another as an "
+            "independent ``Part::Feature``.  The source object and its document "
+            "are never modified; the target object is not linked to the source. "
+            "Returns source and target object information including bounding "
+            "boxes, volume, solid count, and validity."
+        ),
+        structured_output=True,
+    )
+    def copy_shape_tool(params: CopyShapeParams) -> CopyShapeResult:
+        """Copy a shape between documents and return object info."""
+        bridge = _make_bridge(settings)
+        bridge_params: dict[str, Any] = {
+            "source_document_id": params.source_document_id,
+            "source_object_name": params.source_object_name,
+            "target_document_id": params.target_document_id,
+            "target_object_name": params.target_object_name,
+            "workspace": params.workspace or "",
+        }
+        result = _run_bridge_op(bridge, "copy_shape", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        raw = result.get("result", {}) or {}
+        return CopyShapeResult(
+            source_document_id=raw.get("source_document_id", params.source_document_id),
+            source_object_name=raw.get("source_object_name", params.source_object_name),
+            target_document_id=raw.get("target_document_id", params.target_document_id),
+            target_object_name=raw.get("target_object_name", params.target_object_name),
+            same_document=raw.get("same_document", False),
+            source_shape_type=raw.get("source_shape_type"),
+            source_is_valid=raw.get("source_is_valid"),
+            source_volume_mm3=raw.get("source_volume_mm3"),
+            source_solid_count=raw.get("source_solid_count"),
+            source_bounding_box=raw.get("source_bounding_box"),
+            target_shape_type=raw.get("target_shape_type"),
+            target_is_valid=raw.get("target_is_valid"),
+            target_volume_mm3=raw.get("target_volume_mm3"),
+            target_solid_count=raw.get("target_solid_count"),
+            target_bounding_box=raw.get("target_bounding_box"),
+            saved_path=raw.get("saved_path", ""),
+            revision=raw.get("revision"),
+        )
+
+    # ------------------------------------------------------------------
+    # shape_to_shape
+    # ------------------------------------------------------------------
+    @server.tool(
+        name="shape_to_shape",
+        title="Compare two shapes",
+        description=(
+            "Read-only geometry validation between two existing objects in a "
+            "document.  Reports whether each object has a valid, non-null Shape, "
+            "whether the two Shapes intersect (positive volume), touch (contact "
+            "with zero volume), and the minimum distance between them.  Units are "
+            "millimetres (mm) for distance and cubic millimetres (mm^3) for "
+            "volume.  No object is created, modified, recomputed, or saved and the "
+            "document revision is not changed."
+        ),
+        structured_output=True,
+    )
+    def shape_to_shape_tool(params: ShapeToShapeParams) -> ShapeToShapeResult:
+        """Compare two shapes read-only and return the comparison result."""
+        bridge = _make_bridge(settings)
+        bridge_params: dict[str, Any] = {
+            "document_id": params.document_id,
+            "object_name": params.object_name,
+            "second_object_name": params.second_object_name,
+            "workspace": params.workspace or "",
+        }
+        result = _run_bridge_op(bridge, "shape_to_shape", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+
+        return ShapeToShapeResult(
+            document_id=params.document_id,
+            object_name=params.object_name,
+            second_object_name=params.second_object_name,
+            object1_has_shape=result.get("object1_has_shape", False),
+            object1_is_null=result.get("object1_is_null"),
+            object1_is_valid=result.get("object1_is_valid"),
+            object2_has_shape=result.get("object2_has_shape", False),
+            object2_is_null=result.get("object2_is_null"),
+            object2_is_valid=result.get("object2_is_valid"),
+            intersects=result.get("intersects"),
+            intersection_volume_mm3=result.get("intersection_volume_mm3"),
+            touching=result.get("touching"),
+            min_distance_mm=result.get("min_distance_mm"),
+            reliable=result.get("reliable", False),
+            unavailable_reason=result.get("unavailable_reason"),
         )
 
     # ------------------------------------------------------------------
