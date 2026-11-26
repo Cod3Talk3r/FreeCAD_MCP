@@ -7050,6 +7050,40 @@ def _register_tools(server: Any, settings: Settings) -> None:
             return result  # type: ignore[return-value]
         return ComponentLibraryLookupResult(template_id=result.get("template_id", params.template_id), template_name=result.get("template_name"), source_document_id=result.get("source_document_id"), source_object_name=result.get("source_object_name"), schema_version=result.get("schema_version"), registered_at=result.get("registered_at"))
 
+    # design_table_create
+    @server.tool(name="design_table_create", description="Create a design table for a template.", structured_output=True)
+    def design_table_create_tool(params: DesignTableCreateParams) -> DesignTableCreateResult:
+        validate_direct_request("design_table_create", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"template_id": params.template_id, "table_id": params.table_id, "configurations": params.configurations, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "design_table_create", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return DesignTableCreateResult(table_id=result.get("table_id", params.table_id), template_id=result.get("template_id", params.template_id), configurations=result.get("configurations", []))
+
+    # design_table_inspect
+    @server.tool(name="design_table_inspect", description="Inspect a design table.", structured_output=True)
+    def design_table_inspect_tool(params: DesignTableInspectParams) -> DesignTableInspectResult:
+        validate_direct_request("design_table_inspect", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"table_id": params.table_id, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "design_table_inspect", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return DesignTableInspectResult(table_id=result.get("table_id", params.table_id), template_id=result.get("template_id"), configurations=result.get("configurations", []))
+
+    # design_table_lookup
+    @server.tool(name="design_table_lookup", description="Look up a design table configuration.", structured_output=True)
+    def design_table_lookup_tool(params: DesignTableLookupParams) -> DesignTableLookupResult:
+        validate_direct_request("design_table_lookup", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"table_id": params.table_id, "config_name": params.config_name, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "design_table_lookup", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        return DesignTableLookupResult(table_id=r.get("table_id", params.table_id), template_id=r.get("template_id"), configuration=r.get("configuration"))
+
     # component_configure
     @server.tool(name="component_configure", description="Configure a component instance.", structured_output=True)
     def component_configure_tool(params: ComponentConfigureParams) -> ComponentConfigureResult:
@@ -7098,6 +7132,43 @@ class ComponentConfigureResult(BaseModel):
     updated: dict = Field(default_factory=dict)
     revision: Optional[int] = None
     recomputed: Optional[bool] = None
+
+
+
+class DesignTableCreateParams(BaseModel):
+    template_id: str = Field(description="Template id.")
+    table_id: str = Field(description="Table id.")
+    configurations: List[dict] = Field(default_factory=list, description="List of {name, properties} configs.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class DesignTableCreateResult(BaseModel):
+    table_id: str
+    template_id: str
+    configurations: List[dict] = Field(default_factory=list)
+
+
+class DesignTableInspectParams(BaseModel):
+    table_id: str = Field(description="Table id.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class DesignTableInspectResult(BaseModel):
+    table_id: str
+    template_id: Optional[str] = None
+    configurations: List[dict] = Field(default_factory=list)
+
+
+class DesignTableLookupParams(BaseModel):
+    table_id: str = Field(description="Table id.")
+    config_name: str = Field(description="Configuration name.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class DesignTableLookupResult(BaseModel):
+    table_id: str
+    template_id: Optional[str] = None
+    configuration: Optional[dict] = None
 
 
 

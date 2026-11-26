@@ -9346,3 +9346,173 @@ def test_real_freecad_component_configure_persistence(tmp_path):
     assert abs(_inst_info("Inst1").get("volume") - 3600.0) < 0.001  # 20*15*12
     assert abs(_inst_info("Inst2").get("Length") - 10.0) < 0.001
     assert abs(_inst_info("Inst2").get("volume") - 1000.0) < 0.001
+
+
+@requires_freecad
+def test_real_freecad_design_table(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "length": 10, "width": 10, "height": 10})
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "dt_tpl"})
+    cfgs = [{"name": "small", "properties": {"Length": 5, "Height": 5}}, {"name": "large", "properties": {"Length": 20, "Height": 20}}]
+    r = bridge.run("design_table_create", {"template_id": "dt_tpl", "table_id": "dt1", "configurations": cfgs, "workspace": workspace})
+    assert r.get("table_id") == "dt1"
+    insp = bridge.run("design_table_inspect", {"table_id": "dt1", "workspace": workspace})
+    assert len(insp.get("configurations", [])) == 2
+    lk = bridge.run("design_table_lookup", {"table_id": "dt1", "config_name": "small", "workspace": workspace})
+    assert lk.get("configuration", {}).get("name") == "small"
+    # duplicate table
+    try:
+        bridge.run("design_table_create", {"template_id": "dt_tpl", "table_id": "dt1", "configurations": cfgs, "workspace": workspace})
+        dup_failed = False
+    except Exception:
+        dup_failed = True
+    assert dup_failed
+    # invalid property
+    try:
+        bridge.run("design_table_create", {"template_id": "dt_tpl", "table_id": "dt2", "configurations": [{"name": "bad", "properties": {"Nope": 1}}], "workspace": workspace})
+        inv_failed = False
+    except Exception:
+        inv_failed = True
+    assert inv_failed
+    # missing template
+    try:
+        bridge.run("design_table_create", {"template_id": "nope", "table_id": "dt3", "configurations": [], "workspace": workspace})
+        mt_failed = False
+    except Exception:
+        mt_failed = True
+    assert mt_failed
+    # persistence
+    bridge2 = FreeCadBridge.from_settings(_settings())
+    lk2 = bridge2.run("design_table_lookup", {"table_id": "dt1", "config_name": "large", "workspace": workspace})
+    assert lk2.get("configuration", {}).get("name") == "large"
+
+
+@requires_freecad
+def test_real_freecad_design_table_persistence(tmp_path):
+    """Verify design table multi-configuration data, provenance immutability,
+    and persistence across library/server restart."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "length": 10, "width": 10, "height": 10})
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "dt_persist_tpl"})
+    bridge.run("create_document", {"document_id": "tgt", "workspace": workspace})
+    bridge.run("component_instantiate", {"template_id": "dt_persist_tpl", "target_document_id": "tgt", "workspace": workspace, "instance_name": "Inst1"})
+
+    cfgs = [
+        {"name": "small", "properties": {"Length": 5, "Width": 5, "Height": 5}},
+        {"name": "medium", "properties": {"Length": 10, "Width": 10, "Height": 10}},
+        {"name": "large", "properties": {"Length": 20, "Width": 15, "Height": 8}},
+    ]
+
+    # Create design table with multiple named configurations
+    r = bridge.run("design_table_create", {
+        "template_id": "dt_persist_tpl", "table_id": "dt_persist",
+        "configurations": cfgs, "workspace": workspace
+    })
+    assert r.get("table_id") == "dt_persist"
+    assert r.get("template_id") == "dt_persist_tpl"
+    assert r.get("schema_version") == 1
+    assert len(r.get("configurations", [])) == 3
+
+    # Record template and instance state before inspect/lookup
+    template_before = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"}).get("info", {})
+    instance_before = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "Inst1"}).get("info", {})
+
+    # Inspect returns full table with all configurations and their properties
+    insp = bridge.run("design_table_inspect", {"table_id": "dt_persist", "workspace": workspace})
+    assert insp.get("table_id") == "dt_persist"
+    assert insp.get("template_id") == "dt_persist_tpl"
+    assert insp.get("schema_version") == 1
+    assert len(insp.get("configurations", [])) == 3
+    cfg_by_name = {c.get("name"): c for c in insp.get("configurations", [])}
+    assert cfg_by_name["small"].get("properties") == {"Length": 5, "Width": 5, "Height": 5}
+    assert cfg_by_name["medium"].get("properties") == {"Length": 10, "Width": 10, "Height": 10}
+    assert cfg_by_name["large"].get("properties") == {"Length": 20, "Width": 15, "Height": 8}
+
+    # Lookup returns individual configuration
+    lk = bridge.run("design_table_lookup", {"table_id": "dt_persist", "config_name": "large", "workspace": workspace})
+    assert lk.get("table_id") == "dt_persist"
+    assert lk.get("template_id") == "dt_persist_tpl"
+    assert lk.get("configuration", {}).get("name") == "large"
+    assert lk.get("configuration", {}).get("properties") == {"Length": 20, "Width": 15, "Height": 8}
+
+    # Template and instance unchanged by design table operations
+    template_after = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"}).get("info", {})
+    instance_after = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "Inst1"}).get("info", {})
+    assert template_before == template_after
+    assert instance_before == instance_after
+
+    # Simulate library/server restart with a new bridge instance
+    bridge2 = FreeCadBridge.from_settings(_settings())
+
+    # All data survives restart
+    insp2 = bridge2.run("design_table_inspect", {"table_id": "dt_persist", "workspace": workspace})
+    assert insp2.get("table_id") == "dt_persist"
+    assert insp2.get("template_id") == "dt_persist_tpl"
+    assert insp2.get("schema_version") == 1
+    assert len(insp2.get("configurations", [])) == 3
+    cfg2_by_name = {c.get("name"): c for c in insp2.get("configurations", [])}
+    assert cfg2_by_name["small"].get("properties") == {"Length": 5, "Width": 5, "Height": 5}
+    assert cfg2_by_name["medium"].get("properties") == {"Length": 10, "Width": 10, "Height": 10}
+    assert cfg2_by_name["large"].get("properties") == {"Length": 20, "Width": 15, "Height": 8}
+
+    lk2 = bridge2.run("design_table_lookup", {"table_id": "dt_persist", "config_name": "medium", "workspace": workspace})
+    assert lk2.get("configuration", {}).get("name") == "medium"
+    assert lk2.get("configuration", {}).get("properties") == {"Length": 10, "Width": 10, "Height": 10}
+
+    # Duplicate table ID rejected after restart
+    try:
+        bridge2.run("design_table_create", {
+            "template_id": "dt_persist_tpl", "table_id": "dt_persist",
+            "configurations": cfgs, "workspace": workspace
+        })
+        dup_failed = False
+    except Exception:
+        dup_failed = True
+    assert dup_failed
+
+    # Duplicate config name within a new table rejected after restart
+    try:
+        bridge2.run("design_table_create", {
+            "template_id": "dt_persist_tpl", "table_id": "dt_persist2",
+            "configurations": [
+                {"name": "small", "properties": {"Length": 5}},
+                {"name": "small", "properties": {"Length": 6}},
+            ], "workspace": workspace
+        })
+        dup_cfg_failed = False
+    except Exception:
+        dup_cfg_failed = True
+    assert dup_cfg_failed
+
+    # Invalid property name rejected after restart
+    try:
+        bridge2.run("design_table_create", {
+            "template_id": "dt_persist_tpl", "table_id": "dt_bad",
+            "configurations": [{"name": "bad", "properties": {"Nope": 1}}], "workspace": workspace
+        })
+        inv_prop_failed = False
+    except Exception:
+        inv_prop_failed = True
+    assert inv_prop_failed
+
+    # Missing template reference rejected after restart
+    try:
+        bridge2.run("design_table_create", {
+            "template_id": "nonexistent", "table_id": "dt_nompl",
+            "configurations": [], "workspace": workspace
+        })
+        mt_failed = False
+    except Exception:
+        mt_failed = True
+    assert mt_failed
+
+    # Template and instance still unchanged after all restart operations
+    template_final = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"}).get("info", {})
+    instance_final = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "Inst1"}).get("info", {})
+    assert template_before == template_final
+    assert instance_before == instance_final

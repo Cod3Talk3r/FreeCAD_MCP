@@ -136,6 +136,9 @@ OP_COMPONENT_LIBRARY_LIST = "component_library_list"
 OP_COMPONENT_LIBRARY_LOOKUP = "component_library_lookup"
 OP_COMPONENT_INSTANTIATE = "component_instantiate"
 OP_COMPONENT_CONFIGURE = "component_configure"
+OP_DESIGN_TABLE_CREATE = "design_table_create"
+OP_DESIGN_TABLE_INSPECT = "design_table_inspect"
+OP_DESIGN_TABLE_LOOKUP = "design_table_lookup"
 
 # Read-only shape-to-shape geometry validation (no document modification).
 OP_SHAPE_TO_SHAPE = "shape_to_shape"
@@ -17665,6 +17668,91 @@ def _op_component_configure(params):
         except Exception:
             pass
 
+
+def _op_design_table_create(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    template_id = params.get("template_id") or ""
+    table_id = params.get("table_id") or ""
+    configurations = params.get("configurations") or []
+    workspace_str = params.get("workspace") or ""
+    if not table_id.strip():
+        return {"ok": False, "error": "table_id must not be empty."}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    data = _cl_load(wks)
+    # template exists
+    entry = None
+    for e in data.get("entries", []):
+        if e.get("template_id") == template_id:
+            entry = e
+            break
+    if entry is None:
+        return {"ok": False, "error": f"template '{template_id}' not found"}
+    tables = data.setdefault("design_tables", [])
+    if any(t.get("table_id") == table_id for t in tables):
+        return {"ok": False, "error": f"duplicate table_id '{table_id}'"}
+    # validate configs
+    config_names = []
+    for cfg in configurations:
+        name = cfg.get("name")
+        if not name or name in config_names:
+            return {"ok": False, "error": f"duplicate or missing config name '{name}'"}
+        config_names.append(name)
+        props = cfg.get("properties", {})
+        # validate property names against source object
+        try:
+            src_doc = _open_existing_document(__import__("FreeCAD"), wks, ws_mod.validate_document_id(entry.get("source_document_id")))
+            src_obj = src_doc.getObject(entry.get("source_object_name"))
+            if src_obj is None:
+                return {"ok": False, "error": "source object not found"}
+            src_props = list(getattr(src_obj, "PropertiesList", []))
+            for pname in props.keys():
+                if pname not in src_props:
+                    return {"ok": False, "error": f"property '{pname}' not found on template"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+    table = {"table_id": table_id, "template_id": template_id, "schema_version": 1, "configurations": configurations}
+    tables.append(table)
+    _cl_save(wks, data)
+    return {"ok": True, "result": table}
+
+def _op_design_table_inspect(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    table_id = params.get("table_id") or ""
+    workspace_str = params.get("workspace") or ""
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    data = _cl_load(wks)
+    for t in data.get("design_tables", []):
+        if t.get("table_id") == table_id:
+            return {"ok": True, "result": t}
+    return {"ok": False, "error": f"table '{table_id}' not found"}
+
+def _op_design_table_lookup(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    table_id = params.get("table_id") or ""
+    config_name = params.get("config_name") or ""
+    workspace_str = params.get("workspace") or ""
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    data = _cl_load(wks)
+    for t in data.get("design_tables", []):
+        if t.get("table_id") == table_id:
+            for cfg in t.get("configurations", []):
+                if cfg.get("name") == config_name:
+                    return {"ok": True, "result": {"table_id": table_id, "template_id": t.get("template_id"), "configuration": cfg}}
+            return {"ok": False, "error": f"configuration '{config_name}' not found"}
+    return {"ok": False, "error": f"table '{table_id}' not found"}
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
@@ -17707,6 +17795,9 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_COMPONENT_LIBRARY_LOOKUP: _op_component_library_lookup,
     OP_COMPONENT_INSTANTIATE: _op_component_instantiate,
     OP_COMPONENT_CONFIGURE: _op_component_configure,
+    OP_DESIGN_TABLE_CREATE: _op_design_table_create,
+    OP_DESIGN_TABLE_INSPECT: _op_design_table_inspect,
+    OP_DESIGN_TABLE_LOOKUP: _op_design_table_lookup,
     OP_CREATE_BODY: _op_create_body,
     OP_VALIDATE_REOPEN: _op_validate_reopen,
     OP_CREATE_SKETCH: _op_create_sketch,

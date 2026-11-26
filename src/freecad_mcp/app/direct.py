@@ -924,6 +924,15 @@ def validate_direct_request(op: str, params: Any) -> None:
                 supported = {"App::PropertyString","App::PropertyFloat","App::PropertyInteger","App::PropertyBool","App::PropertyLength","App::PropertyPressure"}
                 if ptype not in supported:
                     raise ValueError("property_type '%s' is not supported." % ptype)
+        elif op in ("design_table_create", "design_table_inspect", "design_table_lookup"):
+            if op == "design_table_create":
+                if not params.get("template_id", "").strip():
+                    raise ValueError("template_id must not be empty.")
+                if not params.get("table_id", "").strip():
+                    raise ValueError("table_id must not be empty.")
+            if op in ("design_table_inspect", "design_table_lookup"):
+                if not params.get("table_id", "").strip():
+                    raise ValueError("table_id must not be empty.")
         elif op == "component_configure":
             if not params.get("document_id", "").strip():
                 raise ValueError("document_id must not be empty.")
