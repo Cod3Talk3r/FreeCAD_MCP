@@ -9077,3 +9077,56 @@ def test_real_freecad_expression_spreadsheet_persistence(tmp_path):
         "document_id": document_id, "workspace": workspace, "object_name": "Box1"
     })
     assert any(e.get("property") == "Height" for e in r_final.get("expressions", []))
+
+
+@requires_freecad
+def test_real_freecad_component_library(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "cl1", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "cl1", "workspace": workspace, "object_name": "Box1", "length": 10, "width": 10, "height": 10})
+    r = bridge.run("component_library_register", {"document_id": "cl1", "workspace": workspace, "object_name": "Box1", "template_id": "box_template", "template_name": "Box"})
+    assert r.get("template_id") == "box_template"
+    lst = bridge.run("component_library_list", {"workspace": workspace})
+    assert any(e.get("template_id") == "box_template" for e in lst.get("entries", []))
+    lk = bridge.run("component_library_lookup", {"workspace": workspace, "template_id": "box_template"})
+    assert lk.get("source_object_name") == "Box1"
+    # duplicate
+    try:
+        bridge.run("component_library_register", {"document_id": "cl1", "workspace": workspace, "object_name": "Box1", "template_id": "box_template"})
+        dup_failed = False
+    except Exception:
+        dup_failed = True
+    assert dup_failed
+    # missing object
+    try:
+        bridge.run("component_library_register", {"document_id": "cl1", "workspace": workspace, "object_name": "Nope", "template_id": "x"})
+        mo_failed = False
+    except Exception:
+        mo_failed = True
+    assert mo_failed
+
+
+@requires_freecad
+def test_real_freecad_component_library_persistence(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "cl2", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "cl2", "workspace": workspace, "object_name": "BoxP", "length": 1, "width": 1, "height": 1})
+    r = bridge.run("component_library_register", {"document_id": "cl2", "workspace": workspace, "object_name": "BoxP", "template_id": "persist_tpl", "template_name": "PersistBox"})
+    saved = dict(r)
+    # restart: new bridge
+    bridge2 = FreeCadBridge.from_settings(_settings())
+    lk = bridge2.run("component_library_lookup", {"workspace": workspace, "template_id": "persist_tpl"})
+    assert lk.get("template_id") == saved["template_id"]
+    assert lk.get("template_name") == saved["template_name"]
+    assert lk.get("source_document_id") == saved["source_document_id"]
+    assert lk.get("source_object_name") == saved["source_object_name"]
+    assert lk.get("schema_version") == saved["schema_version"]
+    # duplicate rejection after restart
+    try:
+        bridge2.run("component_library_register", {"document_id": "cl2", "workspace": workspace, "object_name": "BoxP", "template_id": "persist_tpl"})
+        dup_failed = False
+    except Exception:
+        dup_failed = True
+    assert dup_failed

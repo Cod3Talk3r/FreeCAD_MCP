@@ -131,6 +131,9 @@ OP_SPREADSHEET_GET_CELL = "spreadsheet_get_cell"
 OP_SPREADSHEET_SET_CELL = "spreadsheet_set_cell"
 OP_EXPRESSION_SET = "expression_set"
 OP_EXPRESSION_INSPECT = "expression_inspect"
+OP_COMPONENT_LIBRARY_REGISTER = "component_library_register"
+OP_COMPONENT_LIBRARY_LIST = "component_library_list"
+OP_COMPONENT_LIBRARY_LOOKUP = "component_library_lookup"
 
 # Read-only shape-to-shape geometry validation (no document modification).
 OP_SHAPE_TO_SHAPE = "shape_to_shape"
@@ -17407,6 +17410,103 @@ def _op_expression_inspect(params):
         except Exception:
             pass
 
+
+import json as _json_cl
+import os as _os_cl
+import datetime as _dt_cl
+
+def _cl_path(wks):
+    return _os_cl.path.join(wks.root, "component_library.json")
+
+def _cl_load(wks):
+    path = _cl_path(wks)
+    if not _os_cl.path.exists(path):
+        return {"schema_version": 1, "entries": []}
+    with open(path, "r", encoding="utf-8") as f:
+        return _json_cl.load(f)
+
+def _cl_save(wks, data):
+    path = _cl_path(wks)
+    with open(path, "w", encoding="utf-8") as f:
+        _json_cl.dump(data, f, indent=2)
+
+def _op_component_library_register(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    document_id = params.get("document_id") or ""
+    object_name = params.get("object_name") or ""
+    template_id = params.get("template_id") or ""
+    template_name = params.get("template_name") or object_name
+    workspace_str = params.get("workspace") or ""
+    if not template_id.strip():
+        return {"ok": False, "error": "template_id must not be empty."}
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired","reacquired"):
+        return {"ok": False, "error": ls.get("error","lock failed")}
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, normalized)
+        obj = doc.getObject(object_name)
+        if obj is None:
+            return {"ok": False, "error": f"object '{object_name}' not found"}
+        data = _cl_load(wks)
+        if any(e.get("template_id") == template_id for e in data.get("entries", [])):
+            return {"ok": False, "error": f"duplicate template_id '{template_id}'"}
+        entry = {
+            "template_id": template_id,
+            "template_name": template_name,
+            "source_document_id": normalized,
+            "source_object_name": obj.Name,
+            "schema_version": 1,
+            "registered_at": _dt_cl.datetime.utcnow().isoformat() + "Z",
+        }
+        data.setdefault("entries", []).append(entry)
+        _cl_save(wks, data)
+        return {"ok": True, "result": entry}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            ws_mod.release_lock(lock_path, pid)
+        except Exception:
+            pass
+
+def _op_component_library_list(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    workspace_str = params.get("workspace") or ""
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    data = _cl_load(wks)
+    return {"ok": True, "result": {"entries": data.get("entries", [])}}
+
+def _op_component_library_lookup(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    template_id = params.get("template_id") or ""
+    workspace_str = params.get("workspace") or ""
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    data = _cl_load(wks)
+    for e in data.get("entries", []):
+        if e.get("template_id") == template_id:
+            return {"ok": True, "result": e}
+    return {"ok": False, "error": f"template '{template_id}' not found"}
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
@@ -17444,6 +17544,9 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_SPREADSHEET_SET_CELL: _op_spreadsheet_set_cell,
     OP_EXPRESSION_SET: _op_expression_set,
     OP_EXPRESSION_INSPECT: _op_expression_inspect,
+    OP_COMPONENT_LIBRARY_REGISTER: _op_component_library_register,
+    OP_COMPONENT_LIBRARY_LIST: _op_component_library_list,
+    OP_COMPONENT_LIBRARY_LOOKUP: _op_component_library_lookup,
     OP_CREATE_BODY: _op_create_body,
     OP_VALIDATE_REOPEN: _op_validate_reopen,
     OP_CREATE_SKETCH: _op_create_sketch,

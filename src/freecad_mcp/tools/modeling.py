@@ -1794,6 +1794,45 @@ class ExpressionInspectResult(BaseModel):
     expressions: List[dict] = Field(default_factory=list)
 
 
+class ComponentLibraryRegisterParams(BaseModel):
+    document_id: str = Field(description="Source document.")
+    object_name: str = Field(description="Source object.")
+    template_id: str = Field(description="Stable template id.")
+    template_name: Optional[str] = Field(default=None, description="Display name.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class ComponentLibraryRegisterResult(BaseModel):
+    template_id: str
+    template_name: Optional[str] = None
+    source_document_id: Optional[str] = None
+    source_object_name: Optional[str] = None
+    schema_version: Optional[int] = None
+    registered_at: Optional[str] = None
+
+
+class ComponentLibraryListParams(BaseModel):
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class ComponentLibraryListResult(BaseModel):
+    entries: List[dict] = Field(default_factory=list)
+
+
+class ComponentLibraryLookupParams(BaseModel):
+    template_id: str = Field(description="Template id to look up.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class ComponentLibraryLookupResult(BaseModel):
+    template_id: str
+    template_name: Optional[str] = None
+    source_document_id: Optional[str] = None
+    source_object_name: Optional[str] = None
+    schema_version: Optional[int] = None
+    registered_at: Optional[str] = None
+
+
 class CreateDocumentParams(BaseModel):
     """Parameters for creating a new document."""
 
@@ -6976,6 +7015,40 @@ def _register_tools(server: Any, settings: Settings) -> None:
         if isinstance(result, CallToolResult):
             return result  # type: ignore[return-value]
         return ExpressionInspectResult(object_name=result.get("object_name", params.object_name), expressions=result.get("expressions", []))
+
+
+    # component_library_register
+    @server.tool(name="component_library_register", description="Register a component template.", structured_output=True)
+    def component_library_register_tool(params: ComponentLibraryRegisterParams) -> ComponentLibraryRegisterResult:
+        validate_direct_request("component_library_register", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"document_id": params.document_id, "object_name": params.object_name, "template_id": params.template_id, "template_name": params.template_name or params.object_name, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "component_library_register", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return ComponentLibraryRegisterResult(template_id=result.get("template_id", params.template_id), template_name=result.get("template_name"), source_document_id=result.get("source_document_id"), source_object_name=result.get("source_object_name"), schema_version=result.get("schema_version"), registered_at=result.get("registered_at"))
+
+    # component_library_list
+    @server.tool(name="component_library_list", description="List registered component templates.", structured_output=True)
+    def component_library_list_tool(params: ComponentLibraryListParams) -> ComponentLibraryListResult:
+        validate_direct_request("component_library_list", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "component_library_list", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return ComponentLibraryListResult(entries=result.get("entries", []))
+
+    # component_library_lookup
+    @server.tool(name="component_library_lookup", description="Look up a registered component template.", structured_output=True)
+    def component_library_lookup_tool(params: ComponentLibraryLookupParams) -> ComponentLibraryLookupResult:
+        validate_direct_request("component_library_lookup", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"template_id": params.template_id, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "component_library_lookup", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return ComponentLibraryLookupResult(template_id=result.get("template_id", params.template_id), template_name=result.get("template_name"), source_document_id=result.get("source_document_id"), source_object_name=result.get("source_object_name"), schema_version=result.get("schema_version"), registered_at=result.get("registered_at"))
 
 
 # ---------------------------------------------------------------------------
