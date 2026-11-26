@@ -7050,6 +7050,17 @@ def _register_tools(server: Any, settings: Settings) -> None:
             return result  # type: ignore[return-value]
         return ComponentLibraryLookupResult(template_id=result.get("template_id", params.template_id), template_name=result.get("template_name"), source_document_id=result.get("source_document_id"), source_object_name=result.get("source_object_name"), schema_version=result.get("schema_version"), registered_at=result.get("registered_at"))
 
+    # component_configure
+    @server.tool(name="component_configure", description="Configure a component instance.", structured_output=True)
+    def component_configure_tool(params: ComponentConfigureParams) -> ComponentConfigureResult:
+        validate_direct_request("component_configure", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"document_id": params.document_id, "object_name": params.object_name, "updates": params.updates, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "component_configure", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return ComponentConfigureResult(object_name=result.get("object_name", params.object_name), updated=result.get("updated", {}), revision=result.get("revision"), recomputed=result.get("recomputed"))
+
     # component_instantiate
     @server.tool(name="component_instantiate", description="Instantiate a registered component template.", structured_output=True)
     def component_instantiate_tool(params: ComponentInstantiateParams) -> ComponentInstantiateResult:
@@ -7073,6 +7084,21 @@ class ComponentInstantiateResult(BaseModel):
     instance_name: str
     template_id: str
     revision: Optional[int] = None
+
+
+class ComponentConfigureParams(BaseModel):
+    document_id: str = Field(description="Document containing the component.")
+    object_name: str = Field(description="Component object name.")
+    updates: List[dict] = Field(description="List of {property, value} updates.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class ComponentConfigureResult(BaseModel):
+    object_name: str
+    updated: dict = Field(default_factory=dict)
+    revision: Optional[int] = None
+    recomputed: Optional[bool] = None
+
 
 
 # ---------------------------------------------------------------------------

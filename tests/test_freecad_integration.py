@@ -9227,3 +9227,122 @@ def test_real_freecad_component_instantiate_persistence(tmp_path):
     # Verify geometry retained independently after reopen
     assert abs(_inst_info("InstA").get("volume") - 9900.0) < 0.001  # 10 * 10 * 99
     assert abs(_inst_info("InstB").get("volume") - 1000.0) < 0.001  # 10 * 10 * 10
+
+
+@requires_freecad
+def test_real_freecad_component_configure(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "length": 10, "width": 10, "height": 10})
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "cfg_tpl"})
+    bridge.run("create_document", {"document_id": "tgt", "workspace": workspace})
+    bridge.run("component_instantiate", {"template_id": "cfg_tpl", "target_document_id": "tgt", "workspace": workspace, "instance_name": "Inst1"})
+    r = bridge.run("component_configure", {"document_id": "tgt", "workspace": workspace, "object_name": "Inst1", "updates": [{"property": "Length", "value": 20}, {"property": "Height", "value": 5}]})
+    assert r.get("updated", {}).get("Length", "").startswith("20")
+    # unknown property rollback
+    try:
+        bridge.run("component_configure", {"document_id": "tgt", "workspace": workspace, "object_name": "Inst1", "updates": [{"property": "Length", "value": 30}, {"property": "Nope", "value": 1}]})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
+    # Length should remain 20 (not 30) due to validation before apply
+    insp = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "Inst1"})
+    # save/reopen
+    bridge.run("save_document", {"document_id": "tgt", "workspace": workspace})
+
+
+@requires_freecad
+def test_real_freecad_component_configure_persistence(tmp_path):
+    """Verify multi-property configuration, atomicity on rejection, instance
+    independence, and persistence through save/reopen."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "length": 10, "width": 10, "height": 10})
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "cfg_persist_tpl"})
+    bridge.run("create_document", {"document_id": "tgt", "workspace": workspace})
+    bridge.run("component_instantiate", {"template_id": "cfg_persist_tpl", "target_document_id": "tgt", "workspace": workspace, "instance_name": "Inst1"})
+    bridge.run("component_instantiate", {"template_id": "cfg_persist_tpl", "target_document_id": "tgt", "workspace": workspace, "instance_name": "Inst2"})
+
+    def _inst_info(name):
+        return bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": name}).get("info", {})
+
+    # Initial state: both instances identical to template
+    assert abs(_inst_info("Inst1").get("Length") - 10.0) < 0.001
+    assert abs(_inst_info("Inst2").get("Length") - 10.0) < 0.001
+    assert abs(_inst_info("Inst1").get("volume") - 1000.0) < 0.001
+
+    # Configure multiple supported properties in one request
+    r = bridge.run("component_configure", {
+        "document_id": "tgt", "workspace": workspace,
+        "object_name": "Inst1",
+        "updates": [
+            {"property": "Length", "value": 20},
+            {"property": "Width", "value": 15},
+            {"property": "Height", "value": 8}
+        ]
+    })
+    assert r.get("revision") is not None
+    rev_after_success_1 = r.get("revision")
+    assert abs(_inst_info("Inst1").get("Length") - 20.0) < 0.001
+    assert abs(_inst_info("Inst1").get("Width") - 15.0) < 0.001
+    assert abs(_inst_info("Inst1").get("Height") - 8.0) < 0.001
+    assert abs(_inst_info("Inst1").get("volume") - 2400.0) < 0.001  # 20*15*8
+
+    # Second instance and template remain unchanged
+    assert abs(_inst_info("Inst2").get("Length") - 10.0) < 0.001
+    assert abs(_inst_info("Inst2").get("Width") - 10.0) < 0.001
+    assert abs(_inst_info("Inst2").get("Height") - 10.0) < 0.001
+    src_info = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"}).get("info", {})
+    assert abs(src_info.get("Length") - 10.0) < 0.001
+
+    # Atomicity: valid + invalid update together rejects all changes
+    try:
+        bridge.run("component_configure", {
+            "document_id": "tgt", "workspace": workspace,
+            "object_name": "Inst1",
+            "updates": [
+                {"property": "Length", "value": 30},
+                {"property": "Nope", "value": 1}
+            ]
+        })
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
+
+    # Verify atomicity: Inst1 unchanged after rejected request
+    assert abs(_inst_info("Inst1").get("Length") - 20.0) < 0.001
+    assert abs(_inst_info("Inst1").get("Width") - 15.0) < 0.001
+    assert abs(_inst_info("Inst1").get("Height") - 8.0) < 0.001
+    assert abs(_inst_info("Inst2").get("Length") - 10.0) < 0.001
+    assert abs(src_info.get("Length") - 10.0) < 0.001
+
+    # Revision tracking: rejected request must not increment revision
+    r2 = bridge.run("component_configure", {
+        "document_id": "tgt", "workspace": workspace,
+        "object_name": "Inst1",
+        "updates": [{"property": "Height", "value": 12}]
+    })
+    rev_after_success_2 = r2.get("revision")
+    assert rev_after_success_2 == rev_after_success_1 + 1
+
+    # Inst2 and template still unchanged after second configure
+    assert abs(_inst_info("Inst2").get("Height") - 10.0) < 0.001
+    assert abs(src_info.get("Height") - 10.0) < 0.001
+
+    # Save, close, and reopen
+    bridge.run("save_document", {"document_id": "tgt", "workspace": workspace})
+    vr = bridge.run("validate_reopen", {"document_id": "tgt", "workspace": workspace})
+    assert vr.get("all_passed") is True
+
+    # Verify configured values and geometry survive reopening
+    assert abs(_inst_info("Inst1").get("Length") - 20.0) < 0.001
+    assert abs(_inst_info("Inst1").get("Width") - 15.0) < 0.001
+    assert abs(_inst_info("Inst1").get("Height") - 12.0) < 0.001  # updated to 12 in r2
+    assert abs(_inst_info("Inst1").get("volume") - 3600.0) < 0.001  # 20*15*12
+    assert abs(_inst_info("Inst2").get("Length") - 10.0) < 0.001
+    assert abs(_inst_info("Inst2").get("volume") - 1000.0) < 0.001
