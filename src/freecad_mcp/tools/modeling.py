@@ -1728,6 +1728,45 @@ class CustomPropertySetResult(BaseModel):
     revision: Optional[int] = None
 
 
+class SpreadsheetCreateParams(BaseModel):
+    document_id: str = Field(description="Document to create the spreadsheet in.")
+    object_name: str = Field(default="Spreadsheet", description="Name for the Spreadsheet::Sheet.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class SpreadsheetCreateResult(BaseModel):
+    object_name: str
+    revision: Optional[int] = None
+
+
+class SpreadsheetGetCellParams(BaseModel):
+    document_id: str = Field(description="Document containing the spreadsheet.")
+    object_name: str = Field(description="Name of the Spreadsheet::Sheet.")
+    cell: str = Field(description="Cell reference (e.g. A1).")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class SpreadsheetGetCellResult(BaseModel):
+    object_name: str
+    cell: str
+    value: Optional[str] = None
+
+
+class SpreadsheetSetCellParams(BaseModel):
+    document_id: str = Field(description="Document containing the spreadsheet.")
+    object_name: str = Field(description="Name of the Spreadsheet::Sheet.")
+    cell: str = Field(description="Cell reference (e.g. A1).")
+    value: Any = Field(description="Value or formula to write.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class SpreadsheetSetCellResult(BaseModel):
+    object_name: str
+    cell: str
+    value: Optional[str] = None
+    revision: Optional[int] = None
+
+
 class CreateDocumentParams(BaseModel):
     """Parameters for creating a new document."""
 
@@ -6853,6 +6892,40 @@ def _register_tools(server: Any, settings: Settings) -> None:
             value=result.get("value"),
             revision=result.get("revision"),
         )
+
+
+    # spreadsheet_create
+    @server.tool(name="spreadsheet_create", description="Create a Spreadsheet::Sheet.", structured_output=True)
+    def spreadsheet_create_tool(params: SpreadsheetCreateParams) -> SpreadsheetCreateResult:
+        validate_direct_request("spreadsheet_create", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"document_id": params.document_id, "object_name": params.object_name, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "spreadsheet_create", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return SpreadsheetCreateResult(object_name=result.get("object_name", params.object_name), revision=result.get("revision"))
+
+    # spreadsheet_get_cell
+    @server.tool(name="spreadsheet_get_cell", description="Read a spreadsheet cell.", structured_output=True)
+    def spreadsheet_get_cell_tool(params: SpreadsheetGetCellParams) -> SpreadsheetGetCellResult:
+        validate_direct_request("spreadsheet_get_cell", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"document_id": params.document_id, "object_name": params.object_name, "cell": params.cell, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "spreadsheet_get_cell", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return SpreadsheetGetCellResult(object_name=result.get("object_name", params.object_name), cell=result.get("cell", params.cell), value=result.get("value"))
+
+    # spreadsheet_set_cell
+    @server.tool(name="spreadsheet_set_cell", description="Write a spreadsheet cell.", structured_output=True)
+    def spreadsheet_set_cell_tool(params: SpreadsheetSetCellParams) -> SpreadsheetSetCellResult:
+        validate_direct_request("spreadsheet_set_cell", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"document_id": params.document_id, "object_name": params.object_name, "cell": params.cell, "value": params.value, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "spreadsheet_set_cell", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return SpreadsheetSetCellResult(object_name=result.get("object_name", params.object_name), cell=result.get("cell", params.cell), value=result.get("value"), revision=result.get("revision"))
 
 
 # ---------------------------------------------------------------------------

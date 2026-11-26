@@ -126,6 +126,9 @@ OP_COLLECT_CAD_STATE = "collect_cad_state"
 OP_CUSTOM_PROPERTY_ADD = "custom_property_add"
 OP_CUSTOM_PROPERTY_GET = "custom_property_get"
 OP_CUSTOM_PROPERTY_SET = "custom_property_set"
+OP_SPREADSHEET_CREATE = "spreadsheet_create"
+OP_SPREADSHEET_GET_CELL = "spreadsheet_get_cell"
+OP_SPREADSHEET_SET_CELL = "spreadsheet_set_cell"
 
 # Read-only shape-to-shape geometry validation (no document modification).
 OP_SHAPE_TO_SHAPE = "shape_to_shape"
@@ -17181,6 +17184,138 @@ def _op_custom_property_set(params):
         except Exception:
             pass
 
+
+import re as _re_ss
+_SS_CELL_RE = _re_ss.compile(r"^[A-Za-z]+[0-9]+$")
+
+def _op_spreadsheet_create(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    document_id = params.get("document_id") or ""
+    object_name = params.get("object_name") or "Spreadsheet"
+    workspace_str = params.get("workspace") or ""
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired","reacquired"):
+        return {"ok": False, "error": ls.get("error","lock failed")}
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, normalized)
+        sheet = doc.addObject("Spreadsheet::Sheet", object_name)
+        doc.recompute()
+        meta = ws_mod.read_meta(wks.meta_path(normalized))
+        new_rev = (meta.get("revision") or 0) + 1
+        meta["revision"] = new_rev
+        ws_mod.write_meta(wks.meta_path(normalized), meta)
+        doc.saveAs(str(wks.document_path(normalized)))
+        return {"ok": True, "result": {"object_name": sheet.Name, "revision": new_rev}}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            ws_mod.release_lock(lock_path, pid)
+        except Exception:
+            pass
+
+def _op_spreadsheet_get_cell(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    document_id = params.get("document_id") or ""
+    object_name = params.get("object_name") or ""
+    cell = params.get("cell") or ""
+    workspace_str = params.get("workspace") or ""
+    if not _SS_CELL_RE.match(cell):
+        return {"ok": False, "error": f"invalid cell reference '{cell}'"}
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired","reacquired"):
+        return {"ok": False, "error": ls.get("error","lock failed")}
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, normalized)
+        obj = doc.getObject(object_name)
+        if obj is None:
+            return {"ok": False, "error": f"object '{object_name}' not found"}
+        try:
+            val = obj.get(cell)
+        except Exception:
+            val = getattr(obj, cell, None)
+        return {"ok": True, "result": {"object_name": obj.Name, "cell": cell, "value": str(val) if val is not None else None}}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            ws_mod.release_lock(lock_path, pid)
+        except Exception:
+            pass
+
+def _op_spreadsheet_set_cell(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    document_id = params.get("document_id") or ""
+    object_name = params.get("object_name") or ""
+    cell = params.get("cell") or ""
+    value = params.get("value")
+    workspace_str = params.get("workspace") or ""
+    if not _SS_CELL_RE.match(cell):
+        return {"ok": False, "error": f"invalid cell reference '{cell}'"}
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired","reacquired"):
+        return {"ok": False, "error": ls.get("error","lock failed")}
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, normalized)
+        obj = doc.getObject(object_name)
+        if obj is None:
+            return {"ok": False, "error": f"object '{object_name}' not found"}
+        obj.set(cell, str(value))
+        doc.recompute()
+        meta = ws_mod.read_meta(wks.meta_path(normalized))
+        new_rev = (meta.get("revision") or 0) + 1
+        meta["revision"] = new_rev
+        ws_mod.write_meta(wks.meta_path(normalized), meta)
+        doc.saveAs(str(wks.document_path(normalized)))
+        try:
+            val = obj.get(cell)
+        except Exception:
+            val = getattr(obj, cell, None)
+        return {"ok": True, "result": {"object_name": obj.Name, "cell": cell, "value": str(val) if val is not None else None, "revision": new_rev}}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            ws_mod.release_lock(lock_path, pid)
+        except Exception:
+            pass
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
@@ -17213,6 +17348,9 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_CUSTOM_PROPERTY_ADD: _op_custom_property_add,
     OP_CUSTOM_PROPERTY_GET: _op_custom_property_get,
     OP_CUSTOM_PROPERTY_SET: _op_custom_property_set,
+    OP_SPREADSHEET_CREATE: _op_spreadsheet_create,
+    OP_SPREADSHEET_GET_CELL: _op_spreadsheet_get_cell,
+    OP_SPREADSHEET_SET_CELL: _op_spreadsheet_set_cell,
     OP_CREATE_BODY: _op_create_body,
     OP_VALIDATE_REOPEN: _op_validate_reopen,
     OP_CREATE_SKETCH: _op_create_sketch,

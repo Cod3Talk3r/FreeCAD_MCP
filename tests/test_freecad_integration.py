@@ -8868,3 +8868,76 @@ def test_real_freecad_custom_property_all_types(tmp_path):
     except Exception:
         mo_failed = True
     assert mo_failed
+
+
+@requires_freecad
+def test_real_freecad_spreadsheet_cells(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "ss1", "workspace": workspace})
+    r = bridge.run("spreadsheet_create", {"document_id": "ss1", "workspace": workspace, "object_name": "Sheet1"})
+    assert r.get("object_name") == "Sheet1"
+    bridge.run("spreadsheet_set_cell", {"document_id": "ss1", "workspace": workspace, "object_name": "Sheet1", "cell": "A1", "value": "hello"})
+    g = bridge.run("spreadsheet_get_cell", {"document_id": "ss1", "workspace": workspace, "object_name": "Sheet1", "cell": "A1"})
+    assert g.get("value") == "hello"
+    bridge.run("spreadsheet_set_cell", {"document_id": "ss1", "workspace": workspace, "object_name": "Sheet1", "cell": "B1", "value": "42"})
+    bridge.run("spreadsheet_set_cell", {"document_id": "ss1", "workspace": workspace, "object_name": "Sheet1", "cell": "C1", "value": "=B1*2"})
+    g2 = bridge.run("spreadsheet_get_cell", {"document_id": "ss1", "workspace": workspace, "object_name": "Sheet1", "cell": "C1"})
+    assert g2.get("value") == "84"
+    try:
+        bridge.run("spreadsheet_set_cell", {"document_id": "ss1", "workspace": workspace, "object_name": "Sheet1", "cell": "1A", "value": "x"})
+        inv_failed = False
+    except Exception:
+        inv_failed = True
+    assert inv_failed
+    try:
+        bridge.run("spreadsheet_get_cell", {"document_id": "ss1", "workspace": workspace, "object_name": "Nope", "cell": "A1"})
+        mo_failed = False
+    except Exception:
+        mo_failed = True
+    assert mo_failed
+
+
+@requires_freecad
+def test_real_freecad_spreadsheet_cells_persistence(tmp_path):
+    """Verify string, numeric, and formula cell values survive save/reopen
+    and that formula dependencies remain functional after reopening."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    document_id = "ss_persist"
+
+    bridge.run("create_document", {"document_id": document_id, "workspace": workspace})
+    bridge.run("spreadsheet_create", {"document_id": document_id, "workspace": workspace, "object_name": "Sheet1"})
+
+    # Set string, numeric, and formula cells
+    bridge.run("spreadsheet_set_cell", {"document_id": document_id, "workspace": workspace, "object_name": "Sheet1", "cell": "A1", "value": "hello"})
+    bridge.run("spreadsheet_set_cell", {"document_id": document_id, "workspace": workspace, "object_name": "Sheet1", "cell": "B1", "value": "42"})
+    bridge.run("spreadsheet_set_cell", {"document_id": document_id, "workspace": workspace, "object_name": "Sheet1", "cell": "C1", "value": "=B1*2"})
+
+    # Verify values before save/reopen
+    g_a1 = bridge.run("spreadsheet_get_cell", {"document_id": document_id, "workspace": workspace, "object_name": "Sheet1", "cell": "A1"})
+    g_b1 = bridge.run("spreadsheet_get_cell", {"document_id": document_id, "workspace": workspace, "object_name": "Sheet1", "cell": "B1"})
+    g_c1 = bridge.run("spreadsheet_get_cell", {"document_id": document_id, "workspace": workspace, "object_name": "Sheet1", "cell": "C1"})
+    assert g_a1.get("value") == "hello"
+    assert g_b1.get("value") == "42"
+    assert g_c1.get("value") == "84"
+
+    # Save document explicitly
+    bridge.run("save_document", {"document_id": document_id, "workspace": workspace})
+
+    # Close and reopen from the persisted .fcstd
+    vr = bridge.run("validate_reopen", {"document_id": document_id, "workspace": workspace})
+    assert vr.get("all_passed") is True
+
+    # Verify values survived reopen
+    g_a1_after = bridge.run("spreadsheet_get_cell", {"document_id": document_id, "workspace": workspace, "object_name": "Sheet1", "cell": "A1"})
+    g_b1_after = bridge.run("spreadsheet_get_cell", {"document_id": document_id, "workspace": workspace, "object_name": "Sheet1", "cell": "B1"})
+    g_c1_after = bridge.run("spreadsheet_get_cell", {"document_id": document_id, "workspace": workspace, "object_name": "Sheet1", "cell": "C1"})
+    assert g_a1_after.get("value") == "hello"
+    assert g_b1_after.get("value") == "42"
+    assert g_c1_after.get("value") == "84"
+
+    # Change source after reopen and verify formula dependency still works
+    bridge.run("spreadsheet_set_cell", {"document_id": document_id, "workspace": workspace, "object_name": "Sheet1", "cell": "B1", "value": "100"})
+    g_c1_final = bridge.run("spreadsheet_get_cell", {"document_id": document_id, "workspace": workspace, "object_name": "Sheet1", "cell": "C1"})
+    assert g_c1_final.get("value") == "200"
