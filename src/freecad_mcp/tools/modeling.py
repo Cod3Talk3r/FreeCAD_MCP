@@ -7084,6 +7084,18 @@ def _register_tools(server: Any, settings: Settings) -> None:
         r = result.get("result", result)
         return DesignTableLookupResult(table_id=r.get("table_id", params.table_id), template_id=r.get("template_id"), configuration=r.get("configuration"))
 
+    # design_table_apply
+    @server.tool(name="design_table_apply", description="Apply a design table configuration to an instance.", structured_output=True)
+    def design_table_apply_tool(params: DesignTableApplyParams) -> DesignTableApplyResult:
+        validate_direct_request("design_table_apply", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"document_id": params.document_id, "object_name": params.object_name, "table_id": params.table_id, "config_name": params.config_name, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "design_table_apply", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        return DesignTableApplyResult(object_name=r.get("object_name", params.object_name), table_id=r.get("table_id", params.table_id), config_name=r.get("config_name", params.config_name), updated=r.get("updated", {}), revision=r.get("revision"), recomputed=r.get("recomputed"))
+
     # component_configure
     @server.tool(name="component_configure", description="Configure a component instance.", structured_output=True)
     def component_configure_tool(params: ComponentConfigureParams) -> ComponentConfigureResult:
@@ -7169,6 +7181,24 @@ class DesignTableLookupResult(BaseModel):
     table_id: str
     template_id: Optional[str] = None
     configuration: Optional[dict] = None
+
+
+
+class DesignTableApplyParams(BaseModel):
+    document_id: str = Field(description="Document containing the instance.")
+    object_name: str = Field(description="Instance object name.")
+    table_id: str = Field(description="Design table id.")
+    config_name: str = Field(description="Configuration name.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class DesignTableApplyResult(BaseModel):
+    object_name: str
+    table_id: str
+    config_name: str
+    updated: dict = Field(default_factory=dict)
+    revision: Optional[int] = None
+    recomputed: Optional[bool] = None
 
 
 

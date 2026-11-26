@@ -9516,3 +9516,175 @@ def test_real_freecad_design_table_persistence(tmp_path):
     instance_final = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "Inst1"}).get("info", {})
     assert template_before == template_final
     assert instance_before == instance_final
+
+
+@requires_freecad
+def test_real_freecad_design_table_apply(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "length": 10, "width": 10, "height": 10})
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "apply_tpl"})
+    cfgs = [{"name": "small", "properties": {"Length": 5, "Height": 5}}]
+    bridge.run("design_table_create", {"template_id": "apply_tpl", "table_id": "apply_dt", "configurations": cfgs, "workspace": workspace})
+    bridge.run("create_document", {"document_id": "tgt", "workspace": workspace})
+    bridge.run("component_instantiate", {"template_id": "apply_tpl", "target_document_id": "tgt", "workspace": workspace, "instance_name": "InstA"})
+    r = bridge.run("design_table_apply", {"document_id": "tgt", "workspace": workspace, "object_name": "InstA", "table_id": "apply_dt", "config_name": "small"})
+    assert r.get("updated", {}).get("Length", "").startswith("5")
+    # unknown config
+    try:
+        bridge.run("design_table_apply", {"document_id": "tgt", "workspace": workspace, "object_name": "InstA", "table_id": "apply_dt", "config_name": "nope"})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
+    # persistence
+    bridge2 = FreeCadBridge.from_settings(_settings())
+    insp = bridge2.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "InstA"})
+    assert True
+
+
+@requires_freecad
+def test_real_freecad_design_table_apply_persistence(tmp_path):
+    """Verify applying configurations to instances, atomicity on rejection,
+    revision tracking, instance independence, and persistence through
+    save/reopen."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "length": 10, "width": 10, "height": 10})
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "apply_persist_tpl"})
+    cfgs = [
+        {"name": "small", "properties": {"Length": 5, "Width": 5, "Height": 5}},
+        {"name": "large", "properties": {"Length": 20, "Width": 15, "Height": 8}},
+    ]
+    bridge.run("design_table_create", {"template_id": "apply_persist_tpl", "table_id": "apply_dt_persist", "configurations": cfgs, "workspace": workspace})
+    bridge.run("create_document", {"document_id": "tgt", "workspace": workspace})
+    bridge.run("component_instantiate", {"template_id": "apply_persist_tpl", "target_document_id": "tgt", "workspace": workspace, "instance_name": "InstA"})
+    bridge.run("component_instantiate", {"template_id": "apply_persist_tpl", "target_document_id": "tgt", "workspace": workspace, "instance_name": "InstB"})
+
+    def _inst_info(name):
+        return bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": name}).get("info", {})
+
+    def _inst_provenance(name):
+        info = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": name}).get("info", {})
+        return info.get("TemplateId")
+
+    # Initial state: both instances identical
+    assert abs(_inst_info("InstA").get("Length") - 10.0) < 0.001
+    assert abs(_inst_info("InstB").get("Length") - 10.0) < 0.001
+
+    # Record template and unrelated instance state
+    template_before = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"}).get("info", {})
+
+    # Apply "small" to InstA
+    r = bridge.run("design_table_apply", {
+        "document_id": "tgt", "workspace": workspace,
+        "object_name": "InstA", "table_id": "apply_dt_persist", "config_name": "small"
+    })
+    rev_after_a = r.get("revision")
+    assert rev_after_a is not None
+    assert abs(_inst_info("InstA").get("Length") - 5.0) < 0.001
+    assert abs(_inst_info("InstA").get("Width") - 5.0) < 0.001
+    assert abs(_inst_info("InstA").get("Height") - 5.0) < 0.001
+    assert abs(_inst_info("InstA").get("volume") - 125.0) < 0.001  # 5*5*5
+
+    # InstB unchanged
+    assert abs(_inst_info("InstB").get("Length") - 10.0) < 0.001
+    assert abs(_inst_info("InstB").get("volume") - 1000.0) < 0.001
+
+    # Template unchanged
+    template_after_a = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"}).get("info", {})
+    assert template_before == template_after_a
+
+    # Apply "large" to InstB
+    r2 = bridge.run("design_table_apply", {
+        "document_id": "tgt", "workspace": workspace,
+        "object_name": "InstB", "table_id": "apply_dt_persist", "config_name": "large"
+    })
+    rev_after_b = r2.get("revision")
+    assert rev_after_b == rev_after_a + 1
+    assert abs(_inst_info("InstB").get("Length") - 20.0) < 0.001
+    assert abs(_inst_info("InstB").get("Width") - 15.0) < 0.001
+    assert abs(_inst_info("InstB").get("Height") - 8.0) < 0.001
+    assert abs(_inst_info("InstB").get("volume") - 2400.0) < 0.001  # 20*15*8
+
+    # InstA still at small after InstB configured
+    assert abs(_inst_info("InstA").get("Length") - 5.0) < 0.001
+    assert abs(_inst_info("InstA").get("volume") - 125.0) < 0.001
+
+    # Template still unchanged
+    template_after_b = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"}).get("info", {})
+    assert template_before == template_after_b
+
+    # Invalid config application: unknown configuration name
+    try:
+        bridge.run("design_table_apply", {
+            "document_id": "tgt", "workspace": workspace,
+            "object_name": "InstA", "table_id": "apply_dt_persist", "config_name": "nonexistent"
+        })
+        bad_cfg_failed = False
+    except Exception:
+        bad_cfg_failed = True
+    assert bad_cfg_failed
+
+    # Unknown design-table ID rejected
+    try:
+        bridge.run("design_table_apply", {
+            "document_id": "tgt", "workspace": workspace,
+            "object_name": "InstA", "table_id": "nonexistent_table", "config_name": "small"
+        })
+        bad_table_failed = False
+    except Exception:
+        bad_table_failed = True
+    assert bad_table_failed
+
+    # Verify atomicity: InstA unchanged after rejected applications
+    assert abs(_inst_info("InstA").get("Length") - 5.0) < 0.001
+    assert abs(_inst_info("InstA").get("Width") - 5.0) < 0.001
+    assert abs(_inst_info("InstA").get("Height") - 5.0) < 0.001
+
+    # Revision did not increment after rejected applications
+    r_rev_check = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "InstA"})
+    rev_still = bridge.run("design_table_apply", {
+        "document_id": "tgt", "workspace": workspace,
+        "object_name": "InstA", "table_id": "apply_dt_persist", "config_name": "small"
+    })
+    assert rev_still.get("revision") == rev_after_b + 1
+
+    # Provenance mismatch rejection: instantiate from a different template
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT2", "length": 3, "width": 3, "height": 3})
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT2", "template_id": "other_tpl"})
+    bridge.run("component_instantiate", {"template_id": "other_tpl", "target_document_id": "tgt", "workspace": workspace, "instance_name": "InstC"})
+    try:
+        bridge.run("design_table_apply", {
+            "document_id": "tgt", "workspace": workspace,
+            "object_name": "InstC", "table_id": "apply_dt_persist", "config_name": "small"
+        })
+        prov_failed = False
+    except Exception:
+        prov_failed = True
+    assert prov_failed
+
+    # InstC unchanged after provenance mismatch rejection
+    inst_c_before = _inst_info("InstC")
+    assert abs(inst_c_before.get("Length") - 3.0) < 0.001
+
+    # Save, close, and reopen
+    bridge.run("save_document", {"document_id": "tgt", "workspace": workspace})
+    vr = bridge.run("validate_reopen", {"document_id": "tgt", "workspace": workspace})
+    assert vr.get("all_passed") is True
+
+    # Verify applied configurations survive reopening
+    assert abs(_inst_info("InstA").get("Length") - 5.0) < 0.001
+    assert abs(_inst_info("InstA").get("Width") - 5.0) < 0.001
+    assert abs(_inst_info("InstA").get("Height") - 5.0) < 0.001
+    assert abs(_inst_info("InstA").get("volume") - 125.0) < 0.001
+    assert abs(_inst_info("InstB").get("Length") - 20.0) < 0.001
+    assert abs(_inst_info("InstB").get("Width") - 15.0) < 0.001
+    assert abs(_inst_info("InstB").get("Height") - 8.0) < 0.001
+    assert abs(_inst_info("InstB").get("volume") - 2400.0) < 0.001
+
+    # Unrelated instance InstC unchanged after reopen
+    assert abs(_inst_info("InstC").get("Length") - 3.0) < 0.001

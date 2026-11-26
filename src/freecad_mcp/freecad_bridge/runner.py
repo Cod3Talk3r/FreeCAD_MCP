@@ -139,6 +139,7 @@ OP_COMPONENT_CONFIGURE = "component_configure"
 OP_DESIGN_TABLE_CREATE = "design_table_create"
 OP_DESIGN_TABLE_INSPECT = "design_table_inspect"
 OP_DESIGN_TABLE_LOOKUP = "design_table_lookup"
+OP_DESIGN_TABLE_APPLY = "design_table_apply"
 
 # Read-only shape-to-shape geometry validation (no document modification).
 OP_SHAPE_TO_SHAPE = "shape_to_shape"
@@ -17753,6 +17754,93 @@ def _op_design_table_lookup(params):
             return {"ok": False, "error": f"configuration '{config_name}' not found"}
     return {"ok": False, "error": f"table '{table_id}' not found"}
 
+
+def _op_design_table_apply(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    document_id = params.get("document_id") or ""
+    object_name = params.get("object_name") or ""
+    table_id = params.get("table_id") or ""
+    config_name = params.get("config_name") or ""
+    workspace_str = params.get("workspace") or ""
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    data = _cl_load(wks)
+    # find table
+    table = None
+    for t in data.get("design_tables", []):
+        if t.get("table_id") == table_id:
+            table = t
+            break
+    if table is None:
+        return {"ok": False, "error": f"table '{table_id}' not found"}
+    cfg = None
+    for c in table.get("configurations", []):
+        if c.get("name") == config_name:
+            cfg = c
+            break
+    if cfg is None:
+        return {"ok": False, "error": f"configuration '{config_name}' not found"}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired","reacquired"):
+        return {"ok": False, "error": ls.get("error","lock failed")}
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, normalized)
+        obj = doc.getObject(object_name)
+        if obj is None:
+            return {"ok": False, "error": f"object '{object_name}' not found"}
+        # provenance check
+        template_id = getattr(obj, "TemplateId", None)
+        if template_id is not None and str(template_id) != str(table.get("template_id")):
+            return {"ok": False, "error": "template mismatch between instance and design table"}
+        props = list(getattr(obj, "PropertiesList", []))
+        updates = [{"property": k, "value": v} for k, v in cfg.get("properties", {}).items()]
+        for u in updates:
+            if u["property"] not in props:
+                return {"ok": False, "error": f"property '{u['property']}' not found"}
+        # atomic apply
+        old = {u["property"]: getattr(obj, u["property"]) for u in updates}
+        applied = []
+        try:
+            for u in updates:
+                setattr(obj, u["property"], u["value"])
+                applied.append(u["property"])
+            doc.recompute()
+        except Exception as exc:
+            for pname in applied:
+                try:
+                    setattr(obj, pname, old[pname])
+                except Exception:
+                    pass
+            try:
+                doc.recompute()
+            except Exception:
+                pass
+            return {"ok": False, "error": str(exc)}
+        meta = ws_mod.read_meta(wks.meta_path(normalized))
+        new_rev = (meta.get("revision") or 0) + 1
+        meta["revision"] = new_rev
+        ws_mod.write_meta(wks.meta_path(normalized), meta)
+        doc.saveAs(str(wks.document_path(normalized)))
+        updated = {u["property"]: str(getattr(obj, u["property"])) for u in updates}
+        return {"ok": True, "result": {"object_name": obj.Name, "table_id": table_id, "config_name": config_name, "updated": updated, "revision": new_rev, "recomputed": True}}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            ws_mod.release_lock(lock_path, pid)
+        except Exception:
+            pass
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
@@ -17798,6 +17886,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_DESIGN_TABLE_CREATE: _op_design_table_create,
     OP_DESIGN_TABLE_INSPECT: _op_design_table_inspect,
     OP_DESIGN_TABLE_LOOKUP: _op_design_table_lookup,
+    OP_DESIGN_TABLE_APPLY: _op_design_table_apply,
     OP_CREATE_BODY: _op_create_body,
     OP_VALIDATE_REOPEN: _op_validate_reopen,
     OP_CREATE_SKETCH: _op_create_sketch,
