@@ -123,6 +123,9 @@ OP_GET_DOCUMENT_HIERARCHY = "get_document_hierarchy"
 
 # M20 — Read-only Taiga-oriented CAD state collection
 OP_COLLECT_CAD_STATE = "collect_cad_state"
+OP_CUSTOM_PROPERTY_ADD = "custom_property_add"
+OP_CUSTOM_PROPERTY_GET = "custom_property_get"
+OP_CUSTOM_PROPERTY_SET = "custom_property_set"
 
 # Read-only shape-to-shape geometry validation (no document modification).
 OP_SHAPE_TO_SHAPE = "shape_to_shape"
@@ -16888,6 +16891,296 @@ def _op_copy_shape(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+
+def _op_custom_property_add(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    document_id = params.get("document_id") or ""
+    object_name = params.get("object_name") or ""
+    property_name = params.get("property_name") or ""
+    property_type = params.get("property_type") or ""
+    group = params.get("group") or "Custom"
+    documentation = params.get("documentation") or ""
+    value = params.get("value", None)
+    workspace_str = params.get("workspace") or ""
+    supported = {"App::PropertyString","App::PropertyFloat","App::PropertyInteger","App::PropertyBool","App::PropertyLength","App::PropertyPressure"}
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired","reacquired"):
+        return {"ok": False, "error": ls.get("error","lock failed")}
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, normalized)
+        obj = doc.getObject(object_name)
+        if obj is None:
+            return {"ok": False, "error": f"object '{object_name}' not found"}
+        if property_type not in supported:
+            return {"ok": False, "error": f"unsupported property type '{property_type}'"}
+        if not property_name:
+            return {"ok": False, "error": "property_name must not be empty"}
+        if property_name in getattr(obj, "PropertiesList", []):
+            return {"ok": False, "error": f"property '{property_name}' already exists"}
+        obj.addProperty(property_type, property_name, group, documentation)
+        if value is not None:
+            setattr(obj, property_name, value)
+        doc.recompute()
+        meta = ws_mod.read_meta(wks.meta_path(normalized))
+        new_rev = (meta.get("revision") or 0) + 1
+        meta["revision"] = new_rev
+        ws_mod.write_meta(wks.meta_path(normalized), meta)
+        doc.saveAs(str(wks.document_path(normalized)))
+        return {"ok": True, "result": {"object_name": obj.Name, "property_name": property_name, "property_type": property_type, "value": str(getattr(obj, property_name, None)), "revision": new_rev}}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            ws_mod.release_lock(lock_path, pid)
+        except Exception:
+            pass
+
+def _op_custom_property_get(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    document_id = params.get("document_id") or ""
+    object_name = params.get("object_name") or ""
+    property_name = params.get("property_name") or ""
+    workspace_str = params.get("workspace") or ""
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired","reacquired"):
+        return {"ok": False, "error": ls.get("error","lock failed")}
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, normalized)
+        obj = doc.getObject(object_name)
+        if obj is None:
+            return {"ok": False, "error": f"object '{object_name}' not found"}
+        if property_name:
+            if property_name not in getattr(obj, "PropertiesList", []):
+                return {"ok": False, "error": f"property '{property_name}' not found"}
+            ptype = obj.getTypeIdOfProperty(property_name) if hasattr(obj, "getTypeIdOfProperty") else None
+            return {"ok": True, "result": {"object_name": obj.Name, "property_name": property_name, "property_type": ptype, "value": str(getattr(obj, property_name, None))}}
+        props = {}
+        for p in getattr(obj, "PropertiesList", []):
+            ptype = obj.getTypeIdOfProperty(p) if hasattr(obj, "getTypeIdOfProperty") else None
+            props[p] = {"type": ptype, "value": str(getattr(obj, p, None))}
+        return {"ok": True, "result": {"object_name": obj.Name, "properties": props}}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            ws_mod.release_lock(lock_path, pid)
+        except Exception:
+            pass
+
+def _op_custom_property_set(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    document_id = params.get("document_id") or ""
+    object_name = params.get("object_name") or ""
+    property_name = params.get("property_name") or ""
+    value = params.get("value", None)
+    workspace_str = params.get("workspace") or ""
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired","reacquired"):
+        return {"ok": False, "error": ls.get("error","lock failed")}
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, normalized)
+        obj = doc.getObject(object_name)
+        if obj is None:
+            return {"ok": False, "error": f"object '{object_name}' not found"}
+        if property_name not in getattr(obj, "PropertiesList", []):
+            return {"ok": False, "error": f"property '{property_name}' not found"}
+        setattr(obj, property_name, value)
+        doc.recompute()
+        meta = ws_mod.read_meta(wks.meta_path(normalized))
+        new_rev = (meta.get("revision") or 0) + 1
+        meta["revision"] = new_rev
+        ws_mod.write_meta(wks.meta_path(normalized), meta)
+        doc.saveAs(str(wks.document_path(normalized)))
+        return {"ok": True, "result": {"object_name": obj.Name, "property_name": property_name, "value": str(getattr(obj, property_name, None)), "revision": new_rev}}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            ws_mod.release_lock(lock_path, pid)
+        except Exception:
+            pass
+
+
+def _op_custom_property_add(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    document_id = params.get("document_id") or ""
+    object_name = params.get("object_name") or ""
+    property_name = params.get("property_name") or ""
+    property_type = params.get("property_type") or ""
+    group = params.get("group") or "Custom"
+    documentation = params.get("documentation") or ""
+    value = params.get("value", None)
+    workspace_str = params.get("workspace") or ""
+    supported = {"App::PropertyString","App::PropertyFloat","App::PropertyInteger","App::PropertyBool","App::PropertyLength","App::PropertyPressure"}
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired","reacquired"):
+        return {"ok": False, "error": ls.get("error","lock failed")}
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, normalized)
+        obj = doc.getObject(object_name)
+        if obj is None:
+            return {"ok": False, "error": f"object '{object_name}' not found"}
+        if property_type not in supported:
+            return {"ok": False, "error": f"unsupported property type '{property_type}'"}
+        if not property_name:
+            return {"ok": False, "error": "property_name must not be empty"}
+        if property_name in getattr(obj, "PropertiesList", []):
+            return {"ok": False, "error": f"property '{property_name}' already exists"}
+        obj.addProperty(property_type, property_name, group, documentation)
+        if value is not None:
+            setattr(obj, property_name, value)
+        doc.recompute()
+        meta = ws_mod.read_meta(wks.meta_path(normalized))
+        new_rev = (meta.get("revision") or 0) + 1
+        meta["revision"] = new_rev
+        ws_mod.write_meta(wks.meta_path(normalized), meta)
+        doc.saveAs(str(wks.document_path(normalized)))
+        return {"ok": True, "result": {"object_name": obj.Name, "property_name": property_name, "property_type": property_type, "value": str(getattr(obj, property_name, None)), "revision": new_rev}}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            ws_mod.release_lock(lock_path, pid)
+        except Exception:
+            pass
+
+def _op_custom_property_get(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    document_id = params.get("document_id") or ""
+    object_name = params.get("object_name") or ""
+    property_name = params.get("property_name") or ""
+    workspace_str = params.get("workspace") or ""
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired","reacquired"):
+        return {"ok": False, "error": ls.get("error","lock failed")}
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, normalized)
+        obj = doc.getObject(object_name)
+        if obj is None:
+            return {"ok": False, "error": f"object '{object_name}' not found"}
+        if property_name:
+            if property_name not in getattr(obj, "PropertiesList", []):
+                return {"ok": False, "error": f"property '{property_name}' not found"}
+            ptype = obj.getTypeIdOfProperty(property_name) if hasattr(obj, "getTypeIdOfProperty") else None
+            return {"ok": True, "result": {"object_name": obj.Name, "property_name": property_name, "property_type": ptype, "value": str(getattr(obj, property_name, None))}}
+        props = {}
+        for p in getattr(obj, "PropertiesList", []):
+            ptype = obj.getTypeIdOfProperty(p) if hasattr(obj, "getTypeIdOfProperty") else None
+            props[p] = {"type": ptype, "value": str(getattr(obj, p, None))}
+        return {"ok": True, "result": {"object_name": obj.Name, "properties": props}}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            ws_mod.release_lock(lock_path, pid)
+        except Exception:
+            pass
+
+def _op_custom_property_set(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    document_id = params.get("document_id") or ""
+    object_name = params.get("object_name") or ""
+    property_name = params.get("property_name") or ""
+    value = params.get("value", None)
+    workspace_str = params.get("workspace") or ""
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired","reacquired"):
+        return {"ok": False, "error": ls.get("error","lock failed")}
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, normalized)
+        obj = doc.getObject(object_name)
+        if obj is None:
+            return {"ok": False, "error": f"object '{object_name}' not found"}
+        if property_name not in getattr(obj, "PropertiesList", []):
+            return {"ok": False, "error": f"property '{property_name}' not found"}
+        setattr(obj, property_name, value)
+        doc.recompute()
+        meta = ws_mod.read_meta(wks.meta_path(normalized))
+        new_rev = (meta.get("revision") or 0) + 1
+        meta["revision"] = new_rev
+        ws_mod.write_meta(wks.meta_path(normalized), meta)
+        doc.saveAs(str(wks.document_path(normalized)))
+        return {"ok": True, "result": {"object_name": obj.Name, "property_name": property_name, "value": str(getattr(obj, property_name, None)), "revision": new_rev}}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            ws_mod.release_lock(lock_path, pid)
+        except Exception:
+            pass
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
@@ -16917,6 +17210,9 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_COLLECT_CAD_STATE: _op_collect_cad_state,
     OP_SHAPE_TO_SHAPE: _op_shape_to_shape,
     OP_COPY_SHAPE: _op_copy_shape,
+    OP_CUSTOM_PROPERTY_ADD: _op_custom_property_add,
+    OP_CUSTOM_PROPERTY_GET: _op_custom_property_get,
+    OP_CUSTOM_PROPERTY_SET: _op_custom_property_set,
     OP_CREATE_BODY: _op_create_body,
     OP_VALIDATE_REOPEN: _op_validate_reopen,
     OP_CREATE_SKETCH: _op_create_sketch,

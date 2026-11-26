@@ -911,6 +911,19 @@ def validate_direct_request(op: str, params: Any) -> None:
         elif op == "assembly_inspect":
             if not params.get("assembly_name", "").strip():
                 raise ValueError("assembly_name must not be empty.")
+        elif op in ("custom_property_add", "custom_property_get", "custom_property_set"):
+            if not params.get("document_id", "").strip():
+                raise ValueError("document_id must not be empty.")
+            if not params.get("object_name", "").strip():
+                raise ValueError("object_name must not be empty.")
+            if op in ("custom_property_add", "custom_property_set"):
+                if not params.get("property_name", "").strip():
+                    raise ValueError("property_name must not be empty.")
+            if op == "custom_property_add":
+                ptype = params.get("property_type", "")
+                supported = {"App::PropertyString","App::PropertyFloat","App::PropertyInteger","App::PropertyBool","App::PropertyLength","App::PropertyPressure"}
+                if ptype not in supported:
+                    raise ValueError("property_type '%s' is not supported." % ptype)
 
 
 class DirectBackend:

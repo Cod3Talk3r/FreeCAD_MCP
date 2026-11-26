@@ -8825,3 +8825,46 @@ print('PROBE_OK')
     assert shape["bbox"] == pytest.approx([40.0, 30.0, 10.0], abs=0.1)
     assert shape["n_solids"] == 1
     assert ccs["shape_source"] == "Fillet"
+
+
+@requires_freecad
+def test_real_freecad_custom_property_all_types(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "cp1", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "cp1", "workspace": workspace, "object_name": "Box1"})
+    cases = [
+        ("App::PropertyString", "S", "hello"),
+        ("App::PropertyFloat", "F", 1.5),
+        ("App::PropertyInteger", "I", 7),
+        ("App::PropertyBool", "B", True),
+        ("App::PropertyLength", "L", 12.0),
+        ("App::PropertyPressure", "P", 100.0),
+    ]
+    for ptype, name, val in cases:
+        r = bridge.run("custom_property_add", {"document_id":"cp1","workspace":workspace,"object_name":"Box1","property_name":name,"property_type":ptype,"value":val})
+        assert r.get("property_name") == name
+    g = bridge.run("custom_property_get", {"document_id":"cp1","workspace":workspace,"object_name":"Box1","property_name":"S"})
+    assert g["value"] == "hello"
+    s = bridge.run("custom_property_set", {"document_id":"cp1","workspace":workspace,"object_name":"Box1","property_name":"I","value":42})
+    assert str(s.get("value")) == "42"
+    g2 = bridge.run("custom_property_get", {"document_id":"cp1","workspace":workspace,"object_name":"Box1","property_name":"I"})
+    assert str(g2["value"]) == "42"
+    try:
+        bridge.run("custom_property_add", {"document_id":"cp1","workspace":workspace,"object_name":"Box1","property_name":"S","property_type":"App::PropertyString","value":"x"})
+        dup_failed = False
+    except Exception:
+        dup_failed = True
+    assert dup_failed
+    try:
+        bridge.run("custom_property_add", {"document_id":"cp1","workspace":workspace,"object_name":"Box1","property_name":"V","property_type":"App::PropertyVector","value":1})
+        uns_failed = False
+    except Exception:
+        uns_failed = True
+    assert uns_failed
+    try:
+        bridge.run("custom_property_get", {"document_id":"cp1","workspace":workspace,"object_name":"Nope","property_name":"S"})
+        mo_failed = False
+    except Exception:
+        mo_failed = True
+    assert mo_failed

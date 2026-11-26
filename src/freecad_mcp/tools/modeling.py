@@ -1679,6 +1679,55 @@ class AssemblyInspectResult(BaseModel):
     grounded_joints: list[dict[str, Any]] = Field(description="Per-grounded-joint details (ObjectToGround).")
 
 
+class CustomPropertyAddParams(BaseModel):
+    document_id: str = Field(description="Document containing the object.")
+    object_name: str = Field(description="Name of the existing object.")
+    property_name: str = Field(description="Name for the new custom property.")
+    property_type: str = Field(description="Supported App::Property* type.")
+    value: Optional[Any] = Field(default=None, description="Initial value.")
+    group: str = Field(default="Custom", description="Property group.")
+    documentation: str = Field(default="", description="Documentation string.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class CustomPropertyAddResult(BaseModel):
+    object_name: str
+    property_name: str
+    property_type: str
+    value: Optional[Any] = None
+    revision: Optional[int] = None
+
+
+class CustomPropertyGetParams(BaseModel):
+    document_id: str = Field(description="Document containing the object.")
+    object_name: str = Field(description="Name of the existing object.")
+    property_name: str = Field(default="", description="Property name; empty returns all.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class CustomPropertyGetResult(BaseModel):
+    object_name: str
+    property_name: Optional[str] = None
+    property_type: Optional[str] = None
+    value: Optional[Any] = None
+    properties: Optional[dict[str, Any]] = None
+
+
+class CustomPropertySetParams(BaseModel):
+    document_id: str = Field(description="Document containing the object.")
+    object_name: str = Field(description="Name of the existing object.")
+    property_name: str = Field(description="Name of the existing custom property.")
+    value: Any = Field(description="New value.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class CustomPropertySetResult(BaseModel):
+    object_name: str
+    property_name: str
+    value: Optional[Any] = None
+    revision: Optional[int] = None
+
+
 class CreateDocumentParams(BaseModel):
     """Parameters for creating a new document."""
 
@@ -6723,10 +6772,92 @@ def _register_tools(server: Any, settings: Settings) -> None:
             grounded_joints=result.get("grounded_joints", []),
         )
 
+    # custom_property_add
+    @server.tool(
+        name="custom_property_add",
+        description="Add a custom property to an existing object.",
+        structured_output=True,
+    )
+    def custom_property_add_tool(params: CustomPropertyAddParams) -> CustomPropertyAddResult:
+        validate_direct_request("custom_property_add", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {
+            "document_id": params.document_id,
+            "object_name": params.object_name,
+            "property_name": params.property_name,
+            "property_type": params.property_type,
+            "value": params.value,
+            "group": params.group,
+            "documentation": params.documentation,
+            "workspace": params.workspace or "",
+        }
+        result = _run_bridge_op(bridge, "custom_property_add", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return CustomPropertyAddResult(
+            object_name=result.get("object_name", params.object_name),
+            property_name=result.get("property_name", params.property_name),
+            property_type=result.get("property_type", params.property_type),
+            value=result.get("value"),
+            revision=result.get("revision"),
+        )
+
+    # custom_property_get
+    @server.tool(
+        name="custom_property_get",
+        description="Inspect custom property definitions and values.",
+        structured_output=True,
+    )
+    def custom_property_get_tool(params: CustomPropertyGetParams) -> CustomPropertyGetResult:
+        validate_direct_request("custom_property_get", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {
+            "document_id": params.document_id,
+            "object_name": params.object_name,
+            "property_name": params.property_name,
+            "workspace": params.workspace or "",
+        }
+        result = _run_bridge_op(bridge, "custom_property_get", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return CustomPropertyGetResult(
+            object_name=result.get("object_name", params.object_name),
+            property_name=params.property_name or None,
+            property_type=result.get("property_type"),
+            value=result.get("value"),
+            properties=result.get("properties"),
+        )
+
+    # custom_property_set
+    @server.tool(
+        name="custom_property_set",
+        description="Update an existing custom property value.",
+        structured_output=True,
+    )
+    def custom_property_set_tool(params: CustomPropertySetParams) -> CustomPropertySetResult:
+        validate_direct_request("custom_property_set", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {
+            "document_id": params.document_id,
+            "object_name": params.object_name,
+            "property_name": params.property_name,
+            "value": params.value,
+            "workspace": params.workspace or "",
+        }
+        result = _run_bridge_op(bridge, "custom_property_set", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return CustomPropertySetResult(
+            object_name=result.get("object_name", params.object_name),
+            property_name=result.get("property_name", params.property_name),
+            value=result.get("value"),
+            revision=result.get("revision"),
+        )
+
+
 # ---------------------------------------------------------------------------
 # Public registration
 # ---------------------------------------------------------------------------
-
 
 def register_all(server: MCPServer, settings: Settings) -> None:
     """Register every modelling tool on *server*.
