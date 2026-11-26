@@ -134,6 +134,7 @@ OP_EXPRESSION_INSPECT = "expression_inspect"
 OP_COMPONENT_LIBRARY_REGISTER = "component_library_register"
 OP_COMPONENT_LIBRARY_LIST = "component_library_list"
 OP_COMPONENT_LIBRARY_LOOKUP = "component_library_lookup"
+OP_COMPONENT_INSTANTIATE = "component_instantiate"
 
 # Read-only shape-to-shape geometry validation (no document modification).
 OP_SHAPE_TO_SHAPE = "shape_to_shape"
@@ -17507,6 +17508,91 @@ def _op_component_library_lookup(params):
             return {"ok": True, "result": e}
     return {"ok": False, "error": f"template '{template_id}' not found"}
 
+
+def _op_component_instantiate(params):
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    import os
+    template_id = params.get("template_id") or ""
+    target_document_id = params.get("target_document_id") or ""
+    instance_name = params.get("instance_name")
+    workspace_str = params.get("workspace") or ""
+    try:
+        target_norm = ws_mod.validate_document_id(target_document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": f"workspace error: {exc}"}
+    data = _cl_load(wks)
+    entry = None
+    for e in data.get("entries", []):
+        if e.get("template_id") == template_id:
+            entry = e
+            break
+    if entry is None:
+        return {"ok": False, "error": f"template '{template_id}' not found"}
+    src_doc_id = entry.get("source_document_id")
+    src_obj_name = entry.get("source_object_name")
+    try:
+        src_norm = ws_mod.validate_document_id(src_doc_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    pid = os.getpid()
+    lock_path = wks.lock_path(target_norm)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired","reacquired"):
+        return {"ok": False, "error": ls.get("error","lock failed")}
+    try:
+        import FreeCAD as _FC
+        src_doc = _open_existing_document(_FC, wks, src_norm)
+        src_obj = src_doc.getObject(src_obj_name)
+        if src_obj is None:
+            return {"ok": False, "error": f"source object '{src_obj_name}' not found"}
+        target_doc = _open_existing_document(_FC, wks, target_norm)
+        if instance_name is None or not str(instance_name).strip():
+            base = src_obj.Name + "_inst"
+            i = 1
+            while target_doc.getObject(f"{base}{i}") is not None:
+                i += 1
+            name = f"{base}{i}"
+        else:
+            name = str(instance_name).strip()
+            if target_doc.getObject(name) is not None:
+                return {"ok": False, "error": f"object '{name}' already exists"}
+        new_obj = target_doc.addObject(src_obj.TypeId, name)
+        # copy properties
+        for prop in getattr(src_obj, "PropertiesList", []):
+            try:
+                if prop in ("Name",):
+                    continue
+                val = getattr(src_obj, prop)
+                setattr(new_obj, prop, val)
+            except Exception:
+                pass
+        # provenance custom props
+        for pname, pval in (("TemplateId", template_id), ("TemplateVersion", str(entry.get("schema_version"))), ("LibraryIdentity", "local"), ("InstanceId", name)):
+            try:
+                if pname not in getattr(new_obj, "PropertiesList", []):
+                    new_obj.addProperty("App::PropertyString", pname)
+                setattr(new_obj, pname, pval)
+            except Exception:
+                pass
+        target_doc.recompute()
+        meta = ws_mod.read_meta(wks.meta_path(target_norm))
+        new_rev = (meta.get("revision") or 0) + 1
+        meta["revision"] = new_rev
+        ws_mod.write_meta(wks.meta_path(target_norm), meta)
+        target_doc.saveAs(str(wks.document_path(target_norm)))
+        return {"ok": True, "result": {"instance_name": new_obj.Name, "template_id": template_id, "revision": new_rev}}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            ws_mod.release_lock(lock_path, pid)
+        except Exception:
+            pass
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
@@ -17547,6 +17633,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_COMPONENT_LIBRARY_REGISTER: _op_component_library_register,
     OP_COMPONENT_LIBRARY_LIST: _op_component_library_list,
     OP_COMPONENT_LIBRARY_LOOKUP: _op_component_library_lookup,
+    OP_COMPONENT_INSTANTIATE: _op_component_instantiate,
     OP_CREATE_BODY: _op_create_body,
     OP_VALIDATE_REOPEN: _op_validate_reopen,
     OP_CREATE_SKETCH: _op_create_sketch,

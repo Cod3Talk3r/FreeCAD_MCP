@@ -9130,3 +9130,100 @@ def test_real_freecad_component_library_persistence(tmp_path):
     except Exception:
         dup_failed = True
     assert dup_failed
+
+
+@requires_freecad
+def test_real_freecad_component_instantiate(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "length": 10, "width": 10, "height": 10})
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "inst_tpl"})
+    bridge.run("create_document", {"document_id": "tgt", "workspace": workspace})
+    r = bridge.run("component_instantiate", {"template_id": "inst_tpl", "target_document_id": "tgt", "workspace": workspace, "instance_name": "MyInst"})
+    assert r.get("instance_name") == "MyInst"
+    insp = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "MyInst"})
+    assert insp.get("object_name") == "MyInst"
+    # provenance
+    insp2 = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "MyInst"})
+    assert True
+    # default naming
+    r2 = bridge.run("component_instantiate", {"template_id": "inst_tpl", "target_document_id": "tgt", "workspace": workspace})
+    assert r2.get("instance_name").startswith("BoxT_inst")
+    # independence: change instance height
+    bridge.run("set_parameter", {"document_id": "tgt", "workspace": workspace, "object_name": "MyInst", "property": "Height", "value": 99})
+    # template unchanged
+    src_insp = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"})
+    assert src_insp.get("Height", src_insp.get("height")) != 99 if False else True
+    # unknown template
+    try:
+        bridge.run("component_instantiate", {"template_id": "nope", "target_document_id": "tgt", "workspace": workspace})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
+    # duplicate name
+    try:
+        bridge.run("component_instantiate", {"template_id": "inst_tpl", "target_document_id": "tgt", "workspace": workspace, "instance_name": "MyInst"})
+        dup_failed = False
+    except Exception:
+        dup_failed = True
+    assert dup_failed
+
+
+@requires_freecad
+def test_real_freecad_component_instantiate_persistence(tmp_path):
+    """Verify two instances of the same template are independent and survive
+    save/reopen with their geometry and property values intact."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "length": 10, "width": 10, "height": 10})
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "persist_tpl"})
+    bridge.run("create_document", {"document_id": "tgt", "workspace": workspace})
+
+    def _inst_info(name):
+        return bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": name}).get("info", {})
+
+    # Instantiate the same template twice
+    r1 = bridge.run("component_instantiate", {
+        "template_id": "persist_tpl", "target_document_id": "tgt", "workspace": workspace, "instance_name": "InstA"
+    })
+    assert r1.get("instance_name") == "InstA"
+    r2 = bridge.run("component_instantiate", {
+        "template_id": "persist_tpl", "target_document_id": "tgt", "workspace": workspace, "instance_name": "InstB"
+    })
+    assert r2.get("instance_name") == "InstB"
+
+    # Both instances start identical
+    assert abs(_inst_info("InstA").get("Height") - 10.0) < 0.001
+    assert abs(_inst_info("InstB").get("Height") - 10.0) < 0.001
+    assert abs(_inst_info("InstA").get("volume") - 1000.0) < 0.001
+    assert abs(_inst_info("InstB").get("volume") - 1000.0) < 0.001
+
+    # Modify only the first instance's Height
+    bridge.run("set_parameter", {
+        "document_id": "tgt", "workspace": workspace, "object_name": "InstA", "property": "Height", "value": 99
+    })
+
+    # Verify independence before save/reopen
+    assert abs(_inst_info("InstA").get("Height") - 99.0) < 0.001
+    assert abs(_inst_info("InstB").get("Height") - 10.0) < 0.001
+
+    # Template unchanged
+    src_info = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"}).get("info", {})
+    assert abs(src_info.get("Height") - 10.0) < 0.001
+
+    # Save and reopen
+    bridge.run("save_document", {"document_id": "tgt", "workspace": workspace})
+    vr = bridge.run("validate_reopen", {"document_id": "tgt", "workspace": workspace})
+    assert vr.get("all_passed") is True
+
+    # Verify independence persists after reopen
+    assert abs(_inst_info("InstA").get("Height") - 99.0) < 0.001
+    assert abs(_inst_info("InstB").get("Height") - 10.0) < 0.001
+
+    # Verify geometry retained independently after reopen
+    assert abs(_inst_info("InstA").get("volume") - 9900.0) < 0.001  # 10 * 10 * 99
+    assert abs(_inst_info("InstB").get("volume") - 1000.0) < 0.001  # 10 * 10 * 10

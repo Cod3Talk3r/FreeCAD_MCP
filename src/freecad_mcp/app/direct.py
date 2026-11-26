@@ -924,6 +924,11 @@ def validate_direct_request(op: str, params: Any) -> None:
                 supported = {"App::PropertyString","App::PropertyFloat","App::PropertyInteger","App::PropertyBool","App::PropertyLength","App::PropertyPressure"}
                 if ptype not in supported:
                     raise ValueError("property_type '%s' is not supported." % ptype)
+        elif op == "component_instantiate":
+            if not params.get("template_id", "").strip():
+                raise ValueError("template_id must not be empty.")
+            if not params.get("target_document_id", "").strip():
+                raise ValueError("target_document_id must not be empty.")
         elif op in ("component_library_register", "component_library_list", "component_library_lookup"):
             if op == "component_library_register":
                 if not params.get("document_id", "").strip():

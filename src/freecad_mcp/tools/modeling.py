@@ -7050,6 +7050,30 @@ def _register_tools(server: Any, settings: Settings) -> None:
             return result  # type: ignore[return-value]
         return ComponentLibraryLookupResult(template_id=result.get("template_id", params.template_id), template_name=result.get("template_name"), source_document_id=result.get("source_document_id"), source_object_name=result.get("source_object_name"), schema_version=result.get("schema_version"), registered_at=result.get("registered_at"))
 
+    # component_instantiate
+    @server.tool(name="component_instantiate", description="Instantiate a registered component template.", structured_output=True)
+    def component_instantiate_tool(params: ComponentInstantiateParams) -> ComponentInstantiateResult:
+        validate_direct_request("component_instantiate", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"template_id": params.template_id, "target_document_id": params.target_document_id, "instance_name": params.instance_name, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "component_instantiate", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return ComponentInstantiateResult(instance_name=result.get("instance_name", ""), template_id=result.get("template_id", params.template_id), revision=result.get("revision"))
+
+
+class ComponentInstantiateParams(BaseModel):
+    template_id: str = Field(description="Template id to instantiate.")
+    target_document_id: str = Field(description="Target document id.")
+    instance_name: Optional[str] = Field(default=None, description="Optional instance name.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class ComponentInstantiateResult(BaseModel):
+    instance_name: str
+    template_id: str
+    revision: Optional[int] = None
+
 
 # ---------------------------------------------------------------------------
 # Public registration
