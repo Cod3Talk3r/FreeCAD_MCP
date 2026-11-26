@@ -1767,6 +1767,33 @@ class SpreadsheetSetCellResult(BaseModel):
     revision: Optional[int] = None
 
 
+class ExpressionSetParams(BaseModel):
+    document_id: str = Field(description="Document containing the object.")
+    object_name: str = Field(description="Name of the target object.")
+    property_name: str = Field(description="Property to set expression on.")
+    expression: Optional[str] = Field(default=None, description="Expression string, or None to remove.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class ExpressionSetResult(BaseModel):
+    object_name: str
+    property_name: str
+    expression: Optional[str] = None
+    value: Optional[str] = None
+    revision: Optional[int] = None
+
+
+class ExpressionInspectParams(BaseModel):
+    document_id: str = Field(description="Document containing the object.")
+    object_name: str = Field(description="Name of the target object.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class ExpressionInspectResult(BaseModel):
+    object_name: str
+    expressions: List[dict] = Field(default_factory=list)
+
+
 class CreateDocumentParams(BaseModel):
     """Parameters for creating a new document."""
 
@@ -6926,6 +6953,29 @@ def _register_tools(server: Any, settings: Settings) -> None:
         if isinstance(result, CallToolResult):
             return result  # type: ignore[return-value]
         return SpreadsheetSetCellResult(object_name=result.get("object_name", params.object_name), cell=result.get("cell", params.cell), value=result.get("value"), revision=result.get("revision"))
+
+
+    # expression_set
+    @server.tool(name="expression_set", description="Set or remove an expression on a property.", structured_output=True)
+    def expression_set_tool(params: ExpressionSetParams) -> ExpressionSetResult:
+        validate_direct_request("expression_set", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"document_id": params.document_id, "object_name": params.object_name, "property_name": params.property_name, "expression": params.expression, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "expression_set", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return ExpressionSetResult(object_name=result.get("object_name", params.object_name), property_name=result.get("property_name", params.property_name), expression=result.get("expression"), value=result.get("value"), revision=result.get("revision"))
+
+    # expression_inspect
+    @server.tool(name="expression_inspect", description="Inspect expressions on an object.", structured_output=True)
+    def expression_inspect_tool(params: ExpressionInspectParams) -> ExpressionInspectResult:
+        validate_direct_request("expression_inspect", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"document_id": params.document_id, "object_name": params.object_name, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "expression_inspect", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return ExpressionInspectResult(object_name=result.get("object_name", params.object_name), expressions=result.get("expressions", []))
 
 
 # ---------------------------------------------------------------------------

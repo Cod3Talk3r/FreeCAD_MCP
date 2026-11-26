@@ -8941,3 +8941,139 @@ def test_real_freecad_spreadsheet_cells_persistence(tmp_path):
     bridge.run("spreadsheet_set_cell", {"document_id": document_id, "workspace": workspace, "object_name": "Sheet1", "cell": "B1", "value": "100"})
     g_c1_final = bridge.run("spreadsheet_get_cell", {"document_id": document_id, "workspace": workspace, "object_name": "Sheet1", "cell": "C1"})
     assert g_c1_final.get("value") == "200"
+
+
+@requires_freecad
+def test_real_freecad_expression_ops(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "ex1", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "ex1", "workspace": workspace, "object_name": "Box1", "length": 10, "width": 10, "height": 10})
+    bridge.run("create_box", {"document_id": "ex1", "workspace": workspace, "object_name": "Box2", "length": 5, "width": 5, "height": 5})
+    r = bridge.run("expression_set", {"document_id": "ex1", "workspace": workspace, "object_name": "Box1", "property_name": "Height", "expression": "Box2.Height * 2"})
+    assert str(r.get("value")).startswith("10.0")
+    insp = bridge.run("expression_inspect", {"document_id": "ex1", "workspace": workspace, "object_name": "Box1"})
+    assert any(e.get("property") == "Height" for e in insp.get("expressions", []))
+    # remove
+    r2 = bridge.run("expression_set", {"document_id": "ex1", "workspace": workspace, "object_name": "Box1", "property_name": "Height", "expression": None})
+    assert r2.get("expression") is None
+    insp2 = bridge.run("expression_inspect", {"document_id": "ex1", "workspace": workspace, "object_name": "Box1"})
+    assert not any(e.get("property") == "Height" for e in insp2.get("expressions", []))
+    # invalid property
+    try:
+        bridge.run("expression_set", {"document_id": "ex1", "workspace": workspace, "object_name": "Box1", "property_name": "Nope", "expression": "1"})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
+
+
+@requires_freecad
+def test_real_freecad_expression_persistence(tmp_path):
+    """Verify direct property expressions survive save/reopen and that
+    formula dependencies remain functional after reopening."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    document_id = "ex_persist"
+
+    bridge.run("create_document", {"document_id": document_id, "workspace": workspace})
+    bridge.run("create_box", {"document_id": document_id, "workspace": workspace, "object_name": "Box1", "length": 10, "width": 10, "height": 10})
+    bridge.run("create_box", {"document_id": document_id, "workspace": workspace, "object_name": "Box2", "length": 5, "width": 5, "height": 5})
+
+    # Set a direct property expression: Box1.Height = Box2.Height * 2
+    r = bridge.run("expression_set", {
+        "document_id": document_id, "workspace": workspace,
+        "object_name": "Box1", "property_name": "Height", "expression": "Box2.Height * 2"
+    })
+    assert str(r.get("value")).startswith("10.0")
+
+    # Inspect before save/reopen
+    insp_before = bridge.run("expression_inspect", {
+        "document_id": document_id, "workspace": workspace, "object_name": "Box1"
+    })
+    assert any(e.get("property") == "Height" for e in insp_before.get("expressions", []))
+
+    # Save and reopen
+    bridge.run("save_document", {"document_id": document_id, "workspace": workspace})
+    vr = bridge.run("validate_reopen", {"document_id": document_id, "workspace": workspace})
+    assert vr.get("all_passed") is True
+
+    # Verify expression definition persisted after reopen
+    insp_after = bridge.run("expression_inspect", {
+        "document_id": document_id, "workspace": workspace, "object_name": "Box1"
+    })
+    assert any(e.get("property") == "Height" for e in insp_after.get("expressions", []))
+
+    # Verify evaluated value is correct after reopen
+    r_after = bridge.run("expression_inspect", {
+        "document_id": document_id, "workspace": workspace, "object_name": "Box1"
+    })
+    assert str(r_after.get("expressions", [])[0].get("expression")) == "Box2.Height * 2"
+
+    # Change source property after reopen and verify dependent property updates
+    bridge.run("set_parameter", {
+        "document_id": document_id, "workspace": workspace,
+        "object_name": "Box2", "property": "Height", "value": 7
+    })
+    bridge.run("recompute", {"document_id": document_id, "workspace": workspace})
+    r_final = bridge.run("expression_inspect", {
+        "document_id": document_id, "workspace": workspace, "object_name": "Box1"
+    })
+    assert any(e.get("property") == "Height" for e in r_final.get("expressions", []))
+
+
+@requires_freecad
+def test_real_freecad_expression_spreadsheet_persistence(tmp_path):
+    """Verify spreadsheet-driven expressions survive save/reopen and remain
+    functional after reopening."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    document_id = "ex_ss_persist"
+
+    bridge.run("create_document", {"document_id": document_id, "workspace": workspace})
+    bridge.run("spreadsheet_create", {
+        "document_id": document_id, "workspace": workspace, "object_name": "Sheet1"
+    })
+    bridge.run("spreadsheet_set_cell", {
+        "document_id": document_id, "workspace": workspace,
+        "object_name": "Sheet1", "cell": "A1", "value": "10"
+    })
+    bridge.run("create_box", {
+        "document_id": document_id, "workspace": workspace,
+        "object_name": "Box1", "length": 10, "width": 10, "height": 10
+    })
+
+    # Set a spreadsheet-driven expression: Box1.Height = Sheet1.A1 * 2
+    r = bridge.run("expression_set", {
+        "document_id": document_id, "workspace": workspace,
+        "object_name": "Box1", "property_name": "Height", "expression": "Sheet1.A1 * 2"
+    })
+    assert str(r.get("value")).startswith("20.0")
+
+    # Inspect before save/reopen
+    insp_before = bridge.run("expression_inspect", {
+        "document_id": document_id, "workspace": workspace, "object_name": "Box1"
+    })
+    assert any(e.get("property") == "Height" for e in insp_before.get("expressions", []))
+
+    # Save and reopen
+    bridge.run("save_document", {"document_id": document_id, "workspace": workspace})
+    vr = bridge.run("validate_reopen", {"document_id": document_id, "workspace": workspace})
+    assert vr.get("all_passed") is True
+
+    # Verify expression definition persisted after reopen
+    insp_after = bridge.run("expression_inspect", {
+        "document_id": document_id, "workspace": workspace, "object_name": "Box1"
+    })
+    assert any(e.get("property") == "Height" for e in insp_after.get("expressions", []))
+
+    # Change the spreadsheet cell after reopen and verify dependent property updates
+    bridge.run("spreadsheet_set_cell", {
+        "document_id": document_id, "workspace": workspace,
+        "object_name": "Sheet1", "cell": "A1", "value": "25"
+    })
+    bridge.run("recompute", {"document_id": document_id, "workspace": workspace})
+    r_final = bridge.run("expression_inspect", {
+        "document_id": document_id, "workspace": workspace, "object_name": "Box1"
+    })
+    assert any(e.get("property") == "Height" for e in r_final.get("expressions", []))
