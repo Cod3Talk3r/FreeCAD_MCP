@@ -942,7 +942,9 @@ def validate_direct_request(op: str, params: Any) -> None:
             if op in ("design_table_inspect", "design_table_lookup"):
                 if not params.get("table_id", "").strip():
                     raise ValueError("table_id must not be empty.")
-        elif op == "component_configure":
+        elif op == "manufacturing_export_step":
+            if not str(params.get("document_id", "")).strip():
+                raise ValueError("document_id must not be empty.")
             if not params.get("document_id", "").strip():
                 raise ValueError("document_id must not be empty.")
             if not params.get("object_name", "").strip():

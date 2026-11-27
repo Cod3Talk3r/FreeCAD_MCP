@@ -10328,3 +10328,50 @@ def test_real_freecad_assembly_nested_subassembly(tmp_path):
     assert result.get("component_count") == 2
     linked = {c.get("linked_object") for c in result.get("components", [])}
     assert linked == {"B1", "B2"}
+@requires_freecad
+def test_real_freecad_manufacturing_export_step(tmp_path):
+    import os, json
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 5, "width": 5, "height": 5})
+    step_path = str(tmp_path / "out.step")
+    r = bridge.run("manufacturing_export_step", {"document_id": "doc", "object_names": ["B"], "step_path": step_path, "workspace": workspace})
+    assert r.get("success") is True
+    assert os.path.exists(step_path) and os.path.getsize(step_path) > 0
+    m = json.load(open(step_path + ".manufacturing.json"))
+    assert m["adapter"] == "manufacturing" and m["contract_version"] == "1.0.0"
+    assert m["operation"] == "export_step" and m["format"] == "step"
+    assert m["source_document_id"] == "doc" and m["source_object_names"] == ["B"]
+    assert m["exported_file_path"] == step_path
+    assert m["units"] is None
+    assert "geometry_validation" in m
+    # empty selection
+    bridge.run("create_document", {"document_id": "emptydoc", "workspace": workspace})
+    try:
+        bridge.run("manufacturing_export_step", {"document_id": "emptydoc", "step_path": str(tmp_path/"empty.step"), "workspace": workspace})
+        failed=False
+    except Exception:
+        failed=True
+    assert failed
+    # missing object
+    try:
+        bridge.run("manufacturing_export_step", {"document_id": "doc", "object_names": ["NOPE"], "step_path": str(tmp_path/"out3.step"), "workspace": workspace})
+        failed=False
+    except Exception:
+        failed=True
+    assert failed
+    # conflict
+    try:
+        bridge.run("manufacturing_export_step", {"document_id": "doc", "object_names": ["B"], "step_path": step_path, "workspace": workspace})
+        failed=False
+    except Exception:
+        failed=True
+    assert failed
+    # escape
+    try:
+        bridge.run("manufacturing_export_step", {"document_id": "doc", "object_names": ["B"], "step_path": "C:/Windows/temp/x.step", "workspace": workspace})
+        failed=False
+    except Exception:
+        failed=True
+    assert failed

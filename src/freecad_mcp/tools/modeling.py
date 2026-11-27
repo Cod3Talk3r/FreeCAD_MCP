@@ -7125,6 +7125,18 @@ def _register_tools(server: Any, settings: Settings) -> None:
             return result  # type: ignore[return-value]
         return ComponentConfigureResult(object_name=result.get("object_name", params.object_name), updated=result.get("updated", {}), revision=result.get("revision"), recomputed=result.get("recomputed"))
 
+    # manufacturing_export_step
+    @server.tool(name="manufacturing_export_step", description="Export STEP with provenance manifest.", structured_output=True)
+    def manufacturing_export_step_tool(params: ManufacturingExportStepParams) -> ManufacturingExportStepResult:
+        validate_direct_request("manufacturing_export_step", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"document_id": params.document_id, "object_names": params.object_names, "step_path": params.step_path, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "manufacturing_export_step", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        return ManufacturingExportStepResult(document_id=r.get("document_id", params.document_id), step_path=r.get("step_path", params.step_path or ""), exported_count=r.get("exported_count", 0), file_size_bytes=r.get("file_size_bytes", 0), format=r.get("format", "step"), manifest_path=r.get("manifest_path", ""), success=r.get("success", False))
+
     # component_interface_validate
     @server.tool(name="component_interface_validate", description="Validate compatibility of two component interfaces.", structured_output=True)
     def component_interface_validate_tool(params: ComponentInterfaceValidateParams) -> ComponentInterfaceValidateResult:
@@ -7208,6 +7220,23 @@ class ComponentInterfaceValidateResult(BaseModel):
     mismatches: List[dict] = Field(default_factory=list)
     interface_1: Optional[dict] = None
     interface_2: Optional[dict] = None
+
+
+class ManufacturingExportStepParams(BaseModel):
+    document_id: str = Field(description="Document to export.")
+    object_names: Optional[List[str]] = Field(default=None, description="Optional object names.")
+    step_path: Optional[str] = Field(default=None, description="Optional output path.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class ManufacturingExportStepResult(BaseModel):
+    document_id: str
+    step_path: str
+    exported_count: int
+    file_size_bytes: int
+    format: str
+    manifest_path: str
+    success: bool
 
 
 class StandardPartLookupParams(BaseModel):

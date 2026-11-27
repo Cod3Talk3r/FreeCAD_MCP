@@ -47,6 +47,7 @@ OP_INSPECT_OBJECT = "inspect_object"
 OP_VALIDATE = "validate"
 OP_SAVE_DOCUMENT = "save_document"
 OP_EXPORT_STEP = "export_step"
+OP_MANUFACTURING_EXPORT_STEP = "manufacturing_export_step"
 OP_TANK = "tank"
 OP_TUBULAR_COIL = "tubular_coil"
 OP_SWEEP_WIRE = "freecad_sweep_wire"
@@ -1316,6 +1317,142 @@ def _op_delete_object(params: dict[str, Any]) -> dict[str, Any]:
             "remaining": [o.Name for o in doc.Objects],
         },
     }
+
+
+def _op_manufacturing_export_step(params):
+    import json, datetime, tempfile, os
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    document_id = params.get("document_id") or ""
+    object_names = params.get("object_names") or []
+    step_path = params.get("step_path") or ""
+    workspace_str = params.get("workspace") or ""
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": "workspace error: %s" % exc}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired","reacquired"):
+        return {"ok": False, "error": ls.get("error","lock failed")}
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, normalized)
+        objects_to_export = []
+        if object_names:
+            for oname in object_names:
+                obj = doc.getObject(oname)
+                if obj is None:
+                    return {"ok": False, "error": "object not found: %s" % oname}
+                objects_to_export.append(obj)
+        else:
+            for obj in doc.Objects:
+                if "Part" in obj.TypeId:
+                    objects_to_export.append(obj)
+        if len(objects_to_export) == 0:
+            return {"ok": False, "error": "empty selection"}
+        if not step_path:
+            step_path = str(wks.document_path(normalized).with_suffix(".step"))
+        step_resolved = os.path.normpath(step_path)
+        workspace_resolved = os.path.normpath(str(wks.root))
+        if not step_resolved.startswith(workspace_resolved + os.sep) and step_resolved != workspace_resolved:
+            return {"ok": False, "error": "step_path escapes workspace"}
+        if os.path.exists(step_path):
+            return {"ok": False, "error": "destination already exists"}
+        dest_dir = os.path.dirname(step_resolved)
+        os.makedirs(dest_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".step", dir=dest_dir)
+        os.close(fd)
+        os.remove(tmp_path)
+        try:
+            res = _op_export_step({"document_id": normalized, "object_names": [o.Name for o in objects_to_export], "step_path": tmp_path, "workspace": workspace_str})
+            if not res.get("ok"):
+                raise RuntimeError(res.get("error","export failed"))
+            if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+                raise RuntimeError("exported file empty")
+            vdoc = _FC.newDocument("ValidateTmp")
+            try:
+                import Import as _Import
+                _Import.insert(tmp_path, vdoc.Name)
+                vdoc.recompute()
+                for o in vdoc.Objects:
+                    sh = getattr(o, "Shape", None)
+                    if sh is not None and hasattr(sh, "isValid") and not sh.isValid():
+                        raise RuntimeError("invalid shape")
+                src_solids = []
+                for o in objects_to_export:
+                    sh = getattr(o, "Shape", None)
+                    if sh is not None and hasattr(sh, "Solids"):
+                        src_solids.extend(sh.Solids)
+                imp_solids = []
+                for o in vdoc.Objects:
+                    sh = getattr(o, "Shape", None)
+                    if sh is not None and hasattr(sh, "Solids"):
+                        imp_solids.extend(sh.Solids)
+                if len(src_solids) > 0 and len(imp_solids) == 0:
+                    raise RuntimeError("no solids in imported step")
+            finally:
+                _FC.closeDocument(vdoc.Name)
+            os.replace(tmp_path, step_path)
+            manifest_path = step_path + ".manufacturing.json"
+            if os.path.exists(manifest_path):
+                raise RuntimeError("manifest exists")
+            meta_before = res.get("result", {}).get("meta_before", {}) if isinstance(res.get("result"), dict) else {}
+            rev = meta_before.get("revision") if isinstance(meta_before, dict) else None
+            solid_count = 0
+            total_volume = 0.0
+            bbox = None
+            for o in objects_to_export:
+                sh = getattr(o, "Shape", None)
+                if sh is not None and hasattr(sh, "Solids"):
+                    solid_count += len(sh.Solids)
+                try:
+                    total_volume += float(sh.Volume)
+                except Exception:
+                    pass
+                try:
+                    bb = sh.BoundBox
+                    bbox = {"xmin": bb.XMin, "xmax": bb.XMax, "ymin": bb.YMin, "ymax": bb.YMax, "zmin": bb.ZMin, "zmax": bb.ZMax}
+                except Exception:
+                    pass
+            manifest = {
+                "adapter": "manufacturing",
+                "contract_version": "1.0.0",
+                "operation": "export_step",
+                "format": "step",
+                "source_document_id": normalized,
+                "source_object_names": [o.Name for o in objects_to_export],
+                "source_document_revision": rev,
+                "exported_at": datetime.datetime.utcnow().isoformat() + "Z",
+                "exported_file_path": step_path,
+                "exported_file_size_bytes": os.path.getsize(step_path),
+                "units": None,
+                "geometry_validation": {"solid_count": solid_count, "total_volume": total_volume, "bounding_box": bbox},
+            }
+            mf_tmp = manifest_path + ".tmp"
+            with open(mf_tmp, "w") as f:
+                json.dump(manifest, f)
+            os.replace(mf_tmp, manifest_path)
+            return {"ok": True, "result": {"document_id": normalized, "step_path": step_path, "exported_count": len(objects_to_export), "file_size_bytes": os.path.getsize(step_path), "format": "step", "manifest_path": manifest_path, "success": True}}
+        except Exception as exc:
+            if os.path.exists(tmp_path):
+                try: os.remove(tmp_path)
+                except Exception: pass
+            if os.path.exists(step_path):
+                try: os.remove(step_path)
+                except Exception: pass
+            mp = step_path + ".manufacturing.json"
+            if os.path.exists(mp):
+                try: os.remove(mp)
+                except Exception: pass
+            return {"ok": False, "error": str(exc)}
+    finally:
+        try: ws_mod.release_lock(lock_path, pid)
+        except Exception: pass
 
 
 def _op_export_step(params: dict[str, Any]) -> dict[str, Any]:
@@ -18025,6 +18162,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_VALIDATE: _op_validate,
     OP_SAVE_DOCUMENT: _op_save_document,
     OP_EXPORT_STEP: _op_export_step,
+    OP_MANUFACTURING_EXPORT_STEP: _op_manufacturing_export_step,
     OP_TANK: _op_tank,
     OP_TUBULAR_COIL: _op_tubular_coil,
     OP_SWEEP_WIRE: _op_sweep_wire,
