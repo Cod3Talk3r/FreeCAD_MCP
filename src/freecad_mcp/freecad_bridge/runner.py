@@ -136,6 +136,7 @@ OP_COMPONENT_LIBRARY_LIST = "component_library_list"
 OP_COMPONENT_LIBRARY_LOOKUP = "component_library_lookup"
 OP_COMPONENT_INSTANTIATE = "component_instantiate"
 OP_COMPONENT_CONFIGURE = "component_configure"
+OP_STANDARD_PART_INSTANTIATE = "standard_part_instantiate"
 OP_STANDARD_PART_LOOKUP = "standard_part_lookup"
 OP_COMPONENT_INTERFACE_VALIDATE = "component_interface_validate"
 OP_DESIGN_TABLE_CREATE = "design_table_create"
@@ -17716,6 +17717,59 @@ def _op_standard_part_lookup(params):
             continue
         matches.append(e)
     return {"ok": True, "result": {"matches": matches, "count": len(matches)}}
+def _op_standard_part_instantiate(params):
+    standard_id = params.get("standard_id")
+    part_number = params.get("part_number")
+    target_document_id = params.get("target_document_id") or ""
+    instance_name = params.get("instance_name")
+    workspace_str = params.get("workspace") or ""
+    import os
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    if not standard_id or not str(standard_id).strip():
+        return {"ok": False, "error": "standard_id must not be empty."}
+    if not part_number or not str(part_number).strip():
+        return {"ok": False, "error": "part_number must not be empty."}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": "workspace error: %s" % exc}
+    data = _cl_load(wks)
+    matches = [e for e in data.get("entries", []) if e.get("standard_id") == standard_id and e.get("part_number") == part_number]
+    if len(matches) == 0:
+        return {"ok": False, "error": "standard-part entry not found"}
+    if len(matches) > 1:
+        return {"ok": False, "error": "ambiguous standard-part match"}
+    entry = matches[0]
+    template_id = entry.get("template_id")
+    # reuse instantiation
+    inst_params = {"template_id": template_id, "target_document_id": target_document_id, "instance_name": instance_name, "workspace": workspace_str}
+    res = _op_component_instantiate(inst_params)
+    if not res.get("ok"):
+        return res
+    inst_name = res["result"]["instance_name"]
+    # set standard metadata custom props
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, ws_mod.validate_document_id(target_document_id))
+        obj = doc.getObject(inst_name)
+        for pname, pval in (("StandardId", standard_id), ("PartNumber", part_number), ("Units", entry.get("units")), ("License", entry.get("license"))):
+            if pval is None:
+                continue
+            if pname not in getattr(obj, "PropertiesList", []):
+                obj.addProperty("App::PropertyString", pname)
+            setattr(obj, pname, str(pval))
+        doc.recompute()
+        meta = ws_mod.read_meta(wks.meta_path(ws_mod.validate_document_id(target_document_id)))
+        new_rev = (meta.get("revision") or 0) + 1
+        meta["revision"] = new_rev
+        ws_mod.write_meta(wks.meta_path(ws_mod.validate_document_id(target_document_id)), meta)
+        doc.saveAs(str(wks.document_path(ws_mod.validate_document_id(target_document_id))))
+        res["result"]["revision"] = new_rev
+        res["result"]["standard_id"] = standard_id
+        res["result"]["part_number"] = part_number
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    return res
 def _op_component_configure(params):
     from freecad_mcp.freecad_bridge import workspace as ws_mod
     import os
@@ -18000,6 +18054,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_COMPONENT_LIBRARY_LOOKUP: _op_component_library_lookup,
     OP_COMPONENT_INSTANTIATE: _op_component_instantiate,
     OP_COMPONENT_CONFIGURE: _op_component_configure,
+    OP_STANDARD_PART_INSTANTIATE: _op_standard_part_instantiate,
     OP_STANDARD_PART_LOOKUP: _op_standard_part_lookup,
     OP_COMPONENT_INTERFACE_VALIDATE: _op_component_interface_validate,
     OP_DESIGN_TABLE_CREATE: _op_design_table_create,

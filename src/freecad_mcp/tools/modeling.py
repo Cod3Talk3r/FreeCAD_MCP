@@ -7149,6 +7149,18 @@ def _register_tools(server: Any, settings: Settings) -> None:
         r = result.get("result", result)
         return StandardPartLookupResult(matches=r.get("matches", []), count=r.get("count", 0))
 
+    # standard_part_instantiate
+    @server.tool(name="standard_part_instantiate", description="Instantiate a standard-part catalog entry.", structured_output=True)
+    def standard_part_instantiate_tool(params: StandardPartInstantiateParams) -> StandardPartInstantiateResult:
+        validate_direct_request("standard_part_instantiate", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"standard_id": params.standard_id, "part_number": params.part_number, "target_document_id": params.target_document_id, "instance_name": params.instance_name, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "standard_part_instantiate", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        return StandardPartInstantiateResult(instance_name=r.get("instance_name"), standard_id=r.get("standard_id"), part_number=r.get("part_number"), revision=r.get("revision"))
+
     # component_instantiate
     @server.tool(name="component_instantiate", description="Instantiate a registered component template.", structured_output=True)
     def component_instantiate_tool(params: ComponentInstantiateParams) -> ComponentInstantiateResult:
@@ -7202,6 +7214,21 @@ class StandardPartLookupParams(BaseModel):
     standard_id: str = Field(description="Standard identifier to search.")
     part_number: Optional[str] = Field(default=None, description="Optional part number.")
     workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class StandardPartInstantiateParams(BaseModel):
+    standard_id: str = Field(description="Standard identifier.")
+    part_number: str = Field(description="Part number.")
+    target_document_id: str = Field(description="Target document.")
+    instance_name: Optional[str] = Field(default=None, description="Optional instance name.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class StandardPartInstantiateResult(BaseModel):
+    instance_name: str
+    standard_id: Optional[str] = None
+    part_number: Optional[str] = None
+    revision: Optional[int] = None
 
 
 class StandardPartLookupResult(BaseModel):

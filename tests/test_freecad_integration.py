@@ -10071,3 +10071,112 @@ def test_real_freecad_standard_part_lookup(tmp_path):
     assert len(entries) == 3
     tpl_ids = {e.get("template_id") for e in entries}
     assert tpl_ids == {"std1", "std2", "gen1"}
+
+
+@requires_freecad
+def test_real_freecad_standard_part_instantiate(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_document", {"document_id": "tgt", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "length": 10, "width": 10, "height": 10})
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "std_tpl", "standard_id": "ISO 4014", "part_number": "M6x20", "units": "mm", "license": "public"})
+    # instantiate P1
+    r = bridge.run("standard_part_instantiate", {"standard_id": "ISO 4014", "part_number": "M6x20", "target_document_id": "tgt", "instance_name": "P1", "workspace": workspace})
+    assert r.get("instance_name") == "P1"
+    assert r.get("standard_id") == "ISO 4014"
+    assert r.get("part_number") == "M6x20"
+    # instantiate P2
+    r2 = bridge.run("standard_part_instantiate", {"standard_id": "ISO 4014", "part_number": "M6x20", "target_document_id": "tgt", "instance_name": "P2", "workspace": workspace})
+    assert r2.get("instance_name") == "P2"
+
+    # A. Standard-part metadata on P1 and P2 (via custom_property_get)
+    for inst_name in ("P1", "P2"):
+        props = bridge.run("custom_property_get", {"document_id": "tgt", "workspace": workspace, "object_name": inst_name}).get("properties", {})
+        assert props.get("StandardId", {}).get("value") == "ISO 4014"
+        assert props.get("PartNumber", {}).get("value") == "M6x20"
+        assert props.get("Units", {}).get("value") == "mm"
+        assert props.get("License", {}).get("value") == "public"
+
+    # B. Provenance on P1 and P2 (via custom_property_get)
+    for inst_name in ("P1", "P2"):
+        props = bridge.run("custom_property_get", {"document_id": "tgt", "workspace": workspace, "object_name": inst_name}).get("properties", {})
+        assert props.get("TemplateId", {}).get("value") == "std_tpl"
+        assert props.get("TemplateVersion", {}).get("value") == "1"
+        assert props.get("LibraryIdentity", {}).get("value") == "local"
+        assert props.get("InstanceId", {}).get("value") == inst_name
+
+    # B2. Provenance traceability chain: instance -> TemplateId -> catalog entry -> source_document_id/source_object_name
+    catalog_entry = bridge.run("standard_part_lookup", {"standard_id": "ISO 4014", "part_number": "M6x20", "workspace": workspace})
+    assert catalog_entry.get("count") == 1
+    entry = catalog_entry.get("matches", [])[0]
+    assert entry.get("template_id") == "std_tpl"
+    assert entry.get("source_document_id") == "src"
+    assert entry.get("source_object_name") == "BoxT"
+    # Capture P2 state before P1 modification
+    p2_before = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "P2"}).get("info", {})
+    # Capture source template state
+    src_before = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"}).get("info", {})
+    bridge.run("component_configure", {"document_id": "tgt", "object_name": "P1", "updates": [{"property": "Length", "value": 99}], "workspace": workspace})
+    # P2 unchanged
+    p2_after = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "P2"}).get("info", {})
+    for key in ("Length", "Width", "Height", "volume"):
+        assert p2_after.get(key) == p2_before.get(key), f"P2 {key} changed after P1 configure"
+    # Source template unchanged
+    src_after = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"}).get("info", {})
+    for key in ("Length", "Width", "Height", "volume"):
+        assert src_after.get(key) == src_before.get(key), f"Source template {key} changed"
+
+    # D. Ambiguity prevention: duplicate standard_id+part_number rejected at registration
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT2", "length": 5, "width": 5, "height": 5})
+    try:
+        bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT2", "template_id": "std_tpl_dup", "standard_id": "ISO 4014", "part_number": "M6x20", "units": "mm"})
+        failed = False
+    except Exception as e:
+        failed = True
+        assert "duplicate" in str(e).lower() or "duplicate" in str(e).lower()
+    assert failed, "Expected duplicate standard_id+part_number error"
+    # Verify standard_part_instantiate still works correctly (single match)
+    r3 = bridge.run("standard_part_instantiate", {"standard_id": "ISO 4014", "part_number": "M6x20", "target_document_id": "tgt", "instance_name": "P3", "workspace": workspace})
+    assert r3.get("instance_name") == "P3"
+
+    # E. Generic backward compatibility: instantiate generic template via component_instantiate
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT3", "length": 8, "width": 8, "height": 8})
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT3", "template_id": "gen_tpl"})
+    r_gen = bridge.run("component_instantiate", {"template_id": "gen_tpl", "target_document_id": "tgt", "instance_name": "G1", "workspace": workspace})
+    assert r_gen.get("instance_name") == "G1"
+    g1_props = bridge.run("custom_property_get", {"document_id": "tgt", "workspace": workspace, "object_name": "G1"}).get("properties", {})
+    assert g1_props.get("TemplateId", {}).get("value") == "gen_tpl"
+    assert "StandardId" not in g1_props
+    assert "PartNumber" not in g1_props
+
+    # Missing entry
+    try:
+        bridge.run("standard_part_instantiate", {"standard_id": "NOPE", "part_number": "X", "target_document_id": "tgt", "workspace": workspace})
+        failed=False
+    except Exception:
+        failed=True
+    assert failed
+
+    # F. Persistence: save, reopen, bridge restart, assert metadata and provenance on P1
+    bridge.run("save_document", {"document_id": "tgt", "workspace": workspace})
+    bridge2 = FreeCadBridge.from_settings(_settings())
+    p1_props_after = bridge2.run("custom_property_get", {"document_id": "tgt", "object_name": "P1", "workspace": workspace}).get("properties", {})
+    # Verify standard-part metadata persists
+    assert p1_props_after.get("StandardId", {}).get("value") == "ISO 4014"
+    assert p1_props_after.get("PartNumber", {}).get("value") == "M6x20"
+    assert p1_props_after.get("Units", {}).get("value") == "mm"
+    assert p1_props_after.get("License", {}).get("value") == "public"
+    # Verify provenance persists
+    assert p1_props_after.get("TemplateId", {}).get("value") == "std_tpl"
+    assert p1_props_after.get("TemplateVersion", {}).get("value") == "1"
+    assert p1_props_after.get("LibraryIdentity", {}).get("value") == "local"
+    assert p1_props_after.get("InstanceId", {}).get("value") == "P1"
+
+    # F2. Provenance traceability chain persists across bridge restart
+    catalog_entry_after = bridge2.run("standard_part_lookup", {"standard_id": "ISO 4014", "part_number": "M6x20", "workspace": workspace})
+    assert catalog_entry_after.get("count") == 1
+    entry_after = catalog_entry_after.get("matches", [])[0]
+    assert entry_after.get("template_id") == "std_tpl"
+    assert entry_after.get("source_document_id") == "src"
+    assert entry_after.get("source_object_name") == "BoxT"
