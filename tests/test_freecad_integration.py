@@ -10205,3 +10205,68 @@ def test_real_freecad_assembly_composition_foundation(tmp_path):
     bridge2 = FreeCadBridge.from_settings(_settings())
     insp = bridge2.run("freecad_inspect_document", {"document_id": "doc", "workspace": workspace})
     assert insp is not None
+
+
+@requires_freecad
+def test_real_freecad_heater_assembly_composition(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "HeaterBody", "length": 10, "width": 10, "height": 10})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "Coil", "length": 5, "width": 5, "height": 5})
+    # register component with interface
+    bridge.run("component_library_register", {"document_id": "doc", "workspace": workspace, "object_name": "HeaterBody", "template_id": "hb", "interface_contracts": [{"name": "m", "type": "mount", "parameters": {"d": 6}}]})
+    bridge.run("component_library_register", {"document_id": "doc", "workspace": workspace, "object_name": "Coil", "template_id": "coil", "interface_contracts": [{"name": "m", "type": "mount", "parameters": {"d": 6}}]})
+    bridge.run("component_instantiate", {"template_id": "hb", "target_document_id": "doc", "instance_name": "HB1", "workspace": workspace})
+    bridge.run("component_instantiate", {"template_id": "coil", "target_document_id": "doc", "instance_name": "C1", "workspace": workspace})
+    # validate interface
+    v = bridge.run("component_interface_validate", {"document_id_1": "doc", "object_name_1": "HB1", "interface_name_1": "m", "document_id_2": "doc", "object_name_2": "C1", "interface_name_2": "m", "workspace": workspace})
+    assert v.get("result", v).get("compatible") is True
+    # compose assembly
+    asm = bridge.run("assembly_create", {"document_id": "doc", "assembly_name": "HeaterASM", "workspace": workspace})
+    asm_name = asm.get("assembly_name", "HeaterASM")
+    bridge.run("assembly_add_component", {"document_id": "doc", "assembly_name": asm_name, "object_name": "HB1", "workspace": workspace})
+    bridge.run("assembly_add_component", {"document_id": "doc", "assembly_name": asm_name, "object_name": "C1", "workspace": workspace})
+    # invalid member
+    try:
+        bridge.run("assembly_add_component", {"document_id": "doc", "assembly_name": asm_name, "object_name": "NOPE", "workspace": workspace})
+        failed=False
+    except Exception:
+        failed=True
+    assert failed
+    # save/reopen
+    bridge.run("save_document", {"document_id": "doc", "workspace": workspace})
+    bridge2 = FreeCadBridge.from_settings(_settings())
+    insp = bridge2.run("freecad_inspect_document", {"document_id": "doc", "workspace": workspace})
+    assert insp is not None
+
+
+@requires_freecad
+def test_real_freecad_assembly_interface_validation_integration(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "A", "length": 5, "width": 5, "height": 5})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 5, "width": 5, "height": 5})
+    bridge.run("component_library_register", {"document_id": "doc", "workspace": workspace, "object_name": "A", "template_id": "ta", "interface_contracts": [{"name": "m", "type": "mount", "parameters": {"d": 6}}]})
+    bridge.run("component_library_register", {"document_id": "doc", "workspace": workspace, "object_name": "B", "template_id": "tb", "interface_contracts": [{"name": "m", "type": "mount", "parameters": {"d": 6}}]})
+    bridge.run("component_instantiate", {"template_id": "ta", "target_document_id": "doc", "instance_name": "A1", "workspace": workspace})
+    bridge.run("component_instantiate", {"template_id": "tb", "target_document_id": "doc", "instance_name": "B1", "workspace": workspace})
+    # incompatible variant
+    bridge.run("component_library_register", {"document_id": "doc", "workspace": workspace, "object_name": "B", "template_id": "tb2", "interface_contracts": [{"name": "m", "type": "mount", "parameters": {"d": 8}}]})
+    bridge.run("component_instantiate", {"template_id": "tb2", "target_document_id": "doc", "instance_name": "B2", "workspace": workspace})
+    # compatible validation
+    v = bridge.run("component_interface_validate", {"document_id_1": "doc", "object_name_1": "A1", "interface_name_1": "m", "document_id_2": "doc", "object_name_2": "B1", "interface_name_2": "m", "workspace": workspace})
+    assert v.get("result", v).get("compatible") is True
+    # incompatible validation
+    v2 = bridge.run("component_interface_validate", {"document_id_1": "doc", "object_name_1": "A1", "interface_name_1": "m", "document_id_2": "doc", "object_name_2": "B2", "interface_name_2": "m", "workspace": workspace})
+    assert v2.get("result", v2).get("compatible") is False
+    assert len(v2.get("result", v2).get("mismatches", [])) > 0
+    # assembly unchanged on invalid (we simply don't add)
+    asm = bridge.run("assembly_create", {"document_id": "doc", "assembly_name": "ASM", "workspace": workspace})
+    asm_name = asm.get("assembly_name", "ASM")
+    bridge.run("assembly_add_component", {"document_id": "doc", "assembly_name": asm_name, "object_name": "A1", "workspace": workspace})
+    # save/reopen
+    bridge.run("save_document", {"document_id": "doc", "workspace": workspace})
+    bridge2 = FreeCadBridge.from_settings(_settings())
+    assert bridge2.run("freecad_inspect_document", {"document_id": "doc", "workspace": workspace}) is not None
