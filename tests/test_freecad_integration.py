@@ -9817,3 +9817,72 @@ def test_real_freecad_interface_contracts(tmp_path):
     bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "ic_tpl3"})
     lk3 = bridge.run("component_library_lookup", {"workspace": workspace, "template_id": "ic_tpl3"})
     assert lk3.get("interface_contracts") is None
+
+
+@requires_freecad
+def test_real_freecad_interface_validate(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "a", "workspace": workspace})
+    bridge.run("create_document", {"document_id": "b", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "a", "workspace": workspace, "object_name": "A", "length": 10, "width": 10, "height": 10})
+    bridge.run("create_box", {"document_id": "b", "workspace": workspace, "object_name": "B", "length": 10, "width": 10, "height": 10})
+    contracts = [{"name": "m", "type": "mount", "parameters": {"d": 6}}]
+    bridge.run("component_library_register", {"document_id": "a", "workspace": workspace, "object_name": "A", "template_id": "ta", "interface_contracts": contracts})
+    bridge.run("component_library_register", {"document_id": "b", "workspace": workspace, "object_name": "B", "template_id": "tb", "interface_contracts": [{"name": "m", "type": "mount", "parameters": {"d": 6}}]})
+    bridge.run("component_instantiate", {"template_id": "ta", "target_document_id": "a", "instance_name": "A1", "workspace": workspace})
+    bridge.run("component_instantiate", {"template_id": "tb", "target_document_id": "b", "instance_name": "B1", "workspace": workspace})
+
+    # Capture component state before all validation operations (read-only check)
+    a1_before = bridge.run("inspect_object", {"document_id": "a", "workspace": workspace, "object_name": "A1"}).get("info", {})
+    b1_before = bridge.run("inspect_object", {"document_id": "b", "workspace": workspace, "object_name": "B1"}).get("info", {})
+
+    # compatible
+    res = bridge.run("component_interface_validate", {"document_id_1": "a", "object_name_1": "A1", "interface_name_1": "m", "document_id_2": "b", "object_name_2": "B1", "interface_name_2": "m", "workspace": workspace})
+    rr = res.get("result", res)
+    assert rr["compatible"] is True
+    # incompatible
+    bridge.run("component_library_register", {"document_id": "b", "workspace": workspace, "object_name": "B", "template_id": "tb2", "interface_contracts": [{"name": "m", "type": "mount", "parameters": {"d": 8}}]})
+    bridge.run("component_instantiate", {"template_id": "tb2", "target_document_id": "b", "instance_name": "B2", "workspace": workspace})
+    res2 = bridge.run("component_interface_validate", {"document_id_1": "a", "object_name_1": "A1", "interface_name_1": "m", "document_id_2": "b", "object_name_2": "B2", "interface_name_2": "m", "workspace": workspace})
+    rr2 = res2.get("result", res2)
+    assert rr2["compatible"] is False
+    assert any(m["field"].startswith("parameters") for m in rr2["mismatches"])
+    # missing interface
+    try:
+        bridge.run("component_interface_validate", {"document_id_1": "a", "object_name_1": "A1", "interface_name_1": "nope", "document_id_2": "b", "object_name_2": "B1", "interface_name_2": "m", "workspace": workspace})
+        failed=False
+    except Exception:
+        failed=True
+    assert failed
+    # invalid component
+    try:
+        bridge.run("component_interface_validate", {"document_id_1": "a", "object_name_1": "Nope", "interface_name_1": "m", "document_id_2": "b", "object_name_2": "B1", "interface_name_2": "m", "workspace": workspace})
+        failed=False
+    except Exception:
+        failed=True
+    assert failed
+    # missing contracts (template registered without interface_contracts)
+    bridge.run("create_box", {"document_id": "a", "workspace": workspace, "object_name": "C", "length": 5, "width": 5, "height": 5})
+    bridge.run("component_library_register", {"document_id": "a", "workspace": workspace, "object_name": "C", "template_id": "tc"})
+    bridge.run("component_instantiate", {"template_id": "tc", "target_document_id": "a", "instance_name": "C1", "workspace": workspace})
+    try:
+        bridge.run("component_interface_validate", {"document_id_1": "a", "object_name_1": "C1", "interface_name_1": "m", "document_id_2": "b", "object_name_2": "B1", "interface_name_2": "m", "workspace": workspace})
+        missing_failed = False
+    except Exception:
+        missing_failed = True
+    assert missing_failed
+
+    # Capture component state after all validation operations (read-only check)
+    a1_after = bridge.run("inspect_object", {"document_id": "a", "workspace": workspace, "object_name": "A1"}).get("info", {})
+    b1_after = bridge.run("inspect_object", {"document_id": "b", "workspace": workspace, "object_name": "B1"}).get("info", {})
+
+    # Verify component properties, geometry, and provenance remain unchanged
+    assert abs(a1_before.get("Length") - a1_after.get("Length")) < 0.001
+    assert abs(a1_before.get("Width") - a1_after.get("Width")) < 0.001
+    assert abs(a1_before.get("Height") - a1_after.get("Height")) < 0.001
+    assert abs(a1_before.get("volume") - a1_after.get("volume")) < 0.001
+    assert abs(b1_before.get("Length") - b1_after.get("Length")) < 0.001
+    assert abs(b1_before.get("Width") - b1_after.get("Width")) < 0.001
+    assert abs(b1_before.get("Height") - b1_after.get("Height")) < 0.001
+    assert abs(b1_before.get("volume") - b1_after.get("volume")) < 0.001

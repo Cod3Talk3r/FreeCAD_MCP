@@ -7113,6 +7113,18 @@ def _register_tools(server: Any, settings: Settings) -> None:
             return result  # type: ignore[return-value]
         return ComponentConfigureResult(object_name=result.get("object_name", params.object_name), updated=result.get("updated", {}), revision=result.get("revision"), recomputed=result.get("recomputed"))
 
+    # component_interface_validate
+    @server.tool(name="component_interface_validate", description="Validate compatibility of two component interfaces.", structured_output=True)
+    def component_interface_validate_tool(params: ComponentInterfaceValidateParams) -> ComponentInterfaceValidateResult:
+        validate_direct_request("component_interface_validate", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"document_id_1": params.document_id_1, "object_name_1": params.object_name_1, "interface_name_1": params.interface_name_1, "document_id_2": params.document_id_2, "object_name_2": params.object_name_2, "interface_name_2": params.interface_name_2, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "component_interface_validate", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        return ComponentInterfaceValidateResult(compatible=r.get("compatible", False), mismatches=r.get("mismatches", []), interface_1=r.get("interface_1"), interface_2=r.get("interface_2"))
+
     # component_instantiate
     @server.tool(name="component_instantiate", description="Instantiate a registered component template.", structured_output=True)
     def component_instantiate_tool(params: ComponentInstantiateParams) -> ComponentInstantiateResult:
@@ -7143,6 +7155,23 @@ class ComponentConfigureParams(BaseModel):
     object_name: str = Field(description="Component object name.")
     updates: List[dict] = Field(description="List of {property, value} updates.")
     workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class ComponentInterfaceValidateParams(BaseModel):
+    document_id_1: str = Field(description="Document containing component 1.")
+    object_name_1: str = Field(description="Component object name 1.")
+    interface_name_1: str = Field(description="Interface name 1.")
+    document_id_2: str = Field(description="Document containing component 2.")
+    object_name_2: str = Field(description="Component object name 2.")
+    interface_name_2: str = Field(description="Interface name 2.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class ComponentInterfaceValidateResult(BaseModel):
+    compatible: bool
+    mismatches: List[dict] = Field(default_factory=list)
+    interface_1: Optional[dict] = None
+    interface_2: Optional[dict] = None
 
 
 class ComponentConfigureResult(BaseModel):

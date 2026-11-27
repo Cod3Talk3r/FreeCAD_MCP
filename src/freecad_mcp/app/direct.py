@@ -949,6 +949,10 @@ def validate_direct_request(op: str, params: Any) -> None:
                 raise ValueError("object_name must not be empty.")
             if not params.get("updates"):
                 raise ValueError("updates must not be empty.")
+        elif op == "component_interface_validate":
+            for k in ("document_id_1", "object_name_1", "interface_name_1", "document_id_2", "object_name_2", "interface_name_2"):
+                if not str(params.get(k, "")).strip():
+                    raise ValueError(f"{k} must not be empty.")
         elif op == "component_instantiate":
             if not params.get("template_id", "").strip():
                 raise ValueError("template_id must not be empty.")

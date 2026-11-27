@@ -136,6 +136,7 @@ OP_COMPONENT_LIBRARY_LIST = "component_library_list"
 OP_COMPONENT_LIBRARY_LOOKUP = "component_library_lookup"
 OP_COMPONENT_INSTANTIATE = "component_instantiate"
 OP_COMPONENT_CONFIGURE = "component_configure"
+OP_COMPONENT_INTERFACE_VALIDATE = "component_interface_validate"
 OP_DESIGN_TABLE_CREATE = "design_table_create"
 OP_DESIGN_TABLE_INSPECT = "design_table_inspect"
 OP_DESIGN_TABLE_LOOKUP = "design_table_lookup"
@@ -17608,6 +17609,78 @@ def _op_component_instantiate(params):
             pass
 
 
+def _op_component_interface_validate(params):
+    doc1_id = params.get("document_id_1") or params.get("document_id") or ""
+    obj1_name = params.get("object_name_1") or params.get("object_name") or ""
+    iface1 = params.get("interface_name_1") or params.get("interface_name") or ""
+    doc2_id = params.get("document_id_2") or ""
+    obj2_name = params.get("object_name_2") or ""
+    iface2 = params.get("interface_name_2") or ""
+    workspace_str = params.get("workspace") or ""
+    import os
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    try:
+        n1 = ws_mod.validate_document_id(doc1_id)
+        n2 = ws_mod.validate_document_id(doc2_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": "workspace error: %s" % exc}
+    data = _cl_load(wks)
+    def _entry_for(doc_norm, obj_name):
+        try:
+            import FreeCAD as _FC
+        except Exception:
+            return None, "FreeCAD unavailable"
+        doc = _open_existing_document(_FC, wks, doc_norm)
+        obj = doc.getObject(obj_name)
+        if obj is None:
+            return None, "object not found"
+        tid = None
+        try:
+            tid = getattr(obj, "TemplateId", None)
+        except Exception:
+            tid = None
+        if not tid:
+            return None, "object has no component provenance"
+        for e in data.get("entries", []):
+            if e.get("template_id") == tid:
+                return e, None
+        return None, "template not found"
+    e1, err1 = _entry_for(n1, obj1_name)
+    if err1:
+        return {"ok": False, "error": err1}
+    e2, err2 = _entry_for(n2, obj2_name)
+    if err2:
+        return {"ok": False, "error": err2}
+    def _find_contract(entry, name):
+        contracts = entry.get("interface_contracts") or []
+        for c in contracts:
+            if isinstance(c, dict) and c.get("name") == name:
+                return c
+        return None
+    c1 = _find_contract(e1, iface1)
+    if c1 is None:
+        return {"ok": False, "error": "interface not found in component 1"}
+    c2 = _find_contract(e2, iface2)
+    if c2 is None:
+        return {"ok": False, "error": "interface not found in component 2"}
+    mismatches = []
+    if c1.get("type") != c2.get("type"):
+        mismatches.append({"field": "type", "expected": c1.get("type"), "actual": c2.get("type")})
+    p1 = c1.get("parameters", {}) or {}
+    p2 = c2.get("parameters", {}) or {}
+    if not isinstance(p1, dict) or not isinstance(p2, dict):
+        mismatches.append({"field": "parameters", "reason": "parameters must be objects"})
+    else:
+        keys = set(p1) | set(p2)
+        for k in sorted(keys):
+            if p1.get(k) != p2.get(k):
+                mismatches.append({"field": "parameters.%s" % k, "expected": p1.get(k), "actual": p2.get(k)})
+    compatible = len(mismatches) == 0
+    return {"ok": True, "result": {"compatible": compatible, "mismatches": mismatches, "interface_1": c1, "interface_2": c2}}
 def _op_component_configure(params):
     from freecad_mcp.freecad_bridge import workspace as ws_mod
     import os
@@ -17892,6 +17965,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_COMPONENT_LIBRARY_LOOKUP: _op_component_library_lookup,
     OP_COMPONENT_INSTANTIATE: _op_component_instantiate,
     OP_COMPONENT_CONFIGURE: _op_component_configure,
+    OP_COMPONENT_INTERFACE_VALIDATE: _op_component_interface_validate,
     OP_DESIGN_TABLE_CREATE: _op_design_table_create,
     OP_DESIGN_TABLE_INSPECT: _op_design_table_inspect,
     OP_DESIGN_TABLE_LOOKUP: _op_design_table_lookup,
