@@ -9739,3 +9739,81 @@ def test_real_freecad_component_material_metadata(tmp_path):
     bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "mm_tpl4"})
     lk3 = bridge.run("component_library_lookup", {"workspace": workspace, "template_id": "mm_tpl4"})
     assert lk3.get("material_metadata") is None
+
+
+@requires_freecad
+def test_real_freecad_interface_contracts(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "length": 10, "width": 10, "height": 10})
+    contracts = [{"name": "mount", "type": "bolted", "parameters": {"diameter": 6}}]
+
+    # Register template with interface contracts
+    r = bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "ic_tpl", "interface_contracts": contracts})
+    assert r.get("interface_contracts") == contracts
+
+    # Capture library entry provenance baseline
+    lib_before = bridge.run("component_library_lookup", {"workspace": workspace, "template_id": "ic_tpl"})
+
+    # Create instance from template
+    bridge.run("create_document", {"document_id": "tgt", "workspace": workspace})
+    bridge.run("component_instantiate", {"template_id": "ic_tpl", "target_document_id": "tgt", "workspace": workspace, "instance_name": "InstIC"})
+
+    # Inspect template and instance before any further operations
+    tmpl_before = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"}).get("info", {})
+    inst_before = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "InstIC"}).get("info", {})
+
+    # Retrieve contracts (should not mutate anything)
+    lk = bridge.run("component_library_lookup", {"workspace": workspace, "template_id": "ic_tpl"})
+    assert lk.get("interface_contracts") == contracts
+
+    # Inspect template and instance after retrieval
+    tmpl_after = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"}).get("info", {})
+    inst_after = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "InstIC"}).get("info", {})
+
+    # Verify template dimensional properties and geometry unchanged
+    assert abs(tmpl_before.get("Length") - 10.0) < 0.001
+    assert abs(tmpl_after.get("Length") - 10.0) < 0.001
+    assert abs(tmpl_before.get("Width") - 10.0) < 0.001
+    assert abs(tmpl_after.get("Width") - 10.0) < 0.001
+    assert abs(tmpl_before.get("Height") - 10.0) < 0.001
+    assert abs(tmpl_after.get("Height") - 10.0) < 0.001
+    assert abs(tmpl_before.get("volume") - 1000.0) < 0.001
+    assert abs(tmpl_after.get("volume") - 1000.0) < 0.001
+
+    # Verify instance dimensional properties and geometry unchanged
+    assert abs(inst_before.get("Length") - 10.0) < 0.001
+    assert abs(inst_after.get("Length") - 10.0) < 0.001
+    assert abs(inst_before.get("Width") - 10.0) < 0.001
+    assert abs(inst_after.get("Width") - 10.0) < 0.001
+    assert abs(inst_before.get("Height") - 10.0) < 0.001
+    assert abs(inst_after.get("Height") - 10.0) < 0.001
+    assert abs(inst_before.get("volume") - 1000.0) < 0.001
+    assert abs(inst_after.get("volume") - 1000.0) < 0.001
+
+    # Verify library entry provenance fields unchanged after contract registration/retrieval
+    lib_after = bridge.run("component_library_lookup", {"workspace": workspace, "template_id": "ic_tpl"})
+    assert lib_after.get("template_id") == lib_before.get("template_id") == "ic_tpl"
+    assert lib_after.get("source_document_id") == lib_before.get("source_document_id")
+    assert lib_after.get("source_object_name") == lib_before.get("source_object_name") == "BoxT"
+    assert lib_after.get("schema_version") == lib_before.get("schema_version") == 1
+    assert lib_after.get("interface_contracts") == lib_before.get("interface_contracts") == contracts
+
+    # persistence across new bridge/server instance
+    bridge2 = FreeCadBridge.from_settings(_settings())
+    lk2 = bridge2.run("component_library_lookup", {"workspace": workspace, "template_id": "ic_tpl"})
+    assert lk2.get("interface_contracts") == contracts
+
+    # invalid
+    try:
+        bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "ic_tpl2", "interface_contracts": "bad"})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
+
+    # backward compat
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "ic_tpl3"})
+    lk3 = bridge.run("component_library_lookup", {"workspace": workspace, "template_id": "ic_tpl3"})
+    assert lk3.get("interface_contracts") is None

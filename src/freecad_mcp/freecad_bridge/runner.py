@@ -17446,6 +17446,10 @@ def _op_component_library_register(params):
     material_metadata = params.get("material_metadata", None)
     if material_metadata is not None and not isinstance(material_metadata, dict):
         return {"ok": False, "error": "material_metadata must be an object."}
+    interface_contracts = params.get("interface_contracts", None)
+    if interface_contracts is not None:
+        if not isinstance(interface_contracts, list) or not all(isinstance(x, dict) for x in interface_contracts):
+            return {"ok": False, "error": "interface_contracts must be a list of objects."}
     workspace_str = params.get("workspace") or ""
     if not template_id.strip():
         return {"ok": False, "error": "template_id must not be empty."}
@@ -17479,6 +17483,7 @@ def _op_component_library_register(params):
             "schema_version": 1,
             "registered_at": _dt_cl.datetime.utcnow().isoformat() + "Z",
             "material_metadata": material_metadata,
+            "interface_contracts": interface_contracts,
         }
         data.setdefault("entries", []).append(entry)
         _cl_save(wks, data)

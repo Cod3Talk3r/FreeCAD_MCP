@@ -1800,6 +1800,7 @@ class ComponentLibraryRegisterParams(BaseModel):
     template_id: str = Field(description="Stable template id.")
     template_name: Optional[str] = Field(default=None, description="Display name.")
     material_metadata: Optional[dict] = Field(default=None, description="Optional material metadata.")
+    interface_contracts: Optional[List[dict]] = Field(default=None, description="Optional interface contracts.")
     workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
 
 
@@ -1811,6 +1812,7 @@ class ComponentLibraryRegisterResult(BaseModel):
     schema_version: Optional[int] = None
     registered_at: Optional[str] = None
     material_metadata: Optional[dict] = None
+    interface_contracts: Optional[List[dict]] = None
 
 
 class ComponentLibraryListParams(BaseModel):
@@ -1834,6 +1836,7 @@ class ComponentLibraryLookupResult(BaseModel):
     schema_version: Optional[int] = None
     registered_at: Optional[str] = None
     material_metadata: Optional[dict] = None
+    interface_contracts: Optional[List[dict]] = None
 
 
 class CreateDocumentParams(BaseModel):
@@ -7025,11 +7028,11 @@ def _register_tools(server: Any, settings: Settings) -> None:
     def component_library_register_tool(params: ComponentLibraryRegisterParams) -> ComponentLibraryRegisterResult:
         validate_direct_request("component_library_register", params.model_dump())
         bridge = _make_bridge(settings)
-        bp = {"document_id": params.document_id, "object_name": params.object_name, "template_id": params.template_id, "template_name": params.template_name or params.object_name, "material_metadata": params.material_metadata, "workspace": params.workspace or ""}
+        bp = {"document_id": params.document_id, "object_name": params.object_name, "template_id": params.template_id, "template_name": params.template_name or params.object_name, "material_metadata": params.material_metadata, "interface_contracts": params.interface_contracts, "workspace": params.workspace or ""}
         result = _run_bridge_op(bridge, "component_library_register", bp)
         if isinstance(result, CallToolResult):
             return result  # type: ignore[return-value]
-        return ComponentLibraryRegisterResult(template_id=result.get("template_id", params.template_id), template_name=result.get("template_name"), source_document_id=result.get("source_document_id"), source_object_name=result.get("source_object_name"), schema_version=result.get("schema_version"), registered_at=result.get("registered_at"), material_metadata=result.get("material_metadata"))
+        return ComponentLibraryRegisterResult(template_id=result.get("template_id", params.template_id), template_name=result.get("template_name"), source_document_id=result.get("source_document_id"), source_object_name=result.get("source_object_name"), schema_version=result.get("schema_version"), registered_at=result.get("registered_at"), material_metadata=result.get("material_metadata"), interface_contracts=result.get("interface_contracts"))
 
     # component_library_list
     @server.tool(name="component_library_list", description="List registered component templates.", structured_output=True)
@@ -7051,7 +7054,7 @@ def _register_tools(server: Any, settings: Settings) -> None:
         result = _run_bridge_op(bridge, "component_library_lookup", bp)
         if isinstance(result, CallToolResult):
             return result  # type: ignore[return-value]
-        return ComponentLibraryLookupResult(template_id=result.get("template_id", params.template_id), template_name=result.get("template_name"), source_document_id=result.get("source_document_id"), source_object_name=result.get("source_object_name"), schema_version=result.get("schema_version"), registered_at=result.get("registered_at"), material_metadata=result.get("material_metadata"))
+        return ComponentLibraryLookupResult(template_id=result.get("template_id", params.template_id), template_name=result.get("template_name"), source_document_id=result.get("source_document_id"), source_object_name=result.get("source_object_name"), schema_version=result.get("schema_version"), registered_at=result.get("registered_at"), material_metadata=result.get("material_metadata"), interface_contracts=result.get("interface_contracts"))
 
     # design_table_create
     @server.tool(name="design_table_create", description="Create a design table for a template.", structured_output=True)
