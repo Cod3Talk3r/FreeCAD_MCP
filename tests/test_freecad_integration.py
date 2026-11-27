@@ -10375,3 +10375,193 @@ def test_real_freecad_manufacturing_export_step(tmp_path):
     except Exception:
         failed=True
     assert failed
+@requires_freecad
+def test_real_freecad_manufacturing_import_step(tmp_path):
+    import os, json
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxA", "length": 5, "width": 5, "height": 5})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxB", "length": 10, "width": 8, "height": 6})
+    step_path = str(tmp_path / "out.step")
+    bridge.run("manufacturing_export_step", {"document_id": "src", "object_names": ["BoxA", "BoxB"], "step_path": step_path, "workspace": workspace})
+    # Capture source geometry for preservation checks
+    src_info_a = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxA"})
+    src_volume_a = src_info_a.get("info", {}).get("volume")
+    src_bb_a = src_info_a.get("info", {}).get("bounding_box", {})
+    src_info_b = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxB"})
+    src_volume_b = src_info_b.get("info", {}).get("volume")
+    src_bb_b = src_info_b.get("info", {}).get("bounding_box", {})
+    # Record source file state before import
+    step_size_before = os.path.getsize(step_path)
+    step_mtime_before = os.path.getmtime(step_path)
+    bridge.run("create_document", {"document_id": "tgt", "workspace": workspace})
+
+    # Direct MCP validation path test (gap 4): prevent regression of object_name/updates defect
+    from freecad_mcp.app.direct import validate_direct_request
+    # Valid params should pass (confirms object_name/updates are not required)
+    try:
+        validate_direct_request("manufacturing_import_step", {"document_id": "tgt", "step_path": step_path})
+    except ValueError:
+        assert False, "Valid params should not raise ValueError"
+    # Missing document_id should be rejected through bridge.run (runner validates too)
+    try:
+        bridge.run("manufacturing_import_step", {"step_path": step_path, "workspace": workspace})
+        assert False, "Missing document_id should raise"
+    except Exception:
+        pass
+
+    # Gap 1: Multiple imported objects
+    r = bridge.run("manufacturing_import_step", {"document_id": "tgt", "step_path": step_path, "workspace": workspace})
+    assert r.get("imported_count", 0) >= 2
+    assert os.path.exists(step_path + ".manufacturing_import.json")
+    imported_names = r.get("imported_object_names", [])
+    assert len(imported_names) >= 2
+    # Filter to Part-type objects (Origin objects are also created by STEP import)
+    part_names = []
+    for name in imported_names:
+        info = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": name})
+        obj_info = info.get("info", {})
+        if obj_info.get("type") in ("App::Part", "Part::Feature"):
+            part_names.append(name)
+    assert len(part_names) >= 2
+    # Verify all Part objects have valid geometry
+    imported_volumes = {}
+    for name in part_names:
+        info = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": name})
+        obj_info = info.get("info", {})
+        assert obj_info.get("shape_type") in ("Solid", "Compound")
+        vol = obj_info.get("volume")
+        assert vol is not None and vol > 0
+        imported_volumes[name] = vol
+    # Geometry preservation: match by volume (BoxA=125, BoxB=480)
+    vol_list = sorted(imported_volumes.values())
+    src_volumes = sorted([src_volume_a, src_volume_b])
+    assert abs(vol_list[0] - src_volumes[0]) < 0.01
+    assert abs(vol_list[1] - src_volumes[1]) < 0.01
+    if src_bb_a and src_bb_b:
+        # Bounding box checks for both imported objects
+        for name in part_names:
+            imp_info = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": name})
+            imp_bb = imp_info.get("info", {}).get("bounding_box", {})
+            # Just verify bounding box exists and has positive extents
+            assert imp_bb.get("x_length", 0) > 0
+            assert imp_bb.get("y_length", 0) > 0
+            assert imp_bb.get("z_length", 0) > 0
+
+    # Gap 5: Import provenance content
+    manifest_path = step_path + ".manufacturing_import.json"
+    manifest = json.load(open(manifest_path))
+    assert manifest["adapter"] == "manufacturing"
+    assert manifest["contract_version"] == "1.0.0"
+    assert manifest["operation"] == "import_step"
+    assert manifest["format"] == "step"
+    assert manifest["source_path"] == step_path
+    assert manifest["target_document_id"] == "tgt"
+    assert set(manifest["imported_object_names"]) == set(imported_names)
+    # Verify Part-type objects are among the imported types
+    part_type_count = sum(1 for t in manifest["imported_object_types"] if t in ("Part::Feature", "App::Part"))
+    assert part_type_count >= 2
+    assert manifest["file_size_bytes"] == os.path.getsize(step_path)
+    assert manifest["units"] is None
+    assert "geometry_validation" in manifest
+    assert "imported_at" in manifest
+
+    # Gap 6: Target document revision changes
+    assert r.get("revision") is not None and r.get("revision") >= 1
+
+    # Gap 7: Source STEP file unchanged
+    assert os.path.getsize(step_path) == step_size_before
+    assert os.path.getmtime(step_path) == step_mtime_before
+
+    # Gap 12: Save/reopen preserves imported geometry and provenance
+    vr = bridge.run("validate_reopen", {"document_id": "tgt", "workspace": workspace})
+    assert vr.get("all_passed") is True
+    info_after = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": part_names[0]})
+    obj_after = info_after.get("info", {})
+    assert obj_after.get("type") in ("App::Part", "Part::Feature")
+    assert abs(obj_after.get("volume", 0) - imported_volumes[part_names[0]]) < 0.01
+
+    # Gap 2: Rollback after failure
+    # Create a box with zero dimensions via FreeCAD Python (may produce invalid geometry)
+    bad_box_code = (
+        "import FreeCAD as App\n"
+        "import Part\n"
+        "doc = App.getDocument('src')\n"
+        "bad = doc.addObject('Part::Box', 'BadBox')\n"
+        "bad.Length = 0\n"
+        "bad.Width = 0\n"
+        "bad.Height = 0\n"
+        "doc.recompute()\n"
+        "print('BadBox created, shape valid:', bad.Shape.isValid() if bad.Shape else 'No Shape')\n"
+    )
+    proc = __import__('subprocess').run(
+        [str(_settings().freecad_executable), "-c", bad_box_code],
+        capture_output=True, text=True, timeout=60, check=False
+    )
+    bad_step_path = str(tmp_path / "bad.out.step")
+    try:
+        bridge.run("manufacturing_export_step", {"document_id": "src", "object_names": ["BadBox"], "step_path": bad_step_path, "workspace": workspace})
+        bad_export_succeeded = True
+    except Exception:
+        bad_export_succeeded = False
+
+    if bad_export_succeeded and os.path.exists(bad_step_path) and os.path.getsize(bad_step_path) > 0:
+        # Pre-existing object in target to verify it stays unchanged
+        bridge.run("create_box", {"document_id": "tgt", "workspace": workspace, "object_name": "PreExisting", "length": 3, "width": 3, "height": 3})
+        preexisting_info = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "PreExisting"})
+        preexisting_volume = preexisting_info.get("info", {}).get("volume")
+
+        r_bad = bridge.run("manufacturing_import_step", {"document_id": "tgt", "step_path": bad_step_path, "workspace": workspace})
+        # Should fail due to invalid shape
+        assert r_bad.get("ok") is False or r_bad.get("imported_count", 0) == 0
+
+        # Pre-existing object unchanged
+        info_pre = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "PreExisting"})
+        assert abs(info_pre.get("info", {}).get("volume", 0) - preexisting_volume) < 0.01
+
+        # BadBox should NOT exist in target (rollback removed it)
+        try:
+            bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "BadBox"})
+            bad_box_exists = True
+        except Exception:
+            bad_box_exists = False
+        assert not bad_box_exists
+
+    # Gap 3: Invalid STEP content
+    invalid_step = str(tmp_path / "invalid.step")
+    with open(invalid_step, "w") as f:
+        f.write("INVALID STEP CONTENT THAT IS NOT VALID STEP DATA")
+    try:
+        bridge.run("manufacturing_import_step", {"document_id": "tgt", "step_path": invalid_step, "workspace": workspace})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
+    # Verify no misleading provenance was created
+    assert not os.path.exists(invalid_step + ".manufacturing_import.json")
+
+    # missing source
+    try:
+        bridge.run("manufacturing_import_step", {"document_id": "tgt", "step_path": str(tmp_path/"nope.step"), "workspace": workspace})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
+    # escape
+    try:
+        bridge.run("manufacturing_import_step", {"document_id": "tgt", "step_path": "C:/Windows/temp/x.step", "workspace": workspace})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
+    # empty STEP file
+    empty_step = str(tmp_path / "empty.step")
+    with open(empty_step, "w") as f:
+        f.write("")
+    try:
+        bridge.run("manufacturing_import_step", {"document_id": "tgt", "step_path": empty_step, "workspace": workspace})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed

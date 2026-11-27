@@ -7137,6 +7137,18 @@ def _register_tools(server: Any, settings: Settings) -> None:
         r = result.get("result", result)
         return ManufacturingExportStepResult(document_id=r.get("document_id", params.document_id), step_path=r.get("step_path", params.step_path or ""), exported_count=r.get("exported_count", 0), file_size_bytes=r.get("file_size_bytes", 0), format=r.get("format", "step"), manifest_path=r.get("manifest_path", ""), success=r.get("success", False))
 
+    # manufacturing_import_step
+    @server.tool(name="manufacturing_import_step", description="Import STEP into a document.", structured_output=True)
+    def manufacturing_import_step_tool(params: ManufacturingImportStepParams) -> ManufacturingImportStepResult:
+        validate_direct_request("manufacturing_import_step", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"document_id": params.document_id, "step_path": params.step_path, "import_name": params.import_name, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "manufacturing_import_step", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        return ManufacturingImportStepResult(document_id=r.get("document_id", params.document_id), imported_count=r.get("imported_count", 0), imported_object_names=r.get("imported_object_names", []), solid_count=r.get("solid_count", 0), file_size_bytes=r.get("file_size_bytes", 0), manifest_path=r.get("manifest_path", ""), revision=r.get("revision"))
+
     # component_interface_validate
     @server.tool(name="component_interface_validate", description="Validate compatibility of two component interfaces.", structured_output=True)
     def component_interface_validate_tool(params: ComponentInterfaceValidateParams) -> ComponentInterfaceValidateResult:
@@ -7220,6 +7232,23 @@ class ComponentInterfaceValidateResult(BaseModel):
     mismatches: List[dict] = Field(default_factory=list)
     interface_1: Optional[dict] = None
     interface_2: Optional[dict] = None
+
+
+class ManufacturingImportStepParams(BaseModel):
+    document_id: str = Field(description="Target document.")
+    step_path: str = Field(description="Source STEP path.")
+    import_name: Optional[str] = Field(default=None, description="Optional imported object name.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class ManufacturingImportStepResult(BaseModel):
+    document_id: str
+    imported_count: int
+    imported_object_names: List[str] = Field(default_factory=list)
+    solid_count: int
+    file_size_bytes: int
+    manifest_path: str
+    revision: Optional[int] = None
 
 
 class ManufacturingExportStepParams(BaseModel):

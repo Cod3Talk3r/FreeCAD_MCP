@@ -47,6 +47,7 @@ OP_INSPECT_OBJECT = "inspect_object"
 OP_VALIDATE = "validate"
 OP_SAVE_DOCUMENT = "save_document"
 OP_EXPORT_STEP = "export_step"
+OP_MANUFACTURING_IMPORT_STEP = "manufacturing_import_step"
 OP_MANUFACTURING_EXPORT_STEP = "manufacturing_export_step"
 OP_TANK = "tank"
 OP_TUBULAR_COIL = "tubular_coil"
@@ -105,13 +106,13 @@ OP_LIST_SNAPSHOTS = "list_snapshots"
 OP_RESTORE_SNAPSHOT = "restore_snapshot"
 OP_INSPECT_DOCUMENT = "freecad_inspect_document"
 
-# M16 — Topology References and Shape Robustness
+# M16 â€” Topology References and Shape Robustness
 OP_SHAPE_DIAGNOSTICS = "shape_diagnostics"
 OP_TOPOLOGY_INSPECTION = "topology_inspection"
 OP_REFERENCE_VALIDATION = "reference_validation"
 OP_REMOVE_SPLITTER = "remove_splitter"
 
-# M17 — Native Assembly foundation (research gate passed on 1.1.4)
+# M17 â€” Native Assembly foundation (research gate passed on 1.1.4)
 OP_ASSEMBLY_CREATE = "assembly_create"
 OP_ASSEMBLY_ADD_COMPONENT = "assembly_add_component"
 OP_ASSEMBLY_CREATE_JOINT = "assembly_create_joint"
@@ -119,10 +120,10 @@ OP_ASSEMBLY_GROUND_COMPONENT = "assembly_ground_component"
 OP_ASSEMBLY_SOLVE = "assembly_solve"
 OP_ASSEMBLY_INSPECT = "assembly_inspect"
 
-# M18 — Advanced GUI usability and workflow parity
+# M18 â€” Advanced GUI usability and workflow parity
 OP_GET_DOCUMENT_HIERARCHY = "get_document_hierarchy"
 
-# M20 — Read-only Taiga-oriented CAD state collection
+# M20 â€” Read-only Taiga-oriented CAD state collection
 OP_COLLECT_CAD_STATE = "collect_cad_state"
 OP_CUSTOM_PROPERTY_ADD = "custom_property_add"
 OP_CUSTOM_PROPERTY_GET = "custom_property_get"
@@ -1450,6 +1451,101 @@ def _op_manufacturing_export_step(params):
                 try: os.remove(mp)
                 except Exception: pass
             return {"ok": False, "error": str(exc)}
+    finally:
+        try: ws_mod.release_lock(lock_path, pid)
+        except Exception: pass
+
+
+def _op_manufacturing_import_step(params):
+    import json, datetime, os
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    document_id = params.get("document_id") or ""
+    step_path = params.get("step_path") or ""
+    workspace_str = params.get("workspace") or ""
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": "workspace error: %s" % exc}
+    step_resolved = os.path.normpath(step_path)
+    workspace_resolved = os.path.normpath(str(wks.root))
+    if not step_resolved.startswith(workspace_resolved + os.sep) and step_resolved != workspace_resolved:
+        return {"ok": False, "error": "step_path escapes workspace"}
+    if not os.path.exists(step_resolved) or os.path.getsize(step_resolved) == 0:
+        return {"ok": False, "error": "source step file missing or empty"}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired","reacquired"):
+        return {"ok": False, "error": ls.get("error","lock failed")}
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, normalized)
+        before = set(o.Name for o in doc.Objects)
+        try:
+            import Import as _Import
+            _Import.insert(step_resolved, doc.Name)
+            doc.recompute()
+        except Exception as exc:
+            return {"ok": False, "error": "import failed: %s" % exc}
+        new_objs = [o for o in doc.Objects if o.Name not in before]
+        if len(new_objs) == 0:
+            return {"ok": False, "error": "empty import"}
+        solids = []
+        total_volume = 0.0
+        bbox = None
+        for o in new_objs:
+            sh = getattr(o, "Shape", None)
+            if sh is not None:
+                if hasattr(sh, "isValid") and not sh.isValid():
+                    for o2 in new_objs:
+                        try: doc.removeObject(o2.Name)
+                        except Exception: pass
+                    doc.recompute()
+                    return {"ok": False, "error": "invalid shape"}
+                if hasattr(sh, "Solids"):
+                    solids.extend(sh.Solids)
+                try: total_volume += float(sh.Volume)
+                except Exception: pass
+                try:
+                    bb = sh.BoundBox
+                    bbox = {"xmin": bb.XMin, "xmax": bb.XMax, "ymin": bb.YMin, "ymax": bb.YMax, "zmin": bb.ZMin, "zmax": bb.ZMax}
+                except Exception: pass
+        if all(getattr(o, "Shape", None) is None for o in new_objs):
+            for o2 in new_objs:
+                try: doc.removeObject(o2.Name)
+                except Exception: pass
+            doc.recompute()
+            return {"ok": False, "error": "empty import"}
+        meta = ws_mod.read_meta(wks.meta_path(normalized))
+        new_rev = (meta.get("revision") or 0) + 1
+        meta["revision"] = new_rev
+        ws_mod.write_meta(wks.meta_path(normalized), meta)
+        doc.saveAs(str(wks.document_path(normalized)))
+        manifest_path = step_resolved + ".manufacturing_import.json"
+        manifest = {
+            "adapter": "manufacturing",
+            "contract_version": "1.0.0",
+            "operation": "import_step",
+            "format": "step",
+            "source_path": step_resolved,
+            "target_document_id": normalized,
+            "imported_object_names": [o.Name for o in new_objs],
+            "imported_object_types": [getattr(o, "TypeId", None) for o in new_objs],
+            "imported_at": datetime.datetime.utcnow().isoformat() + "Z",
+            "file_size_bytes": os.path.getsize(step_resolved),
+            "units": None,
+            "geometry_validation": {"solid_count": len(solids), "total_volume": total_volume, "bounding_box": bbox},
+        }
+        with open(manifest_path, "w") as f:
+            import json as _json
+            _json.dump(manifest, f)
+        return {"ok": True, "result": {"document_id": normalized, "imported_count": len(new_objs), "imported_object_names": [o.Name for o in new_objs], "solid_count": len(solids), "file_size_bytes": os.path.getsize(step_resolved), "manifest_path": manifest_path, "revision": new_rev}}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
     finally:
         try: ws_mod.release_lock(lock_path, pid)
         except Exception: pass
@@ -14437,7 +14533,7 @@ def _op_partdesign_thickness(params: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# M16 — Topology References and Shape Robustness
+# M16 â€” Topology References and Shape Robustness
 # ---------------------------------------------------------------------------
 
 def _op_shape_diagnostics(params: dict[str, Any]) -> dict[str, Any]:
@@ -14446,7 +14542,7 @@ def _op_shape_diagnostics(params: dict[str, Any]) -> dict[str, Any]:
     Read-only: never mutates the document.  Guards against OCCError from
     isValid() on null shapes and returns structured per-solid information.
 
-    M16.1 — Shape Diagnostics.
+    M16.1 â€” Shape Diagnostics.
     """
     from freecad_mcp.freecad_bridge import workspace as ws_mod
 
@@ -14502,13 +14598,13 @@ def _op_shape_diagnostics(params: dict[str, Any]) -> dict[str, Any]:
                 },
             }
 
-        # isNull first — isValid() raises OCCError on null shapes.
+        # isNull first â€” isValid() raises OCCError on null shapes.
         try:
             is_null = bool(shape.isNull())
         except Exception:
             is_null = None
 
-        # isValid guarded — raises OCCError on null shapes.
+        # isValid guarded â€” raises OCCError on null shapes.
         is_valid = None
         if not is_null:
             try:
@@ -14604,7 +14700,7 @@ def _op_topology_inspection(params: dict[str, Any]) -> dict[str, Any]:
     controlled indexed or named subelement inspection.  Never silently
     accepts out-of-range references.
 
-    M16.2 — Topology Inspection.
+    M16.2 â€” Topology Inspection.
     """
     from freecad_mcp.freecad_bridge import workspace as ws_mod
 
@@ -14774,7 +14870,7 @@ def _op_reference_validation(params: dict[str, Any]) -> dict[str, Any]:
     change meaning after topology modifications.  Does not claim
     persistent identity or stable references.
 
-    M16.3 — Reference Validation.
+    M16.3 â€” Reference Validation.
     """
     from freecad_mcp.freecad_bridge import workspace as ws_mod
 
@@ -14872,7 +14968,7 @@ def _op_reference_validation(params: dict[str, Any]) -> dict[str, Any]:
                     except Exception:
                         metadata["is_valid"] = None
         except AttributeError:
-            # Not a named attribute — try as an integer index.
+            # Not a named attribute â€” try as an integer index.
             pass
 
         if not exists:
@@ -14972,7 +15068,7 @@ def _op_remove_splitter(params: dict[str, Any]) -> dict[str, Any]:
     silently replace or mutate the original document object.  Reports
     before/after validity and topology counts.
 
-    M16.4 — Explicit Refinement.
+    M16.4 â€” Explicit Refinement.
     """
     from freecad_mcp.freecad_bridge import workspace as ws_mod
 
@@ -15204,7 +15300,7 @@ def _safe_vector(value: Any) -> dict[str, float] | None:
 
 
 # ---------------------------------------------------------------------------
-# M17 — Native Assembly handlers (FreeCAD 1.1.4 verified APIs only)
+# M17 â€” Native Assembly handlers (FreeCAD 1.1.4 verified APIs only)
 # ---------------------------------------------------------------------------
 
 
@@ -15390,7 +15486,7 @@ def _assembly_joint_summary(joint_group: Any) -> dict[str, list[dict[str, Any]]]
 def _op_assembly_create(params: dict[str, Any]) -> dict[str, Any]:
     """Create a native Assembly::AssemblyObject with a JointGroup.
 
-    M17 — verified APIs: ``doc.addObject("Assembly::AssemblyObject", ...)``,
+    M17 â€” verified APIs: ``doc.addObject("Assembly::AssemblyObject", ...)``,
     ``assembly.Type = "Assembly"`` (required for the native solver) and
     ``assembly.newObject("Assembly::JointGroup", ...)``.
     """
@@ -15494,7 +15590,7 @@ def _op_assembly_create(params: dict[str, Any]) -> dict[str, Any]:
 def _op_assembly_add_component(params: dict[str, Any]) -> dict[str, Any]:
     """Add an existing document object into an assembly via ``App::Link``.
 
-    M17 — verified APIs: ``assembly.newObject("App::Link", ...)`` and
+    M17 â€” verified APIs: ``assembly.newObject("App::Link", ...)`` and
     ``link.LinkedObject = target``.  The original (linked) object is never
     modified; its volume is reported before and after recompute as evidence.
     """
@@ -15651,7 +15747,7 @@ def _op_assembly_add_component(params: dict[str, Any]) -> dict[str, Any]:
 def _op_assembly_create_joint(params: dict[str, Any]) -> dict[str, Any]:
     """Create a Fixed or Revolute joint between two assembly components.
 
-    M17 — verified APIs: ``App::FeaturePython`` object inside the assembly's
+    M17 â€” verified APIs: ``App::FeaturePython`` object inside the assembly's
     JointGroup, ``JointObject.Joint(joint, type_index)``, and
     ``joint.Proxy.setJointConnectors(joint, refs)`` with
     ``[component, [subelement, ...]]`` pairs.
@@ -15839,7 +15935,7 @@ def _op_assembly_create_joint(params: dict[str, Any]) -> dict[str, Any]:
 def _op_assembly_ground_component(params: dict[str, Any]) -> dict[str, Any]:
     """Ground an assembly component with a native GroundedJoint.
 
-    M17 — verified APIs: ``App::FeaturePython`` inside the JointGroup plus
+    M17 â€” verified APIs: ``App::FeaturePython`` inside the JointGroup plus
     ``JointObject.GroundedJoint(joint, component)``.  GroundedJoint is a
     distinct proxy (``ObjectToGround`` property, no JointType/Reference1/2) and
     is never modeled as a regular Joint.
@@ -15962,7 +16058,7 @@ def _op_assembly_ground_component(params: dict[str, Any]) -> dict[str, Any]:
 def _op_assembly_solve(params: dict[str, Any]) -> dict[str, Any]:
     """Run the native assembly solver and report per-component state.
 
-    M17 — verified API: ``assembly.solve()`` returns ``0`` on success.  The
+    M17 â€” verified API: ``assembly.solve()`` returns ``0`` on success.  The
     document is recomputed afterwards so reported placements reflect the solve.
     Read-only on the artifact besides that recompute: the document is not saved,
     so a failed solve never persists.
@@ -16052,7 +16148,7 @@ def _op_assembly_solve(params: dict[str, Any]) -> dict[str, Any]:
 def _op_assembly_inspect(params: dict[str, Any]) -> dict[str, Any]:
     """Inspect a native assembly's hierarchy (read-only).
 
-    M17 — reports components (App::Link and direct children), regular joints
+    M17 â€” reports components (App::Link and direct children), regular joints
     (JointType + Reference1/Reference2) and grounded joints (ObjectToGround)
     from the assembly's JointGroup, plus per-component connectivity.
     """
@@ -16136,7 +16232,7 @@ def _op_assembly_inspect(params: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# M20 — Read-only CAD state collection (Taiga-oriented)
+# M20 â€” Read-only CAD state collection (Taiga-oriented)
 # ---------------------------------------------------------------------------
 
 #: Sketcher constraint types the Taiga schema recognises.  Anything else is
@@ -18162,6 +18258,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_VALIDATE: _op_validate,
     OP_SAVE_DOCUMENT: _op_save_document,
     OP_EXPORT_STEP: _op_export_step,
+    OP_MANUFACTURING_IMPORT_STEP: _op_manufacturing_import_step,
     OP_MANUFACTURING_EXPORT_STEP: _op_manufacturing_export_step,
     OP_TANK: _op_tank,
     OP_TUBULAR_COIL: _op_tubular_coil,
