@@ -10270,3 +10270,61 @@ def test_real_freecad_assembly_interface_validation_integration(tmp_path):
     bridge.run("save_document", {"document_id": "doc", "workspace": workspace})
     bridge2 = FreeCadBridge.from_settings(_settings())
     assert bridge2.run("freecad_inspect_document", {"document_id": "doc", "workspace": workspace}) is not None
+
+
+@requires_freecad
+def test_real_freecad_assembly_nested_subassembly(tmp_path):
+    """Verify an assembly can be added as a member of another assembly
+    (nested subassembly) and that the relationship persists after save/reopen."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B1", "length": 5, "width": 5, "height": 5})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B2", "length": 5, "width": 5, "height": 5})
+
+    # Child assembly with two components
+    bridge.run("assembly_create", {"document_id": "doc", "workspace": workspace, "assembly_name": "ChildAsm"})
+    bridge.run("assembly_add_component", {"document_id": "doc", "workspace": workspace, "assembly_name": "ChildAsm", "object_name": "B1", "component_name": "CompB1"})
+    bridge.run("assembly_add_component", {"document_id": "doc", "workspace": workspace, "assembly_name": "ChildAsm", "object_name": "B2", "component_name": "CompB2"})
+
+    # Parent assembly containing the child assembly
+    bridge.run("assembly_create", {"document_id": "doc", "workspace": workspace, "assembly_name": "ParentAsm"})
+    r = bridge.run("assembly_add_component", {"document_id": "doc", "workspace": workspace, "assembly_name": "ParentAsm", "object_name": "ChildAsm", "component_name": "CompChildAsm"})
+    assert r.get("type") == "App::Link"
+    assert r.get("object_name") == "ChildAsm"
+
+    # Inspect parent: child assembly is a member
+    insp_parent = bridge.run("assembly_inspect", {"document_id": "doc", "workspace": workspace, "assembly_name": "ParentAsm"})
+    result = insp_parent.get("result", insp_parent)
+    assert result.get("component_count") == 1
+    comp = result.get("components", [])[0]
+    assert comp.get("name") == "CompChildAsm"
+    assert comp.get("type") == "App::Link"
+    assert comp.get("linked_object") == "ChildAsm"
+
+    # Inspect child: original members preserved
+    insp_child = bridge.run("assembly_inspect", {"document_id": "doc", "workspace": workspace, "assembly_name": "ChildAsm"})
+    result = insp_child.get("result", insp_child)
+    assert result.get("component_count") == 2
+    linked = {c.get("linked_object") for c in result.get("components", [])}
+    assert linked == {"B1", "B2"}
+
+    # Save and reopen
+    bridge.run("save_document", {"document_id": "doc", "workspace": workspace})
+    vr = bridge.run("validate_reopen", {"document_id": "doc", "workspace": workspace})
+    assert vr.get("result", vr).get("all_passed") is True
+
+    # Verify nested relationship persists after reopen via new bridge
+    bridge2 = FreeCadBridge.from_settings(_settings())
+    insp_parent2 = bridge2.run("assembly_inspect", {"document_id": "doc", "workspace": workspace, "assembly_name": "ParentAsm"})
+    result = insp_parent2.get("result", insp_parent2)
+    assert result.get("component_count") == 1
+    comp = result.get("components", [])[0]
+    assert comp.get("linked_object") == "ChildAsm"
+
+    insp_child2 = bridge2.run("assembly_inspect", {"document_id": "doc", "workspace": workspace, "assembly_name": "ChildAsm"})
+    result = insp_child2.get("result", insp_child2)
+    assert result.get("component_count") == 2
+    linked = {c.get("linked_object") for c in result.get("components", [])}
+    assert linked == {"B1", "B2"}
