@@ -10180,3 +10180,28 @@ def test_real_freecad_standard_part_instantiate(tmp_path):
     assert entry_after.get("template_id") == "std_tpl"
     assert entry_after.get("source_document_id") == "src"
     assert entry_after.get("source_object_name") == "BoxT"
+
+
+@requires_freecad
+def test_real_freecad_assembly_composition_foundation(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B1", "length": 5, "width": 5, "height": 5})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B2", "length": 5, "width": 5, "height": 5})
+    asm = bridge.run("assembly_create", {"document_id": "doc", "assembly_name": "ASM", "workspace": workspace})
+    asm_name = asm.get("assembly_name", "ASM")
+    bridge.run("assembly_add_component", {"document_id": "doc", "assembly_name": asm_name, "object_name": "B1", "workspace": workspace})
+    bridge.run("assembly_add_component", {"document_id": "doc", "assembly_name": asm_name, "object_name": "B2", "workspace": workspace})
+    # invalid missing
+    try:
+        bridge.run("assembly_add_component", {"document_id": "doc", "assembly_name": asm_name, "object_name": "NOPE", "workspace": workspace})
+        failed=False
+    except Exception:
+        failed=True
+    assert failed
+    # persistence
+    bridge.run("save_document", {"document_id": "doc", "workspace": workspace})
+    bridge2 = FreeCadBridge.from_settings(_settings())
+    insp = bridge2.run("freecad_inspect_document", {"document_id": "doc", "workspace": workspace})
+    assert insp is not None
