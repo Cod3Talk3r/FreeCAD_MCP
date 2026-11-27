@@ -9688,3 +9688,54 @@ def test_real_freecad_design_table_apply_persistence(tmp_path):
 
     # Unrelated instance InstC unchanged after reopen
     assert abs(_inst_info("InstC").get("Length") - 3.0) < 0.001
+
+
+@requires_freecad
+def test_real_freecad_component_material_metadata(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "length": 10, "width": 10, "height": 10})
+    # create an instance from the template
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "mm_tpl"})
+    bridge.run("create_document", {"document_id": "tgt", "workspace": workspace})
+    bridge.run("component_instantiate", {"template_id": "mm_tpl", "target_document_id": "tgt", "workspace": workspace, "instance_name": "Inst1"})
+    # inspect source template and instance BEFORE material metadata registration
+    src_before = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"})
+    inst_before = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "Inst1"})
+    assert "info" in src_before and "info" in inst_before
+    src_info_before = src_before["info"]
+    inst_info_before = inst_before["info"]
+    # register and retrieve material metadata
+    mm = {"name": "Steel", "density": 7.85}
+    r = bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "mm_tpl2", "material_metadata": mm})
+    assert r.get("material_metadata") == mm
+    lk = bridge.run("component_library_lookup", {"workspace": workspace, "template_id": "mm_tpl2"})
+    assert lk.get("material_metadata") == mm
+    # inspect source template and instance AFTER material metadata registration
+    src_after = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"})
+    inst_after = bridge.run("inspect_object", {"document_id": "tgt", "workspace": workspace, "object_name": "Inst1"})
+    assert "info" in src_after and "info" in inst_after
+    src_info_after = src_after["info"]
+    inst_info_after = inst_after["info"]
+    # verify immutability: relevant properties and geometry unchanged
+    for key in ("Length", "Width", "Height", "volume", "shape_type", "shape_valid", "bounding_box"):
+        if key in src_info_before:
+            assert src_info_after.get(key) == src_info_before.get(key), f"source {key} changed"
+        if key in inst_info_before:
+            assert inst_info_after.get(key) == inst_info_before.get(key), f"instance {key} changed"
+    # persistence
+    bridge2 = FreeCadBridge.from_settings(_settings())
+    lk2 = bridge2.run("component_library_lookup", {"workspace": workspace, "template_id": "mm_tpl2"})
+    assert lk2.get("material_metadata") == mm
+    # invalid metadata
+    try:
+        bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "mm_tpl3", "material_metadata": "bad"})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
+    # backward compat: no material_metadata
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "mm_tpl4"})
+    lk3 = bridge.run("component_library_lookup", {"workspace": workspace, "template_id": "mm_tpl4"})
+    assert lk3.get("material_metadata") is None

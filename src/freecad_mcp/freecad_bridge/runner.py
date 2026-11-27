@@ -17443,6 +17443,9 @@ def _op_component_library_register(params):
     object_name = params.get("object_name") or ""
     template_id = params.get("template_id") or ""
     template_name = params.get("template_name") or object_name
+    material_metadata = params.get("material_metadata", None)
+    if material_metadata is not None and not isinstance(material_metadata, dict):
+        return {"ok": False, "error": "material_metadata must be an object."}
     workspace_str = params.get("workspace") or ""
     if not template_id.strip():
         return {"ok": False, "error": "template_id must not be empty."}
@@ -17475,6 +17478,7 @@ def _op_component_library_register(params):
             "source_object_name": obj.Name,
             "schema_version": 1,
             "registered_at": _dt_cl.datetime.utcnow().isoformat() + "Z",
+            "material_metadata": material_metadata,
         }
         data.setdefault("entries", []).append(entry)
         _cl_save(wks, data)
