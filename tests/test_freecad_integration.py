@@ -9922,3 +9922,79 @@ def test_real_freecad_interface_integration(tmp_path):
     except Exception:
         failed = True
     assert failed
+
+
+@requires_freecad
+def test_real_freecad_standard_part_identity(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "length": 10, "width": 10, "height": 10})
+
+    # Capture source-object state before any library registration (immutability baseline)
+    box_before = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"}).get("info", {})
+
+    meta = {"standard_id": "ISO 4014", "part_number": "M6x20", "units": "mm", "license": "public"}
+    r = bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "std_tpl", **meta})
+    assert r.get("standard_id") == "ISO 4014"
+
+    # Lookup completeness: all four standard-part fields alongside provenance
+    lk = bridge.run("component_library_lookup", {"workspace": workspace, "template_id": "std_tpl"})
+    assert lk.get("standard_id") == "ISO 4014"
+    assert lk.get("part_number") == "M6x20"
+    assert lk.get("units") == "mm"
+    assert lk.get("license") == "public"
+    assert lk.get("template_id") == "std_tpl"
+    assert lk.get("source_document_id") is not None
+    assert lk.get("source_object_name") == "BoxT"
+    assert lk.get("schema_version") == 1
+    assert lk.get("registered_at") is not None
+
+    # persistence: all four fields survive new bridge/server instance
+    bridge2 = FreeCadBridge.from_settings(_settings())
+    lk2 = bridge2.run("component_library_lookup", {"workspace": workspace, "template_id": "std_tpl"})
+    assert lk2.get("standard_id") == "ISO 4014"
+    assert lk2.get("part_number") == "M6x20"
+    assert lk2.get("units") == "mm"
+    assert lk2.get("license") == "public"
+
+    # invalid standard_id
+    try:
+        bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "std_tpl2", "standard_id": "   "})
+        failed=False
+    except Exception:
+        failed=True
+    assert failed
+
+    # duplicate
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT2", "length": 10, "width": 10, "height": 10})
+    try:
+        bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT2", "template_id": "std_tpl3", "standard_id": "ISO 4014", "part_number": "M6x20"})
+        failed=False
+    except Exception:
+        failed=True
+    assert failed
+
+    # generic compat: all four fields return None for entries without standard-part metadata
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT2", "template_id": "gen_tpl"})
+    lk3 = bridge.run("component_library_lookup", {"workspace": workspace, "template_id": "gen_tpl"})
+    assert lk3.get("standard_id") is None
+    assert lk3.get("part_number") is None
+    assert lk3.get("units") is None
+    assert lk3.get("license") is None
+
+    # source immutability: BoxT geometry/properties/provenance unchanged after registration/lookup
+    box_after = bridge.run("inspect_object", {"document_id": "src", "workspace": workspace, "object_name": "BoxT"}).get("info", {})
+    assert box_before.get("Length") == box_after.get("Length") == 10.0
+    assert box_before.get("Width") == box_after.get("Width") == 10.0
+    assert box_before.get("Height") == box_after.get("Height") == 10.0
+    assert abs(box_before.get("volume") - box_after.get("volume")) < 0.001
+    assert box_before.get("shape_valid") == box_after.get("shape_valid")
+    # provenance fields: object identity, placement, orientation, bounds, dependencies
+    for key in (
+        "name", "type", "label", "shape_type",
+        "placement_x", "placement_y", "placement_z",
+        "rotation_quaternion", "rotation_axis", "rotation_angle_deg",
+        "bounding_box", "depends_on", "depended_on_by",
+    ):
+        assert box_before.get(key) == box_after.get(key), f"provenance field {key} changed"

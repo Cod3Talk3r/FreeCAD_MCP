@@ -17451,6 +17451,13 @@ def _op_component_library_register(params):
     if interface_contracts is not None:
         if not isinstance(interface_contracts, list) or not all(isinstance(x, dict) for x in interface_contracts):
             return {"ok": False, "error": "interface_contracts must be a list of objects."}
+    standard_id = params.get("standard_id", None)
+    part_number = params.get("part_number", None)
+    units = params.get("units", None)
+    license_val = params.get("license", None)
+    if standard_id is not None:
+        if not isinstance(standard_id, str) or not standard_id.strip():
+            return {"ok": False, "error": "standard_id must not be empty."}
     workspace_str = params.get("workspace") or ""
     if not template_id.strip():
         return {"ok": False, "error": "template_id must not be empty."}
@@ -17476,6 +17483,8 @@ def _op_component_library_register(params):
         data = _cl_load(wks)
         if any(e.get("template_id") == template_id for e in data.get("entries", [])):
             return {"ok": False, "error": f"duplicate template_id '{template_id}'"}
+        if standard_id is not None and any(e.get("standard_id") == standard_id and e.get("part_number") == part_number for e in data.get("entries", [])):
+            return {"ok": False, "error": "duplicate standard_id and part_number combination"}
         entry = {
             "template_id": template_id,
             "template_name": template_name,
@@ -17485,6 +17494,10 @@ def _op_component_library_register(params):
             "registered_at": _dt_cl.datetime.utcnow().isoformat() + "Z",
             "material_metadata": material_metadata,
             "interface_contracts": interface_contracts,
+            "standard_id": standard_id,
+            "part_number": part_number,
+            "units": units,
+            "license": license_val,
         }
         data.setdefault("entries", []).append(entry)
         _cl_save(wks, data)
