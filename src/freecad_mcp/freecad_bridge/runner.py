@@ -136,6 +136,7 @@ OP_COMPONENT_LIBRARY_LIST = "component_library_list"
 OP_COMPONENT_LIBRARY_LOOKUP = "component_library_lookup"
 OP_COMPONENT_INSTANTIATE = "component_instantiate"
 OP_COMPONENT_CONFIGURE = "component_configure"
+OP_STANDARD_PART_LOOKUP = "standard_part_lookup"
 OP_COMPONENT_INTERFACE_VALIDATE = "component_interface_validate"
 OP_DESIGN_TABLE_CREATE = "design_table_create"
 OP_DESIGN_TABLE_INSPECT = "design_table_inspect"
@@ -17694,6 +17695,27 @@ def _op_component_interface_validate(params):
                 mismatches.append({"field": "parameters.%s" % k, "expected": p1.get(k), "actual": p2.get(k)})
     compatible = len(mismatches) == 0
     return {"ok": True, "result": {"compatible": compatible, "mismatches": mismatches, "interface_1": c1, "interface_2": c2}}
+def _op_standard_part_lookup(params):
+    standard_id = params.get("standard_id")
+    part_number = params.get("part_number", None)
+    workspace_str = params.get("workspace") or ""
+    import os
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    if not standard_id or not str(standard_id).strip():
+        return {"ok": False, "error": "standard_id must not be empty."}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": "workspace error: %s" % exc}
+    data = _cl_load(wks)
+    matches = []
+    for e in data.get("entries", []):
+        if e.get("standard_id") != standard_id:
+            continue
+        if part_number is not None and e.get("part_number") != part_number:
+            continue
+        matches.append(e)
+    return {"ok": True, "result": {"matches": matches, "count": len(matches)}}
 def _op_component_configure(params):
     from freecad_mcp.freecad_bridge import workspace as ws_mod
     import os
@@ -17978,6 +18000,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_COMPONENT_LIBRARY_LOOKUP: _op_component_library_lookup,
     OP_COMPONENT_INSTANTIATE: _op_component_instantiate,
     OP_COMPONENT_CONFIGURE: _op_component_configure,
+    OP_STANDARD_PART_LOOKUP: _op_standard_part_lookup,
     OP_COMPONENT_INTERFACE_VALIDATE: _op_component_interface_validate,
     OP_DESIGN_TABLE_CREATE: _op_design_table_create,
     OP_DESIGN_TABLE_INSPECT: _op_design_table_inspect,

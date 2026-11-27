@@ -7137,6 +7137,18 @@ def _register_tools(server: Any, settings: Settings) -> None:
         r = result.get("result", result)
         return ComponentInterfaceValidateResult(compatible=r.get("compatible", False), mismatches=r.get("mismatches", []), interface_1=r.get("interface_1"), interface_2=r.get("interface_2"))
 
+    # standard_part_lookup
+    @server.tool(name="standard_part_lookup", description="Lookup standard-part entries by standard ID and optional part number.", structured_output=True)
+    def standard_part_lookup_tool(params: StandardPartLookupParams) -> StandardPartLookupResult:
+        validate_direct_request("standard_part_lookup", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"standard_id": params.standard_id, "part_number": params.part_number, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "standard_part_lookup", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        return StandardPartLookupResult(matches=r.get("matches", []), count=r.get("count", 0))
+
     # component_instantiate
     @server.tool(name="component_instantiate", description="Instantiate a registered component template.", structured_output=True)
     def component_instantiate_tool(params: ComponentInstantiateParams) -> ComponentInstantiateResult:
@@ -7184,6 +7196,17 @@ class ComponentInterfaceValidateResult(BaseModel):
     mismatches: List[dict] = Field(default_factory=list)
     interface_1: Optional[dict] = None
     interface_2: Optional[dict] = None
+
+
+class StandardPartLookupParams(BaseModel):
+    standard_id: str = Field(description="Standard identifier to search.")
+    part_number: Optional[str] = Field(default=None, description="Optional part number.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class StandardPartLookupResult(BaseModel):
+    matches: List[dict] = Field(default_factory=list)
+    count: int = 0
 
 
 class ComponentConfigureResult(BaseModel):

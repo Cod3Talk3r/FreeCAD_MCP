@@ -9998,3 +9998,76 @@ def test_real_freecad_standard_part_identity(tmp_path):
         "bounding_box", "depends_on", "depended_on_by",
     ):
         assert box_before.get(key) == box_after.get(key), f"provenance field {key} changed"
+
+
+@requires_freecad
+def test_real_freecad_standard_part_lookup(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "length": 10, "width": 10, "height": 10})
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "std1", "standard_id": "ISO 4014", "part_number": "M6x20", "units": "mm", "license": "public"})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT2", "length": 10, "width": 10, "height": 10})
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT2", "template_id": "std2", "standard_id": "ISO 4014", "part_number": "M8x30", "units": "mm", "license": "public"})
+    # generic
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT3", "length": 10, "width": 10, "height": 10})
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT3", "template_id": "gen1"})
+    # exact
+    r = bridge.run("standard_part_lookup", {"standard_id": "ISO 4014", "part_number": "M6x20", "workspace": workspace})
+    assert r.get("count") == 1
+    matches = r.get("matches", [])
+    assert len(matches) == 1
+    m = matches[0]
+    # standard-part metadata
+    assert m.get("standard_id") == "ISO 4014"
+    assert m.get("part_number") == "M6x20"
+    assert m.get("units") == "mm"
+    assert m.get("license") == "public"
+    # template provenance fields
+    assert m.get("template_id") == "std1"
+    assert m.get("source_document_id") == "src"
+    assert m.get("source_object_name") == "BoxT"
+    assert m.get("schema_version") == 1
+    assert m.get("registered_at") is not None
+    # by standard
+    r2 = bridge.run("standard_part_lookup", {"standard_id": "ISO 4014", "workspace": workspace})
+    assert r2.get("count") == 2
+    matches2 = r2.get("matches", [])
+    assert len(matches2) == 2
+    for m2 in matches2:
+        assert m2.get("standard_id") == "ISO 4014"
+        assert m2.get("units") == "mm"
+        assert m2.get("license") == "public"
+        assert m2.get("template_id") in ("std1", "std2")
+        assert m2.get("source_document_id") == "src"
+        assert m2.get("source_object_name") in ("BoxT", "BoxT2")
+        assert m2.get("schema_version") == 1
+        assert m2.get("registered_at") is not None
+    # no match
+    r3 = bridge.run("standard_part_lookup", {"standard_id": "ISO 9999", "workspace": workspace})
+    assert r3.get("count") == 0
+    # invalid
+    try:
+        bridge.run("standard_part_lookup", {"standard_id": "   ", "workspace": workspace})
+        failed=False
+    except Exception:
+        failed=True
+    assert failed
+    # persistence
+    bridge2 = FreeCadBridge.from_settings(_settings())
+    r4 = bridge2.run("standard_part_lookup", {"standard_id": "ISO 4014", "workspace": workspace})
+    assert r4.get("count") == 2
+    # generic excluded (already count 2 not 3)
+    # verify generic component_library_lookup still works
+    lk_gen = bridge.run("component_library_lookup", {"workspace": workspace, "template_id": "gen1"})
+    assert lk_gen.get("template_id") == "gen1"
+    assert lk_gen.get("standard_id") is None
+    assert lk_gen.get("part_number") is None
+    assert lk_gen.get("units") is None
+    assert lk_gen.get("license") is None
+    # verify component_library_list still works and includes all entries
+    lst = bridge.run("component_library_list", {"workspace": workspace})
+    entries = lst.get("entries", [])
+    assert len(entries) == 3
+    tpl_ids = {e.get("template_id") for e in entries}
+    assert tpl_ids == {"std1", "std2", "gen1"}

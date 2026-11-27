@@ -953,6 +953,10 @@ def validate_direct_request(op: str, params: Any) -> None:
             for k in ("document_id_1", "object_name_1", "interface_name_1", "document_id_2", "object_name_2", "interface_name_2"):
                 if not str(params.get(k, "")).strip():
                     raise ValueError(f"{k} must not be empty.")
+        elif op == "standard_part_lookup":
+            if not str(params.get("standard_id", "")).strip():
+                raise ValueError("standard_id must not be empty.")
+            # part_number is optional
         elif op == "component_instantiate":
             if not params.get("template_id", "").strip():
                 raise ValueError("template_id must not be empty.")
