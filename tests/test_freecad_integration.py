@@ -9886,3 +9886,39 @@ def test_real_freecad_interface_validate(tmp_path):
     assert abs(b1_before.get("Width") - b1_after.get("Width")) < 0.001
     assert abs(b1_before.get("Height") - b1_after.get("Height")) < 0.001
     assert abs(b1_before.get("volume") - b1_after.get("volume")) < 0.001
+
+
+@requires_freecad
+def test_real_freecad_interface_integration(tmp_path):
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_document", {"document_id": "tgt", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "length": 10, "width": 10, "height": 10})
+    contracts = [{"name": "m", "type": "mount", "parameters": {"d": 6}}]
+    bridge.run("component_library_register", {"document_id": "src", "workspace": workspace, "object_name": "BoxT", "template_id": "ic_tpl", "interface_contracts": contracts})
+    bridge.run("component_instantiate", {"template_id": "ic_tpl", "target_document_id": "tgt", "instance_name": "I1", "workspace": workspace})
+    bridge.run("component_instantiate", {"template_id": "ic_tpl", "target_document_id": "tgt", "instance_name": "I2", "workspace": workspace})
+    # contract availability
+    v = bridge.run("component_interface_validate", {"document_id_1": "tgt", "object_name_1": "I1", "interface_name_1": "m", "document_id_2": "tgt", "object_name_2": "I2", "interface_name_2": "m", "workspace": workspace})
+    rr = v.get("result", v)
+    assert rr["compatible"] is True
+    # configure one instance, contracts retained
+    bridge.run("component_configure", {"document_id": "tgt", "object_name": "I1", "updates": [{"property": "Length", "value": 20}], "workspace": workspace})
+    v2 = bridge.run("component_interface_validate", {"document_id_1": "tgt", "object_name_1": "I1", "interface_name_1": "m", "document_id_2": "tgt", "object_name_2": "I2", "interface_name_2": "m", "workspace": workspace})
+    rr2 = v2.get("result", v2)
+    assert rr2["compatible"] is True
+    # save/reopen
+    bridge.run("save_document", {"document_id": "tgt", "workspace": workspace})
+    bridge2 = FreeCadBridge.from_settings(_settings())
+    v3 = bridge2.run("component_interface_validate", {"document_id_1": "tgt", "object_name_1": "I1", "interface_name_1": "m", "document_id_2": "tgt", "object_name_2": "I2", "interface_name_2": "m", "workspace": workspace})
+    rr3 = v3.get("result", v3)
+    assert rr3["compatible"] is True
+    # invalid provenance
+    bridge.run("create_box", {"document_id": "tgt", "workspace": workspace, "object_name": "NoProv", "length": 1, "width": 1, "height": 1})
+    try:
+        bridge.run("component_interface_validate", {"document_id_1": "tgt", "object_name_1": "NoProv", "interface_name_1": "m", "document_id_2": "tgt", "object_name_2": "I2", "interface_name_2": "m", "workspace": workspace})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
