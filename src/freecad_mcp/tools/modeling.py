@@ -7162,6 +7162,32 @@ def _register_tools(server: Any, settings: Settings) -> None:
             bounding_box_match=r.get("bounding_box_match"),
         )
 
+    # manufacturing_import_stl
+    @server.tool(name="manufacturing_import_stl", description="Import STL into a document as a mesh with provenance manifest.", structured_output=True)
+    def manufacturing_import_stl_tool(params: ManufacturingImportStlParams) -> ManufacturingImportStlResult:
+        validate_direct_request("manufacturing_import_stl", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"document_id": params.document_id, "stl_path": params.stl_path, "import_name": params.import_name, "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "manufacturing_import_stl", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        return ManufacturingImportStlResult(
+            document_id=r.get("document_id", params.document_id),
+            imported_count=r.get("imported_count", 0),
+            imported_object_names=r.get("imported_object_names", []),
+            imported_object_types=r.get("imported_object_types", []),
+            mesh_point_count=r.get("mesh_point_count", 0),
+            mesh_face_count=r.get("mesh_face_count", 0),
+            mesh_valid=r.get("mesh_valid", False),
+            bounding_box=r.get("bounding_box"),
+            volume=r.get("volume"),
+            volume_reliable=r.get("volume_reliable", False),
+            file_size_bytes=r.get("file_size_bytes", 0),
+            manifest_path=r.get("manifest_path", ""),
+            revision=r.get("revision"),
+        )
+
     # manufacturing_import_step
     @server.tool(name="manufacturing_import_step", description="Import STEP into a document.", structured_output=True)
     def manufacturing_import_step_tool(params: ManufacturingImportStepParams) -> ManufacturingImportStepResult:
@@ -7312,6 +7338,29 @@ class ManufacturingExportStlResult(BaseModel):
     mesh_face_count: Optional[int] = Field(default=None, description="Number of mesh faces in the exported STL.")
     mesh_valid: Optional[bool] = Field(default=None, description="Whether the exported mesh is valid.")
     bounding_box_match: Optional[bool] = Field(default=None, description="Whether the mesh bounding box matches the source within tessellation tolerance.")
+
+
+class ManufacturingImportStlParams(BaseModel):
+    document_id: str = Field(description="Target document.")
+    stl_path: str = Field(description="Source STL path.")
+    import_name: Optional[str] = Field(default=None, description="Optional imported object name.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class ManufacturingImportStlResult(BaseModel):
+    document_id: str
+    imported_count: int
+    imported_object_names: List[str] = Field(default_factory=list)
+    imported_object_types: List[str] = Field(default_factory=list)
+    mesh_point_count: int
+    mesh_face_count: int
+    mesh_valid: bool
+    bounding_box: Optional[dict[str, Any]] = None
+    volume: Optional[float] = Field(default=None, description="Mesh volume when the mesh is closed and volume is reliable.")
+    volume_reliable: bool = Field(default=False, description="Whether the reported volume is reliable (closed mesh).")
+    file_size_bytes: int
+    manifest_path: str
+    revision: Optional[int] = None
 
 
 class StandardPartLookupParams(BaseModel):

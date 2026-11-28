@@ -48,6 +48,7 @@ OP_VALIDATE = "validate"
 OP_SAVE_DOCUMENT = "save_document"
 OP_EXPORT_STEP = "export_step"
 OP_MANUFACTURING_IMPORT_STEP = "manufacturing_import_step"
+OP_MANUFACTURING_IMPORT_STL = "manufacturing_import_stl"
 OP_MANUFACTURING_EXPORT_STEP = "manufacturing_export_step"
 OP_MANUFACTURING_EXPORT_STL = "manufacturing_export_stl"
 OP_TANK = "tank"
@@ -1546,6 +1547,138 @@ def _op_manufacturing_import_step(params):
             _json.dump(manifest, f)
         return {"ok": True, "result": {"document_id": normalized, "imported_count": len(new_objs), "imported_object_names": [o.Name for o in new_objs], "solid_count": len(solids), "file_size_bytes": os.path.getsize(step_resolved), "manifest_path": manifest_path, "revision": new_rev}}
     except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try: ws_mod.release_lock(lock_path, pid)
+        except Exception: pass
+
+
+def _op_manufacturing_import_stl(params):
+    import json, datetime, os
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    document_id = params.get("document_id") or ""
+    stl_path = params.get("stl_path") or ""
+    import_name = params.get("import_name") or ""
+    workspace_str = params.get("workspace") or ""
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": "workspace error: %s" % exc}
+    stl_resolved = os.path.normpath(stl_path)
+    workspace_resolved = os.path.normpath(str(wks.root))
+    if not stl_resolved.startswith(workspace_resolved + os.sep) and stl_resolved != workspace_resolved:
+        return {"ok": False, "error": "stl_path escapes workspace"}
+    if not os.path.exists(stl_resolved) or os.path.getsize(stl_resolved) == 0:
+        return {"ok": False, "error": "source stl file missing or empty"}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired", "reacquired"):
+        return {"ok": False, "error": ls.get("error", "lock failed")}
+    created_names = []
+    doc = None
+    try:
+        import FreeCAD as _FC
+        import Mesh as _Mesh
+        doc = _open_existing_document(_FC, wks, normalized)
+        before = set(o.Name for o in doc.Objects)
+        # Read and validate the mesh before mutating the document.
+        mesh = _Mesh.Mesh()
+        mesh.read(stl_resolved)
+        try:
+            total_points = int(mesh.CountPoints)
+        except Exception:
+            total_points = int(len(mesh.Points))
+        try:
+            total_faces = int(mesh.CountFacets)
+        except Exception:
+            total_faces = int(len(mesh.Facets))
+        if total_points == 0 or total_faces == 0:
+            return {"ok": False, "error": "imported mesh is empty"}
+        try:
+            bb = mesh.BoundBox
+            bbox = {"xmin": bb.XMin, "xmax": bb.XMax, "ymin": bb.YMin, "ymax": bb.YMax, "zmin": bb.ZMin, "zmax": bb.ZMax}
+        except Exception:
+            bbox = None
+        if bbox is None:
+            return {"ok": False, "error": "imported mesh has no bounding box"}
+        total_volume = 0.0
+        volume_reliable = False
+        try:
+            if bool(mesh.isSolid()):
+                total_volume = float(mesh.Volume)
+                volume_reliable = True
+        except Exception:
+            pass
+        name = import_name.strip() if import_name and import_name.strip() else ""
+        if not name:
+            name = os.path.splitext(os.path.basename(stl_resolved))[0] or "ImportedMesh"
+        obj = doc.addObject("Mesh::Feature", name)
+        obj.Mesh = mesh
+        created_names = [obj.Name]
+        doc.recompute()
+        new_objs = [o for o in doc.Objects if o.Name not in before]
+        if len(new_objs) == 0:
+            try:
+                doc.removeObject(obj.Name)
+            except Exception:
+                pass
+            doc.recompute()
+            return {"ok": False, "error": "empty import"}
+        mesh_valid = True
+        try:
+            if not bool(obj.Mesh.isValid()):
+                mesh_valid = False
+        except Exception:
+            mesh_valid = False
+        created_names = [o.Name for o in new_objs]
+        meta = ws_mod.read_meta(wks.meta_path(normalized))
+        new_rev = (meta.get("revision") or 0) + 1
+        meta["revision"] = new_rev
+        ws_mod.write_meta(wks.meta_path(normalized), meta)
+        doc.saveAs(str(wks.document_path(normalized)))
+        manifest_path = stl_resolved + ".manufacturing_import.json"
+        manifest = {
+            "adapter": "manufacturing",
+            "contract_version": "1.0.0",
+            "operation": "import_stl",
+            "format": "stl",
+            "source_path": stl_resolved,
+            "target_document_id": normalized,
+            "imported_object_names": [o.Name for o in new_objs],
+            "imported_object_types": [getattr(o, "TypeId", None) for o in new_objs],
+            "imported_at": datetime.datetime.utcnow().isoformat() + "Z",
+            "file_size_bytes": os.path.getsize(stl_resolved),
+            "units": None,
+            "geometry_validation": {
+                "mesh_point_count": total_points,
+                "mesh_face_count": total_faces,
+                "mesh_valid": mesh_valid,
+                "bounding_box": bbox,
+                "volume": total_volume if volume_reliable else None,
+                "volume_reliable": volume_reliable,
+            },
+        }
+        mf_tmp = manifest_path + ".tmp"
+        with open(mf_tmp, "w") as f:
+            json.dump(manifest, f)
+        os.replace(mf_tmp, manifest_path)
+        return {"ok": True, "result": {"document_id": normalized, "imported_count": len(new_objs), "imported_object_names": [o.Name for o in new_objs], "imported_object_types": [getattr(o, "TypeId", None) for o in new_objs], "mesh_point_count": total_points, "mesh_face_count": total_faces, "mesh_valid": mesh_valid, "bounding_box": bbox, "volume": total_volume if volume_reliable else None, "volume_reliable": volume_reliable, "file_size_bytes": os.path.getsize(stl_resolved), "manifest_path": manifest_path, "revision": new_rev}}
+    except Exception as exc:
+        if doc is not None:
+            for name in created_names:
+                try:
+                    doc.removeObject(name)
+                except Exception:
+                    pass
+            try:
+                doc.recompute()
+            except Exception:
+                pass
         return {"ok": False, "error": str(exc)}
     finally:
         try: ws_mod.release_lock(lock_path, pid)
@@ -18449,6 +18582,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_SAVE_DOCUMENT: _op_save_document,
     OP_EXPORT_STEP: _op_export_step,
     OP_MANUFACTURING_IMPORT_STEP: _op_manufacturing_import_step,
+    OP_MANUFACTURING_IMPORT_STL: _op_manufacturing_import_stl,
     OP_MANUFACTURING_EXPORT_STEP: _op_manufacturing_export_step,
     OP_MANUFACTURING_EXPORT_STL: _op_manufacturing_export_stl,
     OP_TANK: _op_tank,

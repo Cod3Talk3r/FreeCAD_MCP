@@ -959,6 +959,14 @@ def validate_direct_request(op: str, params: Any) -> None:
         stl_path = params.get("stl_path")
         if stl_path is not None and (not isinstance(stl_path, str) or not stl_path.strip()):
             raise ValueError("stl_path must be a non-empty string when provided.")
+    elif op == "manufacturing_import_stl":
+        if not str(params.get("document_id", "")).strip():
+            raise ValueError("document_id must not be empty.")
+        if not str(params.get("stl_path", "")).strip():
+            raise ValueError("stl_path must not be empty.")
+        import_name = params.get("import_name")
+        if import_name is not None and (not isinstance(import_name, str) or not import_name.strip()):
+            raise ValueError("import_name must be a non-empty string when provided.")
     elif op == "component_interface_validate":
         for k in ("document_id_1", "object_name_1", "interface_name_1", "document_id_2", "object_name_2", "interface_name_2"):
             if not str(params.get(k, "")).strip():
