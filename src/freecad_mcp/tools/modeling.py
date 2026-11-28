@@ -16,7 +16,7 @@ import math
 import sys
 import uuid
 from collections.abc import Mapping
-from typing import Any, Optional, cast
+from typing import Any, List, Optional, cast
 
 from mcp.types import CallToolResult, TextContent
 from pydantic import BaseModel, Field
@@ -7137,6 +7137,31 @@ def _register_tools(server: Any, settings: Settings) -> None:
         r = result.get("result", result)
         return ManufacturingExportStepResult(document_id=r.get("document_id", params.document_id), step_path=r.get("step_path", params.step_path or ""), exported_count=r.get("exported_count", 0), file_size_bytes=r.get("file_size_bytes", 0), format=r.get("format", "step"), manifest_path=r.get("manifest_path", ""), success=r.get("success", False))
 
+    # manufacturing_export_stl
+    @server.tool(name="manufacturing_export_stl", description="Export STL with provenance manifest.", structured_output=True)
+    def manufacturing_export_stl_tool(params: ManufacturingExportStlParams) -> ManufacturingExportStlResult:
+        validate_direct_request("manufacturing_export_stl", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {"document_id": params.document_id, "object_names": params.object_names, "stl_path": params.stl_path or "", "workspace": params.workspace or ""}
+        result = _run_bridge_op(bridge, "manufacturing_export_stl", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        mesh = r.get("mesh") or {}
+        return ManufacturingExportStlResult(
+            document_id=r.get("document_id", params.document_id),
+            stl_path=r.get("stl_path", params.stl_path or ""),
+            exported_count=r.get("exported_count", 0),
+            file_size_bytes=r.get("file_size_bytes", 0),
+            format=r.get("format", "stl"),
+            manifest_path=r.get("manifest_path", ""),
+            success=r.get("success", False),
+            mesh_point_count=mesh.get("point_count"),
+            mesh_face_count=mesh.get("face_count"),
+            mesh_valid=mesh.get("valid"),
+            bounding_box_match=r.get("bounding_box_match"),
+        )
+
     # manufacturing_import_step
     @server.tool(name="manufacturing_import_step", description="Import STEP into a document.", structured_output=True)
     def manufacturing_import_step_tool(params: ManufacturingImportStepParams) -> ManufacturingImportStepResult:
@@ -7266,6 +7291,27 @@ class ManufacturingExportStepResult(BaseModel):
     format: str
     manifest_path: str
     success: bool
+
+
+class ManufacturingExportStlParams(BaseModel):
+    document_id: str = Field(description="Document to export.")
+    object_names: List[str] = Field(description="Objects to export.")
+    stl_path: Optional[str] = Field(default=None, description="Optional output STL path.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class ManufacturingExportStlResult(BaseModel):
+    document_id: str
+    stl_path: str
+    exported_count: int
+    file_size_bytes: int
+    format: str
+    manifest_path: str
+    success: bool
+    mesh_point_count: Optional[int] = Field(default=None, description="Number of mesh points in the exported STL.")
+    mesh_face_count: Optional[int] = Field(default=None, description="Number of mesh faces in the exported STL.")
+    mesh_valid: Optional[bool] = Field(default=None, description="Whether the exported mesh is valid.")
+    bounding_box_match: Optional[bool] = Field(default=None, description="Whether the mesh bounding box matches the source within tessellation tolerance.")
 
 
 class StandardPartLookupParams(BaseModel):

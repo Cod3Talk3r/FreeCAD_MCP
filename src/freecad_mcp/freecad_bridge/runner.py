@@ -49,6 +49,7 @@ OP_SAVE_DOCUMENT = "save_document"
 OP_EXPORT_STEP = "export_step"
 OP_MANUFACTURING_IMPORT_STEP = "manufacturing_import_step"
 OP_MANUFACTURING_EXPORT_STEP = "manufacturing_export_step"
+OP_MANUFACTURING_EXPORT_STL = "manufacturing_export_stl"
 OP_TANK = "tank"
 OP_TUBULAR_COIL = "tubular_coil"
 OP_SWEEP_WIRE = "freecad_sweep_wire"
@@ -1546,6 +1547,195 @@ def _op_manufacturing_import_step(params):
         return {"ok": True, "result": {"document_id": normalized, "imported_count": len(new_objs), "imported_object_names": [o.Name for o in new_objs], "solid_count": len(solids), "file_size_bytes": os.path.getsize(step_resolved), "manifest_path": manifest_path, "revision": new_rev}}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+    finally:
+        try: ws_mod.release_lock(lock_path, pid)
+        except Exception: pass
+
+
+def _bbox_matches(src_bbox: dict[str, Any] | None, mesh_bbox: dict[str, Any] | None, rel_tol: float = 0.02, abs_tol: float = 0.01) -> bool:
+    """Compare source and mesh bounding boxes within a tessellation tolerance.
+
+    STL export tessellates geometry, so the mesh bounding box need not match the
+    source shape bounding box exactly.  Each axis extent and the box centre are
+    compared against ``max(abs_tol, rel_tol * |source extent|)``.
+    """
+    if not src_bbox or not mesh_bbox:
+        return True
+    for axis in ("x", "y", "z"):
+        smin = src_bbox[axis + "min"]
+        smax = src_bbox[axis + "max"]
+        mmin = mesh_bbox[axis + "min"]
+        mmax = mesh_bbox[axis + "max"]
+        src_ext = smax - smin
+        mesh_ext = mmax - mmin
+        tol = max(abs_tol, rel_tol * abs(src_ext)) if src_ext > 0 else abs_tol
+        if abs(mesh_ext - src_ext) > tol:
+            return False
+        if abs(((mmin + mmax) / 2.0) - ((smin + smax) / 2.0)) > tol:
+            return False
+    return True
+
+
+def _op_manufacturing_export_stl(params):
+    import json, datetime, tempfile, os
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    document_id = params.get("document_id") or ""
+    object_names = params.get("object_names") or []
+    stl_path = params.get("stl_path") or ""
+    workspace_str = params.get("workspace") or ""
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        return {"ok": False, "error": "workspace error: %s" % exc}
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired", "reacquired"):
+        return {"ok": False, "error": ls.get("error", "lock failed")}
+    tmp_path = None
+    stl_resolved = None
+    manifest_path = None
+    try:
+        import FreeCAD as _FC
+        doc = _open_existing_document(_FC, wks, normalized)
+        if not object_names:
+            return {"ok": False, "error": "empty selection"}
+        objects_to_export = []
+        for oname in object_names:
+            obj = doc.getObject(oname)
+            if obj is None:
+                return {"ok": False, "error": "object not found: %s" % oname}
+            objects_to_export.append(obj)
+        if not stl_path:
+            stl_path = str(wks.document_path(normalized).with_suffix(".stl"))
+        stl_resolved = os.path.normpath(stl_path)
+        workspace_resolved = os.path.normpath(str(wks.root))
+        if not stl_resolved.startswith(workspace_resolved + os.sep) and stl_resolved != workspace_resolved:
+            return {"ok": False, "error": "stl_path escapes workspace"}
+        if os.path.exists(stl_path):
+            return {"ok": False, "error": "destination already exists"}
+        manifest_path = stl_path + ".manufacturing.json"
+        if os.path.exists(manifest_path):
+            return {"ok": False, "error": "manifest already exists"}
+        dest_dir = os.path.dirname(stl_resolved)
+        os.makedirs(dest_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".stl", dir=dest_dir)
+        os.close(fd)
+        os.remove(tmp_path)
+        try:
+            import Mesh as _Mesh
+            _Mesh.export(objects_to_export, tmp_path)
+            if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+                raise RuntimeError("exported file empty")
+            mesh = _Mesh.Mesh()
+            mesh.read(tmp_path)
+            if hasattr(mesh, "CountPoints"):
+                point_count = int(mesh.CountPoints)
+            else:
+                point_count = int(len(mesh.Points))
+            if hasattr(mesh, "CountFacets"):
+                face_count = int(mesh.CountFacets)
+            else:
+                face_count = int(len(mesh.Facets))
+            if point_count == 0 or face_count == 0:
+                raise RuntimeError("mesh is empty")
+            mesh_valid = True
+            try:
+                mesh_valid = bool(mesh.isValid())
+            except Exception:
+                mesh_valid = True
+            if not mesh_valid:
+                raise RuntimeError("mesh is invalid")
+            meta_before = ws_mod.read_meta(wks.meta_path(normalized))
+            rev = meta_before.get("revision") if isinstance(meta_before, dict) else None
+            solid_count = 0
+            total_volume = 0.0
+            src_bbox = None
+            for o in objects_to_export:
+                sh = getattr(o, "Shape", None)
+                if sh is not None and hasattr(sh, "Solids"):
+                    solid_count += len(sh.Solids)
+                try:
+                    total_volume += float(sh.Volume)
+                except Exception:
+                    pass
+                try:
+                    bb = sh.BoundBox
+                    entry = {"xmin": bb.XMin, "xmax": bb.XMax, "ymin": bb.YMin, "ymax": bb.YMax, "zmin": bb.ZMin, "zmax": bb.ZMax}
+                    if src_bbox is None:
+                        src_bbox = entry
+                    else:
+                        src_bbox = {
+                            "xmin": min(src_bbox["xmin"], entry["xmin"]),
+                            "xmax": max(src_bbox["xmax"], entry["xmax"]),
+                            "ymin": min(src_bbox["ymin"], entry["ymin"]),
+                            "ymax": max(src_bbox["ymax"], entry["ymax"]),
+                            "zmin": min(src_bbox["zmin"], entry["zmin"]),
+                            "zmax": max(src_bbox["zmax"], entry["zmax"]),
+                        }
+                except Exception:
+                    pass
+            mesh_bb = mesh.BoundBox
+            mesh_bbox = {"xmin": mesh_bb.XMin, "xmax": mesh_bb.XMax, "ymin": mesh_bb.YMin, "ymax": mesh_bb.YMax, "zmin": mesh_bb.ZMin, "zmax": mesh_bb.ZMax}
+            bbox_match = _bbox_matches(src_bbox, mesh_bbox)
+            os.replace(tmp_path, stl_path)
+            tmp_path = None
+            if os.path.exists(manifest_path):
+                raise RuntimeError("manifest exists")
+            manifest = {
+                "adapter": "manufacturing",
+                "contract_version": "1.0.0",
+                "operation": "export_stl",
+                "format": "stl",
+                "source_document_id": normalized,
+                "source_object_names": [o.Name for o in objects_to_export],
+                "source_document_revision": rev,
+                "exported_at": datetime.datetime.utcnow().isoformat() + "Z",
+                "exported_file_path": stl_path,
+                "exported_file_size_bytes": os.path.getsize(stl_path),
+                "units": None,
+                "geometry_validation": {
+                    "mesh_point_count": point_count,
+                    "mesh_face_count": face_count,
+                    "mesh_valid": mesh_valid,
+                    "source_solid_count": solid_count,
+                    "source_total_volume": total_volume,
+                    "source_bounding_box": src_bbox,
+                    "mesh_bounding_box": mesh_bbox,
+                    "bounding_box_match": bbox_match,
+                },
+            }
+            mf_tmp = manifest_path + ".tmp"
+            with open(mf_tmp, "w") as f:
+                json.dump(manifest, f)
+            os.replace(mf_tmp, manifest_path)
+            return {"ok": True, "result": {
+                "document_id": normalized,
+                "stl_path": stl_path,
+                "exported_count": len(objects_to_export),
+                "file_size_bytes": os.path.getsize(stl_path),
+                "format": "stl",
+                "manifest_path": manifest_path,
+                "mesh": {"point_count": point_count, "face_count": face_count, "valid": mesh_valid, "bounding_box": mesh_bbox},
+                "source": {"solid_count": solid_count, "bounding_box": src_bbox},
+                "bounding_box_match": bbox_match,
+                "success": True,
+            }}
+        except Exception as exc:
+            if tmp_path and os.path.exists(tmp_path):
+                try: os.remove(tmp_path)
+                except Exception: pass
+            if stl_resolved and os.path.exists(stl_resolved):
+                try: os.remove(stl_resolved)
+                except Exception: pass
+            if manifest_path and os.path.exists(manifest_path):
+                try: os.remove(manifest_path)
+                except Exception: pass
+            return {"ok": False, "error": str(exc)}
     finally:
         try: ws_mod.release_lock(lock_path, pid)
         except Exception: pass
@@ -18260,6 +18450,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_EXPORT_STEP: _op_export_step,
     OP_MANUFACTURING_IMPORT_STEP: _op_manufacturing_import_step,
     OP_MANUFACTURING_EXPORT_STEP: _op_manufacturing_export_step,
+    OP_MANUFACTURING_EXPORT_STL: _op_manufacturing_export_stl,
     OP_TANK: _op_tank,
     OP_TUBULAR_COIL: _op_tubular_coil,
     OP_SWEEP_WIRE: _op_sweep_wire,

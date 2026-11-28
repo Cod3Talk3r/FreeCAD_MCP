@@ -911,90 +911,102 @@ def validate_direct_request(op: str, params: Any) -> None:
         elif op == "assembly_inspect":
             if not params.get("assembly_name", "").strip():
                 raise ValueError("assembly_name must not be empty.")
-        elif op in ("custom_property_add", "custom_property_get", "custom_property_set"):
-            if not params.get("document_id", "").strip():
-                raise ValueError("document_id must not be empty.")
-            if not params.get("object_name", "").strip():
-                raise ValueError("object_name must not be empty.")
-            if op in ("custom_property_add", "custom_property_set"):
-                if not params.get("property_name", "").strip():
-                    raise ValueError("property_name must not be empty.")
-            if op == "custom_property_add":
-                ptype = params.get("property_type", "")
-                supported = {"App::PropertyString","App::PropertyFloat","App::PropertyInteger","App::PropertyBool","App::PropertyLength","App::PropertyPressure"}
-                if ptype not in supported:
-                    raise ValueError("property_type '%s' is not supported." % ptype)
-        elif op == "design_table_apply":
-            if not params.get("document_id", "").strip():
-                raise ValueError("document_id must not be empty.")
-            if not params.get("object_name", "").strip():
-                raise ValueError("object_name must not be empty.")
-            if not params.get("table_id", "").strip():
-                raise ValueError("table_id must not be empty.")
-            if not params.get("config_name", "").strip():
-                raise ValueError("config_name must not be empty.")
-        elif op in ("design_table_create", "design_table_inspect", "design_table_lookup"):
-            if op == "design_table_create":
-                if not params.get("template_id", "").strip():
-                    raise ValueError("template_id must not be empty.")
-                if not params.get("table_id", "").strip():
-                    raise ValueError("table_id must not be empty.")
-            if op in ("design_table_inspect", "design_table_lookup"):
-                if not params.get("table_id", "").strip():
-                    raise ValueError("table_id must not be empty.")
-        elif op == "manufacturing_import_step":
-            if not str(params.get("document_id", "")).strip():
-                raise ValueError("document_id must not be empty.")
-            if not str(params.get("step_path", "")).strip():
-                raise ValueError("step_path must not be empty.")
-        elif op == "component_interface_validate":
-            for k in ("document_id_1", "object_name_1", "interface_name_1", "document_id_2", "object_name_2", "interface_name_2"):
-                if not str(params.get(k, "")).strip():
-                    raise ValueError(f"{k} must not be empty.")
-        elif op == "standard_part_instantiate":
-            if not str(params.get("standard_id", "")).strip():
-                raise ValueError("standard_id must not be empty.")
-            if not str(params.get("part_number", "")).strip():
-                raise ValueError("part_number must not be empty.")
-            if not str(params.get("target_document_id", "")).strip():
-                raise ValueError("target_document_id must not be empty.")
-        elif op == "component_instantiate":
+    elif op in ("custom_property_add", "custom_property_get", "custom_property_set"):
+        if not params.get("document_id", "").strip():
+            raise ValueError("document_id must not be empty.")
+        if not params.get("object_name", "").strip():
+            raise ValueError("object_name must not be empty.")
+        if op in ("custom_property_add", "custom_property_set"):
+            if not params.get("property_name", "").strip():
+                raise ValueError("property_name must not be empty.")
+        if op == "custom_property_add":
+            ptype = params.get("property_type", "")
+            supported = {"App::PropertyString","App::PropertyFloat","App::PropertyInteger","App::PropertyBool","App::PropertyLength","App::PropertyPressure"}
+            if ptype not in supported:
+                raise ValueError("property_type '%s' is not supported." % ptype)
+    elif op == "design_table_apply":
+        if not params.get("document_id", "").strip():
+            raise ValueError("document_id must not be empty.")
+        if not params.get("object_name", "").strip():
+            raise ValueError("object_name must not be empty.")
+        if not params.get("table_id", "").strip():
+            raise ValueError("table_id must not be empty.")
+        if not params.get("config_name", "").strip():
+            raise ValueError("config_name must not be empty.")
+    elif op in ("design_table_create", "design_table_inspect", "design_table_lookup"):
+        if op == "design_table_create":
             if not params.get("template_id", "").strip():
                 raise ValueError("template_id must not be empty.")
-            if not params.get("target_document_id", "").strip():
-                raise ValueError("target_document_id must not be empty.")
-        elif op in ("component_library_register", "component_library_list", "component_library_lookup"):
-            if op == "component_library_register":
-                if not params.get("document_id", "").strip():
-                    raise ValueError("document_id must not be empty.")
-                if not params.get("object_name", "").strip():
-                    raise ValueError("object_name must not be empty.")
-                if not params.get("template_id", "").strip():
-                    raise ValueError("template_id must not be empty.")
-            if op == "component_library_lookup":
-                if not params.get("template_id", "").strip():
-                    raise ValueError("template_id must not be empty.")
-        elif op in ("expression_set", "expression_inspect"):
+            if not params.get("table_id", "").strip():
+                raise ValueError("table_id must not be empty.")
+        if op in ("design_table_inspect", "design_table_lookup"):
+            if not params.get("table_id", "").strip():
+                raise ValueError("table_id must not be empty.")
+    elif op == "manufacturing_import_step":
+        if not str(params.get("document_id", "")).strip():
+            raise ValueError("document_id must not be empty.")
+        if not str(params.get("step_path", "")).strip():
+            raise ValueError("step_path must not be empty.")
+    elif op == "manufacturing_export_stl":
+        if not str(params.get("document_id", "")).strip():
+            raise ValueError("document_id must not be empty.")
+        object_names = params.get("object_names")
+        if not isinstance(object_names, list) or len(object_names) == 0:
+            raise ValueError("object_names must be a non-empty list of object names.")
+        for i, name in enumerate(object_names):
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"object_names[{i}] must be a non-empty string.")
+        stl_path = params.get("stl_path")
+        if stl_path is not None and (not isinstance(stl_path, str) or not stl_path.strip()):
+            raise ValueError("stl_path must be a non-empty string when provided.")
+    elif op == "component_interface_validate":
+        for k in ("document_id_1", "object_name_1", "interface_name_1", "document_id_2", "object_name_2", "interface_name_2"):
+            if not str(params.get(k, "")).strip():
+                raise ValueError(f"{k} must not be empty.")
+    elif op == "standard_part_instantiate":
+        if not str(params.get("standard_id", "")).strip():
+            raise ValueError("standard_id must not be empty.")
+        if not str(params.get("part_number", "")).strip():
+            raise ValueError("part_number must not be empty.")
+        if not str(params.get("target_document_id", "")).strip():
+            raise ValueError("target_document_id must not be empty.")
+    elif op == "component_instantiate":
+        if not params.get("template_id", "").strip():
+            raise ValueError("template_id must not be empty.")
+        if not params.get("target_document_id", "").strip():
+            raise ValueError("target_document_id must not be empty.")
+    elif op in ("component_library_register", "component_library_list", "component_library_lookup"):
+        if op == "component_library_register":
             if not params.get("document_id", "").strip():
                 raise ValueError("document_id must not be empty.")
             if not params.get("object_name", "").strip():
                 raise ValueError("object_name must not be empty.")
-            if op == "expression_set":
-                if not params.get("property_name", "").strip():
-                    raise ValueError("property_name must not be empty.")
-        elif op in ("spreadsheet_create", "spreadsheet_get_cell", "spreadsheet_set_cell"):
-            if not params.get("document_id", "").strip():
-                raise ValueError("document_id must not be empty.")
-            if op in ("spreadsheet_get_cell", "spreadsheet_set_cell"):
-                if not params.get("object_name", "").strip():
-                    raise ValueError("object_name must not be empty.")
-                cell = params.get("cell", "")
-                import re as _re
-                if not _re.match(r"^[A-Za-z]+[0-9]+$", cell):
-                    raise ValueError("invalid cell reference '%s'." % cell)
-            if op == "spreadsheet_set_cell":
-                if params.get("value") is None:
-                    raise ValueError("value must not be None.")
+            if not params.get("template_id", "").strip():
+                raise ValueError("template_id must not be empty.")
+        if op == "component_library_lookup":
+            if not params.get("template_id", "").strip():
+                raise ValueError("template_id must not be empty.")
+    elif op in ("expression_set", "expression_inspect"):
+        if not params.get("document_id", "").strip():
+            raise ValueError("document_id must not be empty.")
+        if not params.get("object_name", "").strip():
+            raise ValueError("object_name must not be empty.")
+        if op == "expression_set":
+            if not params.get("property_name", "").strip():
+                raise ValueError("property_name must not be empty.")
+    elif op in ("spreadsheet_create", "spreadsheet_get_cell", "spreadsheet_set_cell"):
+        if not params.get("document_id", "").strip():
+            raise ValueError("document_id must not be empty.")
+        if op in ("spreadsheet_get_cell", "spreadsheet_set_cell"):
+            if not params.get("object_name", "").strip():
+                raise ValueError("object_name must not be empty.")
+            cell = params.get("cell", "")
+            import re as _re
+            if not _re.match(r"^[A-Za-z]+[0-9]+$", cell):
+                raise ValueError("invalid cell reference '%s'." % cell)
+        if op == "spreadsheet_set_cell":
+            if params.get("value") is None:
+                raise ValueError("value must not be None.")
 
 
 class DirectBackend:

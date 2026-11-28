@@ -10565,3 +10565,186 @@ def test_real_freecad_manufacturing_import_step(tmp_path):
     except Exception:
         failed = True
     assert failed
+
+
+@requires_freecad
+def test_real_freecad_manufacturing_export_stl(tmp_path):
+    import json, os
+    from pathlib import Path
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    def revision(document_id):
+        meta_path = Path(workspace) / f"{document_id}.meta.json"
+        if meta_path.is_file():
+            return json.loads(meta_path.read_text(encoding="utf-8")).get("revision")
+        return None
+
+    # 1+2: Successful STL export with correct object selection and count
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 5, "width": 5, "height": 5})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "C", "length": 3, "width": 3, "height": 3})
+    rev_before = revision("doc")
+    stl_path = str(tmp_path / "out.stl")
+    r = bridge.run("manufacturing_export_stl", {"document_id": "doc", "object_names": ["B", "C"], "stl_path": stl_path, "workspace": workspace})
+    assert r.get("success") is True
+    assert r.get("document_id") == "doc"
+    assert r.get("stl_path") == stl_path
+    assert r.get("format") == "stl"
+    assert r.get("exported_count") == 2
+    assert r.get("file_size_bytes", 0) > 0
+    assert os.path.exists(stl_path) and os.path.getsize(stl_path) > 0
+    assert r.get("manifest_path") == stl_path + ".manufacturing.json"
+    assert os.path.exists(r.get("manifest_path"))
+
+    # 3: STL read-back as a mesh (reported by the operation's mesh validation)
+    mesh = r.get("mesh") or {}
+    assert mesh.get("point_count", 0) > 0
+    assert mesh.get("face_count", 0) > 0
+    assert mesh.get("valid") is True
+
+    # 4: Mesh validity and bounding-box preservation within tessellation tolerance
+    assert mesh.get("bounding_box") is not None
+    assert r.get("bounding_box_match") is True
+    assert (r.get("source") or {}).get("bounding_box") is not None
+
+    # 5: Manifest content and provenance
+    manifest = json.load(open(r.get("manifest_path"), encoding="utf-8"))
+    assert manifest["adapter"] == "manufacturing"
+    assert manifest["contract_version"] == "1.0.0"
+    assert manifest["operation"] == "export_stl"
+    assert manifest["format"] == "stl"
+    assert manifest["source_document_id"] == "doc"
+    assert manifest["source_object_names"] == ["B", "C"]
+    assert manifest["exported_file_path"] == stl_path
+    assert manifest["exported_file_size_bytes"] == os.path.getsize(stl_path)
+    assert manifest["units"] is None
+    assert "exported_at" in manifest
+    gv = manifest["geometry_validation"]
+    assert gv["mesh_point_count"] == mesh.get("point_count")
+    assert gv["mesh_face_count"] == mesh.get("face_count")
+    assert gv["mesh_valid"] is True
+    assert gv["bounding_box_match"] is True
+    assert gv["source_bounding_box"] is not None
+    assert gv["mesh_bounding_box"] is not None
+
+    # 6: Source document revision remains unchanged
+    rev_after = revision("doc")
+    assert rev_after == rev_before
+
+    # 7: Empty selection rejection
+    bridge.run("create_document", {"document_id": "emptydoc", "workspace": workspace})
+    try:
+        bridge.run("manufacturing_export_stl", {"document_id": "emptydoc", "stl_path": str(tmp_path / "empty.stl"), "workspace": workspace})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
+
+    # 8: Missing requested object rejection
+    try:
+        bridge.run("manufacturing_export_stl", {"document_id": "doc", "object_names": ["NOPE"], "stl_path": str(tmp_path / "out3.stl"), "workspace": workspace})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
+
+    # 9: Workspace escape rejection
+    try:
+        bridge.run("manufacturing_export_stl", {"document_id": "doc", "object_names": ["B"], "stl_path": "C:/Windows/temp/x.stl", "workspace": workspace})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
+
+    # 10: Existing destination and manifest conflict handling
+    try:
+        bridge.run("manufacturing_export_stl", {"document_id": "doc", "object_names": ["B"], "stl_path": stl_path, "workspace": workspace})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed  # destination already exists
+    # Manifest conflict: pre-create the manifest for a fresh destination path
+    manifest_conflict_path = str(tmp_path / "conflict.stl")
+    with open(manifest_conflict_path + ".manufacturing.json", "w") as f:
+        f.write("{}")
+    try:
+        bridge.run("manufacturing_export_stl", {"document_id": "doc", "object_names": ["B"], "stl_path": manifest_conflict_path, "workspace": workspace})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed  # manifest already exists
+    assert not os.path.exists(manifest_conflict_path)  # nothing written
+
+    # 11: Failure cleanup and absence of misleading success manifests
+    fail_path = str(tmp_path / "fail.stl")
+    try:
+        bridge.run("manufacturing_export_stl", {"document_id": "doc", "object_names": ["Gone"], "stl_path": fail_path, "workspace": workspace})
+        failed = False
+    except Exception:
+        failed = True
+    assert failed
+    assert not os.path.exists(fail_path)
+    assert not os.path.exists(fail_path + ".manufacturing.json")
+
+    # 12: Direct MCP request-validation path
+    from freecad_mcp.app.direct import validate_direct_request
+    try:
+        validate_direct_request("manufacturing_export_stl", {"document_id": "doc", "object_names": ["B"], "stl_path": stl_path})
+    except ValueError:
+        assert False, "Valid params should not raise ValueError"
+    try:
+        bridge.run("manufacturing_export_stl", {"object_names": ["B"], "stl_path": str(tmp_path / "n.doc.stl"), "workspace": workspace})
+        assert False, "Missing document_id should raise"
+    except Exception:
+        pass
+
+    # 13: Bounding-box tolerance behavior (2% relative / 0.01 absolute)
+    from freecad_mcp.freecad_bridge.runner import _bbox_matches
+    src = {"xmin": 0, "xmax": 100, "ymin": 0, "ymax": 100, "zmin": 0, "zmax": 100}
+    # 2% relative tolerance: extent 100 -> tol = max(0.01, 2.0) = 2.0
+    assert _bbox_matches(src, {"xmin": 0, "xmax": 101, "ymin": 0, "ymax": 100, "zmin": 0, "zmax": 100}) is True
+    # beyond 2% relative tolerance on x extent is rejected
+    assert _bbox_matches(src, {"xmin": 0, "xmax": 103, "ymin": 0, "ymax": 100, "zmin": 0, "zmax": 100}) is False
+    # 0.01 absolute tolerance for tiny source geometry
+    src_tiny = {"xmin": 0, "xmax": 0.001, "ymin": 0, "ymax": 0.001, "zmin": 0, "zmax": 0.001}
+    assert _bbox_matches(src_tiny, {"xmin": 0, "xmax": 0.02, "ymin": 0, "ymax": 0.001, "zmin": 0, "zmax": 0.001}) is False
+    # degenerate source extent uses absolute tolerance
+    src_degen = {"xmin": 0, "xmax": 0, "ymin": 0, "ymax": 10, "zmin": 0, "zmax": 10}
+    assert _bbox_matches(src_degen, {"xmin": 0, "xmax": 0.02, "ymin": 0, "ymax": 10, "zmin": 0, "zmax": 10}) is False
+
+
+@requires_freecad
+def test_real_freecad_manufacturing_export_stl_step_regression(tmp_path):
+    """Regression: Stage 4 STEP export still works alongside the new STL adapter."""
+    import os, json
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 5, "width": 5, "height": 5})
+    step_path = str(tmp_path / "out.step")
+    r = bridge.run("manufacturing_export_step", {"document_id": "doc", "object_names": ["B"], "step_path": step_path, "workspace": workspace})
+    assert r.get("success") is True
+    assert os.path.exists(step_path) and os.path.getsize(step_path) > 0
+    m = json.load(open(step_path + ".manufacturing.json"))
+    assert m["adapter"] == "manufacturing" and m["contract_version"] == "1.0.0"
+    assert m["operation"] == "export_step" and m["format"] == "step"
+
+
+@requires_freecad
+def test_real_freecad_manufacturing_export_stl_import_regression(tmp_path):
+    """Regression: Stage 5 STEP import still works alongside the new STL adapter."""
+    import os, json
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "src", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxA", "length": 5, "width": 5, "height": 5})
+    bridge.run("create_box", {"document_id": "src", "workspace": workspace, "object_name": "BoxB", "length": 10, "width": 8, "height": 6})
+    step_path = str(tmp_path / "out.step")
+    bridge.run("manufacturing_export_step", {"document_id": "src", "object_names": ["BoxA", "BoxB"], "step_path": step_path, "workspace": workspace})
+    bridge.run("create_document", {"document_id": "tgt", "workspace": workspace})
+    r = bridge.run("manufacturing_import_step", {"document_id": "tgt", "step_path": step_path, "workspace": workspace})
+    assert r.get("imported_count", 0) >= 2
+    assert os.path.exists(step_path + ".manufacturing_import.json")
+    manifest = json.load(open(step_path + ".manufacturing_import.json"))
+    assert manifest["operation"] == "import_step" and manifest["format"] == "step"
