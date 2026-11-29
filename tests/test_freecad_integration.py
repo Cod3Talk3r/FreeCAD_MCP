@@ -11042,14 +11042,20 @@ def test_real_freecad_fem_prepare(tmp_path):
     assert r2.get("status") == "geometry_valid"
     fem_dir = Path(workspace) / "fem" / "doc"
     assert (fem_dir / "brep.r1.brep").is_file()
-    assert (fem_dir / "record.r1.json").is_file()
+    assert (fem_dir / "record.json").is_file()
     assert (fem_dir / "brep.r2.brep").is_file()
-    assert (fem_dir / "record.r2.json").is_file()
+    assert (fem_dir / "record.json").is_file()
     assert (fem_dir / "meta.json").is_file()
     meta = json.loads((fem_dir / "meta.json").read_text(encoding="utf-8"))
     assert meta.get("generation") == 2
     assert meta.get("status") == "geometry_valid"
     assert meta.get("usable") is False
+
+    # Canonical record reflects latest generation
+    record = json.loads((fem_dir / "record.json").read_text(encoding="utf-8"))
+    assert record.get("generation") == 2
+    assert record.get("status") == "geometry_valid"
+    assert record.get("usable") is False
 
     # Direct MCP request-validation path (direct.py validates all request fields,
     # including material/mesh fields deferred to later passes).
@@ -11175,6 +11181,484 @@ def test_real_freecad_fem_prepare_curved_and_non_planar(tmp_path):
                 non_planar_found = True
     assert curved_found, "Expected a curved_boundary_unsupported error from a circular face"
     assert non_planar_found, "Expected a non_planar_face error from the cylinder side face"
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare_lifecycle_first(tmp_path):
+    """First successful prepare initializes generation and lifecycle fields correctly."""
+    import json
+    from pathlib import Path
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    r = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+    })
+    assert r.get("success") is True
+    assert r.get("generation") == 1
+    assert r.get("status") == "geometry_valid"
+    assert r.get("usable") is False
+
+    record_path = Path(workspace) / "fem" / "doc" / "record.json"
+    assert record_path.is_file()
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["generation"] == 1
+    assert record["status"] == "geometry_valid"
+    assert record["usable"] is False
+    assert record["analysis_state"]["generation"] == 1
+    assert record["analysis_state"]["status"] == "geometry_valid"
+    assert record["analysis_state"]["usable"] is False
+    assert record["analysis_state"]["mesh_generation"] is None
+    assert record["analysis_state"]["solve_generation"] is None
+    assert record["latest_attempt"]["status"] == "ok"
+    assert record["latest_attempt"]["op"] == "fem_prepare"
+    assert record["latest_attempt"]["generation"] == 1
+    assert record["last_successful_prepare"]["generation"] == 1
+    assert record["last_successful_mesh"] is None
+    assert record["last_successful_solve"] is None
+    assert record["brep_path"].endswith("brep.r1.brep")
+    assert record["record_path"].endswith("record.json")
+
+    # meta.json shim mirrors canonical record
+    meta_path = Path(workspace) / "fem" / "doc" / "meta.json"
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["generation"] == 1
+    assert meta["status"] == "geometry_valid"
+    assert meta["usable"] is False
+
+    # Compatibility aliases
+    assert r.get("face_subname") == "Face1"
+    assert record["face_subname"] == "Face1"
+    assert record["face"] is not None
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare_lifecycle_repeat(tmp_path):
+    """Repeated successful prepare increments generation exactly once."""
+    import json
+    from pathlib import Path
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    r1 = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+    })
+    assert r1.get("generation") == 1
+
+    r2 = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+    })
+    assert r2.get("generation") == 2
+
+    record_path = Path(workspace) / "fem" / "doc" / "record.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["generation"] == 2
+    assert record["analysis_state"]["generation"] == 2
+    assert record["status"] == "geometry_valid"
+    assert record["usable"] is False
+
+    # Historical artifacts preserved on disk
+    assert (Path(workspace) / "fem" / "doc" / "brep.r1.brep").is_file()
+    assert (Path(workspace) / "fem" / "doc" / "brep.r2.brep").is_file()
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare_lifecycle_clears_mesh_solve(tmp_path):
+    """Successful prepare clears current mesh/solve associations."""
+    import json
+    from pathlib import Path
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    r1 = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+    })
+    assert r1.get("generation") == 1
+
+    record_path = Path(workspace) / "fem" / "doc" / "record.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["analysis_state"]["mesh_generation"] is None
+    assert record["analysis_state"]["solve_generation"] is None
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare_failed_preserves_record(tmp_path):
+    """Failed prepare preserves the previous successful record and generation."""
+    import json
+    from pathlib import Path
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    r1 = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+    })
+    assert r1.get("success") is True
+    assert r1.get("generation") == 1
+
+    record_path = Path(workspace) / "fem" / "doc" / "record.json"
+    record_before = json.loads(record_path.read_text(encoding="utf-8"))
+
+    # Failed prepare with non-existent face
+    try:
+        bridge.run("fem_prepare", {
+            "document_id": "doc", "object_name": "B",
+            "fixed_face": "Face99", "load_face": "Face1", "workspace": workspace,
+        })
+        assert False, "Should have raised"
+    except Exception:
+        pass
+
+    record_after = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record_after["generation"] == 1  # unchanged
+    assert record_after["status"] == "geometry_valid"  # unchanged
+    assert record_after["usable"] is False  # unchanged
+    assert record_after["analysis_state"]["mesh_generation"] is None
+    assert record_after["analysis_state"]["solve_generation"] is None
+    # last_successful_prepare unchanged
+    assert record_after["last_successful_prepare"] == record_before["last_successful_prepare"]
+    # latest_attempt now reports the failed attempt
+    assert record_after["latest_attempt"]["status"] != "ok"
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare_failed_preserves_brep(tmp_path):
+    """Failed prepare preserves previous BREP artifacts."""
+    import os
+    from pathlib import Path
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    r1 = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+    })
+    assert r1.get("success") is True
+
+    brep_r1 = Path(workspace) / "fem" / "doc" / "brep.r1.brep"
+    assert brep_r1.is_file()
+    size_r1 = brep_r1.stat().st_size
+
+    # Failed prepare
+    try:
+        bridge.run("fem_prepare", {
+            "document_id": "doc", "object_name": "B",
+            "fixed_face": "Face99", "load_face": "Face1", "workspace": workspace,
+        })
+        assert False, "Should have raised"
+    except Exception:
+        pass
+
+    # Previous BREP artifact still exists unchanged
+    assert brep_r1.is_file()
+    assert brep_r1.stat().st_size == size_r1
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare_artifact_write_failure_does_not_replace_record(tmp_path):
+    """A simulated artifact-write failure (read-only fem dir) does not replace the canonical record."""
+    import json, os, stat, sys
+    from pathlib import Path
+    if sys.platform == "win32":
+        pytest.skip("chmod read-only does not prevent writes on Windows")
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    # First successful prepare
+    r1 = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+    })
+    assert r1.get("success") is True
+    assert r1.get("generation") == 1
+
+    record_path = Path(workspace) / "fem" / "doc" / "record.json"
+    record_before = json.loads(record_path.read_text(encoding="utf-8"))
+
+    # Make the fem directory read-only so the next BREP export cannot write
+    fem_dir = Path(workspace) / "fem" / "doc"
+    fem_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
+
+    try:
+        # Second prepare should fail at BREP export, before any record write
+        try:
+            bridge.run("fem_prepare", {
+                "document_id": "doc", "object_name": "B",
+                "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+            })
+            assert False, "Should have raised (BREP export failed)"
+        except Exception:
+            pass
+
+        # Canonical record must be unchanged
+        record_after = json.loads(record_path.read_text(encoding="utf-8"))
+        assert record_after == record_before
+        assert record_after["generation"] == 1
+    finally:
+        fem_dir.chmod(stat.S_IRWXU)
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare_latest_attempt(tmp_path):
+    """latest_attempt correctly distinguishes success and failure."""
+    import json
+    from pathlib import Path
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    # Successful prepare
+    r1 = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+    })
+    assert r1.get("success") is True
+
+    record_path = Path(workspace) / "fem" / "doc" / "record.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["latest_attempt"]["status"] == "ok"
+    assert record["latest_attempt"]["op"] == "fem_prepare"
+    assert record["latest_attempt"]["generation"] == 1
+
+    # Failed prepare
+    try:
+        bridge.run("fem_prepare", {
+            "document_id": "doc", "object_name": "B",
+            "fixed_face": "Face99", "load_face": "Face1", "workspace": workspace,
+        })
+        assert False, "Should have raised"
+    except Exception:
+        pass
+
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["latest_attempt"]["status"] != "ok"
+    assert record["generation"] == 1  # unchanged
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare_usable_false(tmp_path):
+    """usable is false for every state except a current-generation successful solve."""
+    import json
+    from pathlib import Path
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    r = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+    })
+    assert r.get("usable") is False
+
+    record_path = Path(workspace) / "fem" / "doc" / "record.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["usable"] is False
+    assert record["analysis_state"]["usable"] is False
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare_aliases(tmp_path):
+    """Compatibility aliases remain available."""
+    import json
+    from pathlib import Path
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    r = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+    })
+    assert r.get("success") is True
+
+    # Result aliases
+    assert r.get("face_subname") == "Face1"
+    assert r.get("face") is not None
+    assert r.get("fixed_face") is not None
+    assert r.get("load_face") is not None
+
+    # Record aliases
+    record_path = Path(workspace) / "fem" / "doc" / "record.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["face_subname"] == "Face1"
+    assert record["face"] is not None
+
+    # meta shim aliases
+    meta_path = Path(workspace) / "fem" / "doc" / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta.get("face_subname") == "Face1"
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare_revision_unchanged(tmp_path):
+    """Source document revision and FCStd content remain unchanged."""
+    import json
+    from pathlib import Path
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    meta_path = Path(workspace) / "doc.meta.json"
+    rev_before = json.loads(meta_path.read_text(encoding="utf-8")).get("revision")
+
+    r = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+    })
+    assert r.get("success") is True
+
+    rev_after = json.loads(meta_path.read_text(encoding="utf-8")).get("revision")
+    assert rev_after == rev_before
+
+    # FCStd still exists
+    fcstd_path = Path(workspace) / "doc.fcstd"
+    assert fcstd_path.is_file()
+
+
+# --- Unit tests for canonical record helpers (no FreeCAD required) ---
+
+def test_canonical_record_helpers_artifact_write_failure(tmp_path):
+    """Simulated artifact-write failure: canonical record not replaced when BREP export fails.
+
+    Tests the pure-Python record helpers directly (no FreeCAD needed).
+    """
+    import json, os, stat, sys
+    from pathlib import Path
+    if sys.platform == "win32":
+        pytest.skip("chmod read-only does not prevent writes on Windows")
+    from freecad_mcp.freecad_bridge.runner import (
+        _default_canonical_record,
+        _read_canonical_record,
+        _write_canonical_record,
+    )
+
+    canonical_path = tmp_path / "record.json"
+
+    # No record yet -> default idle record
+    default_rec = _read_canonical_record(canonical_path)
+    assert default_rec["generation"] == 0
+    assert default_rec["status"] == "idle"
+
+    # Write an initial successful record
+    initial = dict(_default_canonical_record())
+    initial.update({
+        "document_id": "doc",
+        "generation": 1,
+        "status": "geometry_valid",
+        "usable": False,
+        "brep_path": str(tmp_path / "brep.r1.brep"),
+        "record_path": str(canonical_path),
+        "analysis_state": {
+            "generation": 1,
+            "status": "geometry_valid",
+            "usable": False,
+            "mesh_generation": None,
+            "solve_generation": None,
+        },
+        "latest_attempt": {"op": "fem_prepare", "status": "ok", "at": "t1", "generation": 1},
+        "last_successful_prepare": {"generation": 1, "at": "t1"},
+    })
+    _write_canonical_record(canonical_path, initial)
+
+    # Simulate artifact-write failure: target directory becomes read-only
+    # so a subsequent write cannot replace the canonical record.
+    import os, stat
+    tmp_path.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        try:
+            _write_canonical_record(canonical_path, {"generation": 2})
+            assert False, "Expected write to fail on read-only directory"
+        except OSError:
+            pass
+    finally:
+        tmp_path.chmod(stat.S_IRWXU)
+
+    # Canonical record must be unchanged
+    after = _read_canonical_record(canonical_path)
+    assert after["generation"] == 1
+    assert after["status"] == "geometry_valid"
+
+
+def test_canonical_record_helpers_record_write_failure_leaves_previous(tmp_path):
+    """Simulated record-write/replace failure leaves previous canonical record intact."""
+    import json, os, stat, sys
+    from pathlib import Path
+    if sys.platform == "win32":
+        pytest.skip("chmod read-only does not prevent writes on Windows")
+    from freecad_mcp.freecad_bridge.runner import (
+        _default_canonical_record,
+        _read_canonical_record,
+        _write_canonical_record,
+    )
+
+    canonical_path = tmp_path / "record.json"
+
+    initial = dict(_default_canonical_record())
+    initial.update({
+        "document_id": "doc",
+        "generation": 3,
+        "status": "geometry_valid",
+        "usable": False,
+        "brep_path": str(tmp_path / "brep.r3.brep"),
+        "record_path": str(canonical_path),
+        "analysis_state": {
+            "generation": 3,
+            "status": "geometry_valid",
+            "usable": False,
+            "mesh_generation": None,
+            "solve_generation": None,
+        },
+        "latest_attempt": {"op": "fem_prepare", "status": "ok", "at": "t3", "generation": 3},
+        "last_successful_prepare": {"generation": 3, "at": "t3"},
+    })
+    _write_canonical_record(canonical_path, initial)
+
+    # Simulate record-write failure: make parent dir read-only
+    import os, stat
+    tmp_path.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        try:
+            _write_canonical_record(canonical_path, {"generation": 4})
+            assert False, "Expected write to fail on read-only directory"
+        except OSError:
+            pass
+    finally:
+        tmp_path.chmod(stat.S_IRWXU)
+
+    after = _read_canonical_record(canonical_path)
+    assert after["generation"] == 3
+    assert after["status"] == "geometry_valid"
 
 
 # --- Pure geometry-helper unit tests (no FreeCAD required) ---

@@ -18910,6 +18910,127 @@ def _fem_validate_face(shape, face_subname, scale):
     }
 
 
+# ---------------------------------------------------------------------------
+# Canonical FEM record helpers
+# ---------------------------------------------------------------------------
+
+def _default_canonical_record() -> dict[str, Any]:
+    """Return the default canonical record when no record.json exists yet."""
+    return {
+        "document_id": "",
+        "object_name": "",
+        "generation": 0,
+        "status": "idle",
+        "usable": False,
+        "analysis_state": {
+            "generation": 0,
+            "status": "idle",
+            "usable": False,
+            "mesh_generation": None,
+            "solve_generation": None,
+        },
+        "latest_attempt": None,
+        "last_successful_prepare": None,
+        "last_successful_mesh": None,
+        "last_successful_solve": None,
+        "prepared_at": None,
+        "brep_path": None,
+        "record_path": None,
+        "fixed_face": None,
+        "load_face": None,
+        "face": None,
+        "face_subname": None,
+        "bounding_box": None,
+    }
+
+
+def _read_canonical_record(canonical_path: Path) -> dict[str, Any]:
+    """Read the canonical record.json, or return a default idle record.
+
+    Never raises: a missing or unreadable file falls back to the default.
+    """
+    if canonical_path.is_file():
+        try:
+            data = json.loads(canonical_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return _default_canonical_record()
+
+
+def _write_canonical_record(canonical_path: Path, record: dict[str, Any]) -> None:
+    """Write the canonical record atomically via a temporary file + os.replace."""
+    canonical_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(str(canonical_path) + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(record, f, indent=2)
+        os.replace(tmp, canonical_path)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        raise
+
+
+def _write_meta_shim(
+    meta_path: Path,
+    record: dict[str, Any],
+    fixed_face_name: str,
+    load_face_name: str,
+) -> None:
+    """Write meta.json as a derived compatibility shim from the canonical record.
+
+    meta.json mirrors the top-level lifecycle fields from record.json so that
+    existing consumers of the meta sidecar keep working. It is never a competing
+    source of truth: every value is derived from the canonical record.
+    """
+    tmp = Path(str(meta_path) + ".tmp")
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    shim = {
+        "generation": record.get("generation", 0),
+        "status": record.get("status", "idle"),
+        "usable": record.get("usable", False),
+        "last_prepared_at": record.get("prepared_at"),
+        "object_name": record.get("object_name"),
+        "fixed_face": fixed_face_name,
+        "load_face": load_face_name,
+        "face_subname": fixed_face_name,
+        "brep_path": record.get("brep_path"),
+        "record_path": record.get("record_path"),
+    }
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(shim, f, indent=2)
+        os.replace(tmp, meta_path)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        raise
+
+
+def _record_failed_attempt(canonical_path: Path, error_message: str) -> None:
+    """Update only ``latest_attempt`` on the canonical record after a failed prepare.
+
+    Generation, status, usable, and all previous successful state are preserved.
+    Only ``latest_attempt`` is replaced with the failure information.
+    """
+    record = _read_canonical_record(canonical_path)
+    record["latest_attempt"] = {
+        "op": "fem_prepare",
+        "status": "error",
+        "error": error_message,
+        "at": datetime.utcnow().isoformat() + "Z",
+    }
+    _write_canonical_record(canonical_path, record)
+
+
 def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
     """Prepare a referenced face for FEM analysis.
 
@@ -18956,6 +19077,10 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
     if ls.get("status") not in ("acquired", "reacquired"):
         return {"ok": False, "op": "fem_prepare", "error": ls.get("error", "lock failed")}
 
+    fdir = ws_mod.fem_dir(wks, normalized)
+    canonical_path = fdir / "record.json"
+    meta_path = ws_mod.fem_meta_path(wks, normalized)
+
     try:
         import FreeCAD as _FC  # noqa: PLC0415 - imported lazily inside FreeCAD runtime
         import Part as _Part  # noqa: PLC0415 - Part module needed for face/brep handling
@@ -18979,10 +19104,12 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
         try:
             geom_fixed = _fem_validate_face(shape, fixed_face_name, scale)
         except ValueError as exc:
+            _record_failed_attempt(canonical_path, str(exc))
             return {"ok": False, "op": "fem_prepare", "error": str(exc)}
         try:
             geom_load = _fem_validate_face(shape, load_face_name, scale)
         except ValueError as exc:
+            _record_failed_attempt(canonical_path, str(exc))
             return {"ok": False, "op": "fem_prepare", "error": str(exc)}
 
         # Bounding box of the source solid (kept for record compatibility).
@@ -18997,22 +19124,14 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
         except Exception:
             pass
 
-        # Write artifacts under <workspace>/fem/<document_id>/ at the next generation.
-        fdir = ws_mod.fem_dir(wks, normalized)
-        fdir.mkdir(parents=True, exist_ok=True)
-
-        meta_path = ws_mod.fem_meta_path(wks, normalized)
-        current_meta = {}
-        if meta_path.is_file():
-            try:
-                current_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            except Exception:
-                current_meta = {}
-        current_generation = int(current_meta.get("generation", 0) or 0)
+        # Read the previous canonical record (idle default if absent).
+        prev_record = _read_canonical_record(canonical_path)
+        current_generation = int(prev_record.get("generation", 0) or 0)
         new_generation = current_generation + 1
 
         brep_path = ws_mod.fem_brep_path(wks, normalized, new_generation)
-        record_path = ws_mod.fem_record_path(wks, normalized, new_generation)
+
+        fdir.mkdir(parents=True, exist_ok=True)
 
         # Export both referenced faces to BREP (deduped when identical).
         fixed_face_obj = getattr(shape, fixed_face_name)
@@ -19023,15 +19142,20 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
         try:
             _Part.export(export_objs, str(brep_path))
         except Exception as exc:
+            _record_failed_attempt(canonical_path, "brep export failed: %s" % exc)
             return {"ok": False, "op": "fem_prepare", "error": "brep export failed: %s" % exc}
 
         if not brep_path.is_file() or brep_path.stat().st_size == 0:
+            _record_failed_attempt(canonical_path, "brep export produced empty file")
             return {"ok": False, "op": "fem_prepare", "error": "brep export produced empty file"}
 
         prepared_at = datetime.datetime.utcnow().isoformat() + "Z"
 
-        # Write the JSON record atomically.
-        record = {
+        # Build the new canonical record (generation incremented, status geometry_valid,
+        # usable false, mesh/solve generations cleared). Never references previous
+        # artifacts as current; historical files on disk are preserved untouched.
+        record = dict(prev_record)
+        record.update({
             "document_id": normalized,
             "object_name": obj.Name,
             "generation": new_generation,
@@ -19039,41 +19163,49 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
             "usable": False,
             "prepared_at": prepared_at,
             "brep_path": str(brep_path),
-            "record_path": str(record_path),
+            "record_path": str(canonical_path),
             "fixed_face": geom_fixed,
             "load_face": geom_load,
             "face": geom_fixed,  # backward-compat single-face view (fixed face)
             "face_subname": fixed_face_name,  # backward-compat alias to fixed face
             "bounding_box": bb,
-        }
-        record_tmp = record_path.with_suffix(".json.tmp")
-        with open(record_tmp, "w", encoding="utf-8") as f:
-            json.dump(record, f, indent=2)
-        os.replace(record_tmp, record_path)
+            "analysis_state": {
+                "generation": new_generation,
+                "status": "geometry_valid",
+                "usable": False,
+                "mesh_generation": None,
+                "solve_generation": None,
+            },
+            "latest_attempt": {
+                "op": "fem_prepare",
+                "status": "ok",
+                "at": prepared_at,
+                "generation": new_generation,
+            },
+            "last_successful_prepare": {
+                "generation": new_generation,
+                "at": prepared_at,
+                "brep_path": str(brep_path),
+                "record_path": str(canonical_path),
+            },
+        })
 
-        # Update the FEM meta sidecar atomically.
-        new_meta = {
-            "generation": new_generation,
-            "status": "geometry_valid",
-            "usable": False,
-            "last_prepared_at": prepared_at,
-            "object_name": obj.Name,
-            "fixed_face": fixed_face_name,
-            "load_face": load_face_name,
-            "face_subname": fixed_face_name,  # backward-compat alias to fixed face
-            "brep_path": str(brep_path),
-            "record_path": str(record_path),
-        }
-        meta_tmp = meta_path.with_suffix(".json.tmp")
-        with open(meta_tmp, "w", encoding="utf-8") as f:
-            json.dump(new_meta, f, indent=2)
-        os.replace(meta_tmp, meta_path)
+        # Write the canonical record last, atomically (all prior writes go to
+        # generation-specific paths that are not yet referenced by the record).
+        _write_canonical_record(canonical_path, record)
+
+        # Write meta.json as a derived compatibility shim from the canonical record.
+        # A failure here does not invalidate the committed canonical preparation.
+        try:
+            _write_meta_shim(meta_path, record, fixed_face_name, load_face_name)
+        except Exception:
+            pass
 
         return {"ok": True, "op": "fem_prepare", "result": {
             "document_id": normalized,
             "fem_dir": str(fdir),
             "brep_path": str(brep_path),
-            "record_path": str(record_path),
+            "record_path": str(canonical_path),
             "generation": new_generation,
             "status": "geometry_valid",
             "usable": False,
@@ -19085,6 +19217,7 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
             "success": True,
         }}
     except Exception as exc:
+        _record_failed_attempt(canonical_path, str(exc))
         return {"ok": False, "op": "fem_prepare", "error": str(exc)}
     finally:
         try: ws_mod.release_lock(lock_path, pid)
