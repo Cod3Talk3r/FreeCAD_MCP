@@ -18569,6 +18569,347 @@ def _op_design_table_apply(params):
         except Exception:
             pass
 
+def _fem_pt(p):
+    """FreeCAD Base.Vector -> (x, y, z) floats."""
+    return (float(p.x), float(p.y), float(p.z))
+
+
+def _fem_sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _fem_dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _fem_cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0])
+
+
+def _fem_norm(a):
+    return math.sqrt(_fem_dot(a, a))
+
+
+def _fem_unit(a):
+    n = _fem_norm(a)
+    if n <= 0.0:
+        raise ValueError("invalid_face")
+    return (a[0] / n, a[1] / n, a[2] / n)
+
+
+def _fem_key(p, tol):
+    return (round(p[0] / tol), round(p[1] / tol), round(p[2] / tol))
+
+
+def _fem_newell_area(edges, normal):
+    """Signed Newell area scalar projected onto *normal* (outer-wire fallback)."""
+    total = (0.0, 0.0, 0.0)
+    for e in edges:
+        try:
+            vxs = list(e.Vertexes)
+            if len(vxs) < 2:
+                continue
+            p0 = _fem_pt(vxs[0].Point)
+            p1 = _fem_pt(vxs[1].Point)
+        except Exception:
+            continue
+        total = (total[0] + (p0[1] * p1[2] - p0[2] * p1[1]),
+                 total[1] + (p0[2] * p1[0] - p0[0] * p1[2]),
+                 total[2] + (p0[0] * p1[1] - p0[1] * p1[0]))
+    return _fem_dot(total, normal) * 0.5
+
+
+def _fem_loop_from_edges(edges, ptol):
+    """Reconstruct a deterministic closed vertex cycle from straight edges.
+
+    Returns a list of (x, y, z) with first == last (closed cycle).
+    Raises ValueError("invalid_face") on zero-length, disconnected, or
+    non-closed loops.
+    """
+    adj = {}
+    pts = {}
+    for ei, edge in enumerate(edges):
+        try:
+            vxs = list(edge.Vertexes)
+        except Exception:
+            vxs = []
+        if len(vxs) < 2:
+            raise ValueError("invalid_face")
+        p0 = _fem_pt(vxs[0].Point)
+        p1 = _fem_pt(vxs[1].Point)
+        if _fem_norm(_fem_sub(p1, p0)) <= ptol:
+            raise ValueError("invalid_face")  # zero-length edge
+        k0 = _fem_key(p0, ptol)
+        k1 = _fem_key(p1, ptol)
+        if k0 == k1:
+            raise ValueError("invalid_face")
+        adj.setdefault(k0, []).append((k1, ei, p1))
+        adj.setdefault(k1, []).append((k0, ei, p0))
+        pts.setdefault(k0, p0)
+        pts.setdefault(k1, p1)
+
+    for k, nbrs in adj.items():
+        if len(nbrs) != 2:
+            raise ValueError("invalid_face")  # non-manifold / disconnected vertex
+
+    start = min(adj.keys())
+    order_keys = [start]
+    used_edges = set()
+    cur = start
+    while True:
+        candidates = [n for n in adj[cur] if n[1] not in used_edges]
+        if not candidates:
+            break
+        candidates.sort(key=lambda n: n[0])  # deterministic next vertex
+        nxt_key, ei, _nxt_pt = candidates[0]
+        used_edges.add(ei)
+        order_keys.append(nxt_key)
+        cur = nxt_key
+        if cur == start:
+            break
+        if len(order_keys) > len(adj) + 1:
+            raise ValueError("invalid_face")  # walk never returned to start
+    if cur != start or len(used_edges) != len(edges):
+        raise ValueError("invalid_face")  # not closed or disconnected edges
+
+    return [pts[k] for k in order_keys]  # closed cycle: first == last
+
+
+def _fem_orient2d(a, b, c):
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _fem_on_seg2d(a, b, c, otol):
+    return (min(a[0], b[0]) - otol <= c[0] <= max(a[0], b[0]) + otol and
+            min(a[1], b[1]) - otol <= c[1] <= max(a[1], b[1]) + otol and
+            abs(_fem_orient2d(a, b, c)) <= otol)
+
+
+def _fem_segs_intersect2d(p1, p2, p3, p4, otol):
+    o1 = _fem_orient2d(p1, p2, p3)
+    o2 = _fem_orient2d(p1, p2, p4)
+    o3 = _fem_orient2d(p3, p4, p1)
+    o4 = _fem_orient2d(p3, p4, p2)
+    if (o1 * o2 < 0) and (o3 * o4 < 0):
+        return True
+    if abs(o1) <= otol and _fem_on_seg2d(p1, p2, p3, otol):
+        return True
+    if abs(o2) <= otol and _fem_on_seg2d(p1, p2, p4, otol):
+        return True
+    if abs(o3) <= otol and _fem_on_seg2d(p3, p4, p1, otol):
+        return True
+    if abs(o4) <= otol and _fem_on_seg2d(p3, p4, p2, otol):
+        return True
+    return False
+
+
+def _fem_loop_dict(vertices_3d, origin, normal, u, v, ptol, otol, atol, want_positive_area=True):
+    """Project a closed 3D cycle to 2D, compute area, detect self-intersection.
+
+    vertices_3d: closed cycle (first == last). Returns a loop dict.
+    Raises ValueError("invalid_face") on non-coplanar, zero-area, or
+    self-intersecting loops.
+
+    When want_positive_area is True the returned cycle has positive signed
+    area in the local 2D frame (CCW when viewed along the face normal);
+    when False it has negative signed area (CW / hole orientation).
+    """
+    cycle = vertices_3d[:-1]  # unique vertices, closed implicitly
+    n = len(cycle)
+    if n < 3:
+        raise ValueError("invalid_face")
+    # Coplanarity: every vertex must lie on the face plane.
+    for p in cycle:
+        if abs(_fem_dot(_fem_sub(p, origin), normal)) > ptol:
+            raise ValueError("invalid_face")  # non-coplanar loop
+    # 2D projection into the deterministic local frame.
+    verts2d = [(_fem_dot(_fem_sub(p, origin), u),
+                _fem_dot(_fem_sub(p, origin), v)) for p in cycle]
+    # Signed area (shoelace).
+    area = 0.0
+    for i in range(n):
+        x1, y1 = verts2d[i]
+        x2, y2 = verts2d[(i + 1) % n]
+        area += x1 * y2 - x2 * y1
+    area *= 0.5
+    if abs(area) <= atol:
+        raise ValueError("invalid_face")  # zero-area / degenerate loop
+    # Self-intersection: every non-adjacent segment pair must not intersect.
+    for i in range(n):
+        a1 = verts2d[i]
+        a2 = verts2d[(i + 1) % n]
+        for j in range(i + 1, n):
+            if j == i or j == (i + 1) % n or i == (j + 1) % n:
+                continue  # adjacent segments share a vertex (allowed)
+            b1 = verts2d[j]
+            b2 = verts2d[(j + 1) % n]
+            if _fem_segs_intersect2d(a1, a2, b1, b2, otol):
+                raise ValueError("invalid_face")  # self-intersecting loop
+    # Normalize winding relative to the face normal.
+    if want_positive_area and area < 0.0:
+        cycle = list(reversed(cycle))
+        verts2d = list(reversed(verts2d))
+        area = -area
+    elif not want_positive_area and area > 0.0:
+        cycle = list(reversed(cycle))
+        verts2d = list(reversed(verts2d))
+        area = -area
+    closed2d = list(verts2d) + [verts2d[0]]
+    return {
+        "vertices_3d": [list(p) for p in cycle] + [list(cycle[0])],
+        "vertices_2d": [list(p) for p in closed2d],
+        "edge_count": n,
+        "area": area,
+        "closed": True,
+    }
+
+
+def _fem_validate_face(shape, face_subname, scale):
+    """Validate one referenced face and return its geometry dict.
+
+    Raises ValueError with one of: invalid_face, non_planar_face,
+    curved_boundary_unsupported.
+    """
+    ptol = 1e-6 * max(1.0, scale)
+    otol = ptol * scale
+    atol = ptol * ptol
+
+    face = getattr(shape, face_subname, None)
+    if face is None:
+        raise ValueError("invalid_face")
+    if not hasattr(face, "Surface") or not hasattr(face, "Wires"):
+        raise ValueError("invalid_face")
+    surface = getattr(face, "Surface", None)
+    if getattr(surface, "TypeId", "") != "Part::GeomPlane":
+        raise ValueError("non_planar_face")
+
+    # Plane origin / unit normal.
+    origin_p = getattr(surface, "Location", None)
+    if origin_p is None:
+        origin_p = getattr(surface, "Center", None)
+    if origin_p is None:
+        origin_p = getattr(face, "CenterOfMass", None)
+    origin = _fem_pt(origin_p)
+    axis_p = getattr(surface, "Axis", None)
+    if axis_p is None:
+        raise ValueError("non_planar_face")
+    normal = _fem_unit(_fem_pt(axis_p))
+
+    # Deterministic in-plane frame, independent of FreeCAD wire enumeration.
+    refs = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    ref = min(refs, key=lambda r: abs(_fem_dot(r, normal)))
+    u = _fem_unit(_fem_cross(ref, normal))
+    v = _fem_cross(normal, u)  # u x v == normal (right-handed frame)
+
+    d = -_fem_dot(normal, origin)
+
+    # Boundary wires.
+    try:
+        wires = list(face.Wires) or []
+    except Exception:
+        wires = []
+    if not wires:
+        raise ValueError("invalid_face")
+
+    # Identify the outer wire explicitly via FreeCAD topology (OuterWire),
+    # with a deterministic Newell-area fallback.
+    outer_wire = None
+    try:
+        outer_wire = getattr(face, "OuterWire", None)
+    except Exception:
+        outer_wire = None
+    if outer_wire is None:
+        best = None
+        best_area = -1.0
+        for w in wires:
+            try:
+                edgs = list(w.Edges) or []
+            except Exception:
+                edgs = []
+            a3 = abs(_fem_newell_area(edgs, normal))
+            if a3 > best_area:
+                best_area = a3
+                best = w
+        outer_wire = best
+
+    def _wire_edges(w):
+        try:
+            return list(w.Edges) or []
+        except Exception:
+            return []
+
+    def _wire_keyset(w):
+        ks = set()
+        for e in _wire_edges(w):
+            try:
+                vxs = list(e.Vertexes)
+                if len(vxs) < 2:
+                    continue
+                k0 = _fem_key(_fem_pt(vxs[0].Point), ptol)
+                k1 = _fem_key(_fem_pt(vxs[1].Point), ptol)
+                ks.add(frozenset((k0, k1)))
+            except Exception:
+                pass
+        return frozenset(ks)
+
+    outer_keyset = _wire_keyset(outer_wire)
+    inner_wires = [w for w in wires if _wire_keyset(w) != outer_keyset]
+
+    # Reject curved boundaries explicitly (never approximate as chords).
+    for w in wires:
+        for e in _wire_edges(w):
+            curve = getattr(e, "Curve", None)
+            if getattr(curve, "TypeId", "") != "Part::GeomLine":
+                raise ValueError("curved_boundary_unsupported")
+
+    def _extract(w, want_positive_area=True):
+        edges = _wire_edges(w)
+        verts3d = _fem_loop_from_edges(edges, ptol)
+        return _fem_loop_dict(verts3d, origin, normal, u, v, ptol, otol, atol, want_positive_area=want_positive_area)
+
+    outer_loop = _extract(outer_wire, want_positive_area=True)
+    inner_loops = [_extract(w, want_positive_area=False) for w in inner_wires]
+    # Deterministic inner-loop ordering: by minimum 2D vertex.
+    inner_loops.sort(key=lambda lp: min(lp["vertices_2d"][:-1]))
+
+    area = None
+    try:
+        area = float(face.Area)
+    except Exception:
+        pass
+    com = None
+    try:
+        c = getattr(face, "CenterOfMass", None)
+        if c is not None:
+            com = {"x": float(c.x), "y": float(c.y), "z": float(c.z)}
+    except Exception:
+        pass
+
+    wire_count = len(wires)
+    edge_count = sum(len(_wire_edges(w)) for w in wires)
+
+    return {
+        "face_subname": face_subname,
+        "area": area,
+        "center": com,
+        "normal": {"x": normal[0], "y": normal[1], "z": normal[2]},
+        "surface": getattr(surface, "TypeId", None),
+        "wire_count": wire_count,
+        "edge_count": edge_count,
+        "origin": {"x": origin[0], "y": origin[1], "z": origin[2]},
+        "normal_vec": {"x": normal[0], "y": normal[1], "z": normal[2]},
+        "u": {"x": u[0], "y": u[1], "z": u[2]},
+        "v": {"x": v[0], "y": v[1], "z": v[2]},
+        "plane": {"a": normal[0], "b": normal[1], "c": normal[2], "d": d},
+        "outer_loop": outer_loop,
+        "inner_loops": inner_loops,
+        "tol": ptol,
+        "scale": scale,
+    }
+
+
 def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
     """Prepare a referenced face for FEM analysis.
 
@@ -18586,7 +18927,8 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
 
     document_id = params.get("document_id") or ""
     object_name = params.get("object_name") or ""
-    face_subname = params.get("face_subname") or ""
+    fixed_face_name = params.get("fixed_face") or ""
+    load_face_name = params.get("load_face") or ""
     workspace_str = params.get("workspace") or ""
 
     try:
@@ -18596,8 +18938,10 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
 
     if not object_name.strip():
         return {"ok": False, "op": "fem_prepare", "error": "object_name must not be empty."}
-    if not face_subname.strip():
-        return {"ok": False, "op": "fem_prepare", "error": "face_subname must not be empty."}
+    if not fixed_face_name.strip():
+        return {"ok": False, "op": "fem_prepare", "error": "fixed_face must not be empty."}
+    if not load_face_name.strip():
+        return {"ok": False, "op": "fem_prepare", "error": "load_face must not be empty."}
 
     try:
         wks = (
@@ -18623,56 +18967,25 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
         if shape is None or shape.isNull():
             return {"ok": False, "op": "fem_prepare", "error": "object has no valid shape: %s" % object_name}
 
-        # Resolve the face subelement by name (e.g. "Face1").
-        face = getattr(shape, face_subname, None)
-        if face is None or not hasattr(face, "Surface") or not hasattr(face, "Wires"):
-            return {"ok": False, "op": "fem_prepare", "error": "invalid_face"}
-
-        # Planarity check: surface must be Part::GeomPlane.
-        surface = getattr(face, "Surface", None)
-        if getattr(surface, "TypeId", "") != "Part::GeomPlane":
-            return {"ok": False, "op": "fem_prepare", "error": "non_planar_face"}
-
-        # Boundary check: every edge in every wire must be a straight line (Part::GeomLine).
-        wire_count = 0
-        edge_count = 0
+        # Characteristic geometric scale for tolerance selection.
         try:
-            wires = list(face.Wires) or []
+            scale = float(shape.BoundBox.DiagonalLength)
         except Exception:
-            wires = []
-        for wire in wires:
-            wire_count += 1
-            try:
-                edges = list(wire.Edges) or []
-            except Exception:
-                edges = []
-            for edge in edges:
-                edge_count += 1
-                curve = getattr(edge, "Curve", None)
-                if getattr(curve, "TypeId", "") != "Part::GeomLine":
-                    return {"ok": False, "op": "fem_prepare", "error": "curved_boundary_unsupported"}
+            scale = 0.0
+        if scale <= 0.0:
+            scale = 1.0
 
-        # Face metadata.
-        area = None
-        center = None
-        normal = None
+        # Resolve and independently validate both referenced faces.
         try:
-            area = float(face.Area)
-        except Exception:
-            pass
+            geom_fixed = _fem_validate_face(shape, fixed_face_name, scale)
+        except ValueError as exc:
+            return {"ok": False, "op": "fem_prepare", "error": str(exc)}
         try:
-            com = getattr(face, "CenterOfMass", None)
-            if com is not None:
-                center = {"x": float(com.x), "y": float(com.y), "z": float(com.z)}
-        except Exception:
-            pass
-        try:
-            axis = getattr(surface, "Axis", None)
-            if axis is not None:
-                normal = {"x": float(axis.x), "y": float(axis.y), "z": float(axis.z)}
-        except Exception:
-            pass
+            geom_load = _fem_validate_face(shape, load_face_name, scale)
+        except ValueError as exc:
+            return {"ok": False, "op": "fem_prepare", "error": str(exc)}
 
+        # Bounding box of the source solid (kept for record compatibility).
         bb = None
         try:
             shape_bb = shape.BoundBox
@@ -18701,9 +19014,14 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
         brep_path = ws_mod.fem_brep_path(wks, normalized, new_generation)
         record_path = ws_mod.fem_record_path(wks, normalized, new_generation)
 
-        # Export the face to BREP.
+        # Export both referenced faces to BREP (deduped when identical).
+        fixed_face_obj = getattr(shape, fixed_face_name)
+        load_face_obj = getattr(shape, load_face_name)
+        export_objs = [fixed_face_obj]
+        if load_face_obj is not fixed_face_obj:
+            export_objs.append(load_face_obj)
         try:
-            _Part.export([face], str(brep_path))
+            _Part.export(export_objs, str(brep_path))
         except Exception as exc:
             return {"ok": False, "op": "fem_prepare", "error": "brep export failed: %s" % exc}
 
@@ -18716,21 +19034,16 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
         record = {
             "document_id": normalized,
             "object_name": obj.Name,
-            "face_subname": face_subname,
             "generation": new_generation,
             "status": "geometry_valid",
             "usable": False,
             "prepared_at": prepared_at,
             "brep_path": str(brep_path),
             "record_path": str(record_path),
-            "face": {
-                "area": area,
-                "center": center,
-                "normal": normal,
-                "surface": getattr(surface, "TypeId", None),
-                "wire_count": wire_count,
-                "edge_count": edge_count,
-            },
+            "fixed_face": geom_fixed,
+            "load_face": geom_load,
+            "face": geom_fixed,  # backward-compat single-face view (fixed face)
+            "face_subname": fixed_face_name,  # backward-compat alias to fixed face
             "bounding_box": bb,
         }
         record_tmp = record_path.with_suffix(".json.tmp")
@@ -18745,7 +19058,9 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
             "usable": False,
             "last_prepared_at": prepared_at,
             "object_name": obj.Name,
-            "face_subname": face_subname,
+            "fixed_face": fixed_face_name,
+            "load_face": load_face_name,
+            "face_subname": fixed_face_name,  # backward-compat alias to fixed face
             "brep_path": str(brep_path),
             "record_path": str(record_path),
         }
@@ -18762,7 +19077,10 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
             "generation": new_generation,
             "status": "geometry_valid",
             "usable": False,
+            "fixed_face": record["fixed_face"],
+            "load_face": record["load_face"],
             "face": record["face"],
+            "face_subname": record["face_subname"],
             "bounding_box": bb,
             "success": True,
         }}

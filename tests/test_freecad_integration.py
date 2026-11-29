@@ -10982,7 +10982,7 @@ def test_real_freecad_manufacturing_import_stl_step6_regression(tmp_path):
 
 @requires_freecad
 def test_real_freecad_fem_prepare(tmp_path):
-    """FEM prepare on a planar box face: valid, artifacts written, generation increments, revision unchanged."""
+    """FEM prepare on two planar box faces: fixed + load, artifacts, generation, revision unchanged."""
     import json, os
     from pathlib import Path
     workspace = str(tmp_path)
@@ -10994,7 +10994,10 @@ def test_real_freecad_fem_prepare(tmp_path):
     meta_path = Path(workspace) / "doc.meta.json"
     rev_before = json.loads(meta_path.read_text(encoding="utf-8")).get("revision")
 
-    r = bridge.run("fem_prepare", {"document_id": "doc", "object_name": "B", "face_subname": "Face1", "workspace": workspace})
+    r = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+    })
     assert r.get("success") is True
     assert r.get("document_id") == "doc"
     assert r.get("status") == "geometry_valid"
@@ -11002,18 +11005,39 @@ def test_real_freecad_fem_prepare(tmp_path):
     assert r.get("generation") == 1
     assert r.get("brep_path") and os.path.isfile(r.get("brep_path")) and os.path.getsize(r.get("brep_path")) > 0
     assert r.get("record_path") and os.path.isfile(r.get("record_path"))
+
+    # Both faces independently resolved; both planar rectangles.
+    fixed = r.get("fixed_face") or {}
+    load = r.get("load_face") or {}
+    assert fixed.get("surface") == "Part::GeomPlane"
+    assert load.get("surface") == "Part::GeomPlane"
+    assert fixed.get("wire_count") == 1 and fixed.get("edge_count") == 4
+    assert load.get("wire_count") == 1 and load.get("edge_count") == 4
+    assert fixed.get("area") is not None and fixed.get("area") > 0
+    assert load.get("area") is not None and load.get("area") > 0
+    assert r.get("bounding_box") is not None
+
+    # Backward-compat single-face view reflects the fixed face.
     face = r.get("face") or {}
     assert face.get("surface") == "Part::GeomPlane"
-    assert face.get("wire_count") == 1
-    assert face.get("edge_count") == 4
-    assert face.get("area") is not None and face.get("area") > 0
-    assert r.get("bounding_box") is not None
+    assert face.get("area") == fixed.get("area")
+
+    # Legacy face_subname alias preserved in result and meta sidecar.
+    assert r.get("face_subname") == "Face1"
+    fem_meta_path = Path(workspace) / "fem" / "doc" / "meta.json"
+    meta = json.loads(fem_meta_path.read_text(encoding="utf-8"))
+    assert meta.get("face_subname") == "Face1"
+    assert meta.get("fixed_face") == "Face1"
+    assert meta.get("load_face") == "Face6"
 
     rev_after = json.loads(meta_path.read_text(encoding="utf-8")).get("revision")
     assert rev_after == rev_before
 
     # Generation increments on re-prepare; both artifacts retained.
-    r2 = bridge.run("fem_prepare", {"document_id": "doc", "object_name": "B", "face_subname": "Face1", "workspace": workspace})
+    r2 = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+    })
     assert r2.get("generation") == 2
     assert r2.get("status") == "geometry_valid"
     fem_dir = Path(workspace) / "fem" / "doc"
@@ -11027,33 +11051,103 @@ def test_real_freecad_fem_prepare(tmp_path):
     assert meta.get("status") == "geometry_valid"
     assert meta.get("usable") is False
 
-    # Direct MCP request-validation path.
+    # Direct MCP request-validation path (direct.py validates all request fields,
+    # including material/mesh fields deferred to later passes).
     from freecad_mcp.app.direct import validate_direct_request
-    validate_direct_request("fem_prepare", {"document_id": "doc", "object_name": "B", "fixed_face": "Face1", "load_face": "Face2", "young_modulus": 200000, "poisson_ratio": 0.3, "load_direction": "Z", "load_magnitude": 1000, "mesh_size": 2.0})
+    base = {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6",
+        "young_modulus": 200000.0, "poisson_ratio": 0.3,
+        "load_direction": "Z", "load_magnitude": 100.0, "mesh_size": 2.0,
+    }
+    validate_direct_request("fem_prepare", dict(base))
     try:
-        validate_direct_request("fem_prepare", {"document_id": "doc", "object_name": "B", "fixed_face": "", "load_face": "Face2", "young_modulus": 200000, "poisson_ratio": 0.3, "load_direction": "Z", "load_magnitude": 1000, "mesh_size": 2.0})
+        validate_direct_request("fem_prepare", dict(base, fixed_face=""))
         assert False, "Empty fixed_face should raise"
     except ValueError:
         pass
     try:
-        validate_direct_request("fem_prepare", {"object_name": "B", "fixed_face": "Face1", "load_face": "Face2", "young_modulus": 200000, "poisson_ratio": 0.3, "load_direction": "Z", "load_magnitude": 1000, "mesh_size": 2.0})
+        validate_direct_request("fem_prepare", {k: v for k, v in base.items() if k != "document_id"})
         assert False, "Missing document_id should raise"
     except ValueError:
         pass
 
 
 @requires_freecad
+def test_real_freecad_fem_prepare_determinism_and_projection(tmp_path):
+    """Local frame and 2D->3D projection are deterministic across repeated prepares."""
+    import os
+    from pathlib import Path
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    r1 = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face1", "workspace": workspace,
+    })
+    r2 = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face1", "workspace": workspace,
+    })
+
+    g1 = r1.get("fixed_face") or {}
+    g2 = r2.get("fixed_face") or {}
+
+    # Deterministic frame across repeated runs.
+    assert g1.get("origin") == g2.get("origin")
+    assert g1.get("u") == g2.get("u")
+    assert g1.get("v") == g2.get("v")
+    assert g1.get("normal_vec") == g2.get("normal_vec")
+    assert g1.get("plane") == g2.get("plane")
+
+    # Deterministic loop ordering.
+    assert g1.get("outer_loop") == g2.get("outer_loop")
+    assert g1.get("inner_loops") == g2.get("inner_loops")
+
+    # Right-handed frame: u x v aligned with normal.
+    def dot(a, b):
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+    def cross(a, b):
+        return (a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0])
+
+    def dv(d):
+        return (d["x"], d["y"], d["z"])
+
+    U = dv(g1["u"]); V = dv(g1["v"]); N = dv(g1["normal_vec"])
+    assert dot(cross(U, V), N) > 0.99
+
+    # 3D->2D projection round-trip: origin + s*u + t*v == vertex.
+    O = dv(g1["origin"])
+    loop = g1.get("outer_loop") or {}
+    for v3d, v2d in zip(loop.get("vertices_3d", []), loop.get("vertices_2d", [])):
+        s, t = v2d[0], v2d[1]
+        recon = (O[0] + s * U[0] + t * V[0],
+                 O[1] + s * U[1] + t * V[1],
+                 O[2] + s * U[2] + t * V[2])
+        for i in range(3):
+            assert abs(recon[i] - v3d[i]) < 1e-6
+
+
+@requires_freecad
 def test_real_freecad_fem_prepare_invalid_face(tmp_path):
-    """FEM prepare on a non-existent face raises invalid_face."""
+    """FEM prepare on a non-existent fixed face raises invalid_face."""
     workspace = str(tmp_path)
     bridge = FreeCadBridge.from_settings(_settings())
     bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
     bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 5, "width": 5, "height": 5})
     try:
-        bridge.run("fem_prepare", {"document_id": "doc", "object_name": "B", "face_subname": "Face99", "workspace": workspace})
-        assert False, "Non-existent face should raise"
-    except Exception:
-        pass
+        bridge.run("fem_prepare", {
+            "document_id": "doc", "object_name": "B",
+            "fixed_face": "Face99", "load_face": "Face1", "workspace": workspace,
+        })
+        assert False, "Non-existent fixed face should raise"
+    except Exception as exc:
+        assert "invalid_face" in str(exc), str(exc)
 
 
 @requires_freecad
@@ -11064,12 +11158,14 @@ def test_real_freecad_fem_prepare_curved_and_non_planar(tmp_path):
     bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
     bridge.run("create_cylinder", {"document_id": "doc", "workspace": workspace, "object_name": "C", "radius": 4, "height": 10})
 
-    # Try each face to find the planar-circular and curved-side faces.
     curved_found = False
     non_planar_found = False
     for face_subname in ("Face1", "Face2", "Face3"):
         try:
-            bridge.run("fem_prepare", {"document_id": "doc", "object_name": "C", "face_subname": face_subname, "workspace": workspace})
+            bridge.run("fem_prepare", {
+                "document_id": "doc", "object_name": "C",
+                "fixed_face": face_subname, "load_face": face_subname, "workspace": workspace,
+            })
             assert False, f"{face_subname} should not prepare successfully"
         except Exception as exc:
             msg = str(exc)
@@ -11079,3 +11175,395 @@ def test_real_freecad_fem_prepare_curved_and_non_planar(tmp_path):
                 non_planar_found = True
     assert curved_found, "Expected a curved_boundary_unsupported error from a circular face"
     assert non_planar_found, "Expected a non_planar_face error from the cylinder side face"
+
+
+# --- Pure geometry-helper unit tests (no FreeCAD required) ---
+
+def _vec(x, y, z):
+    class V:
+        def __init__(self, x, y, z):
+            self.x, self.y, self.z = x, y, z
+    return V(x, y, z)
+
+
+def _vertex(p):
+    class Vtx:
+        def __init__(self, p):
+            self.Point = p
+    return Vtx(p)
+
+
+def _edge(p0, p1, curved=False):
+    class Line:
+        TypeId = "Part::GeomLine"
+
+    class Circle:
+        TypeId = "Part::GeomCircle"
+
+    class Edge:
+        def __init__(self):
+            self.Vertexes = [_vertex(p0), _vertex(p1)]
+            self.Curve = Circle() if curved else Line()
+
+    return Edge()
+
+
+def _wire(edges):
+    class Wire:
+        def __init__(self):
+            self.Edges = list(edges)
+    return Wire()
+
+
+def _surface(origin, normal):
+    class Surf:
+        TypeId = "Part::GeomPlane"
+
+        def __init__(self):
+            self.Location = _vec(*origin)
+            self.Axis = _vec(*normal)
+    return Surf()
+
+
+def _face(surface, wires, area=1.0):
+    class Face:
+        def __init__(self):
+            self.Surface = surface
+            self.Wires = wires
+            self.Area = area
+            self.CenterOfMass = _vec(0, 0, 0)
+            self.OuterWire = wires[0] if wires else None
+    return Face()
+
+
+def _shape(faces):
+    class Shape:
+        pass
+
+    s = Shape()
+    for i, f in enumerate(faces, 1):
+        setattr(s, "Face%d" % i, f)
+    return s
+
+
+def _rect_face(origin, size_x, size_y, normal=(0.0, 0.0, 1.0), holes=None):
+    """Build a rectangular face in a plane with the given normal.
+
+    Outer loop corners are CCW when viewed along *normal*.
+    """
+    import math as _m
+
+    ox, oy, oz = origin
+    nx, ny, nz = normal
+
+    def dot(a, b):
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+    def cross(a, b):
+        return (a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0])
+
+    n = (nx, ny, nz)
+    norm = _m.sqrt(dot(n, n))
+    n = (n[0] / norm, n[1] / norm, n[2] / norm)
+    refs = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
+    ref = min(refs, key=lambda r: abs(dot(r, n)))
+    u = cross(ref, n)
+    un = _m.sqrt(dot(u, u))
+    u = (u[0] / un, u[1] / un, u[2] / un)
+    v = cross(n, u)
+
+    def pt(a, b):
+        return _vec(ox + a * u[0] + b * v[0],
+                    oy + a * u[1] + b * v[1],
+                    oz + a * u[2] + b * v[2])
+
+    corners = [pt(0, 0), pt(size_x, 0), pt(size_x, size_y), pt(0, size_y)]
+    edges = [_edge(corners[i], corners[(i + 1) % 4]) for i in range(4)]
+    wires = [_wire(edges)]
+    if holes:
+        for h in holes:
+            hx, hy, hs, ht = h
+            hcorners = [pt(hx, hy), pt(hx + hs, hy), pt(hx + hs, hy + ht), pt(hx, hy + ht)]
+            hedges = [_edge(hcorners[(i + 1) % 4], hcorners[i]) for i in range(4)]
+            wires.append(_wire(hedges))
+    return _face(_surface(origin, normal), wires, area=size_x * size_y)
+
+
+def test_fem_validate_face_valid_rectangle():
+    from freecad_mcp.freecad_bridge.runner import _fem_validate_face
+
+    face = _rect_face((0.0, 0.0, 0.0), 10.0, 10.0)
+    shape = _shape([face])
+    geom = _fem_validate_face(shape, "Face1", 20.0)
+    assert geom["surface"] == "Part::GeomPlane"
+    assert geom["wire_count"] == 1
+    assert geom["edge_count"] == 4
+    outer = geom["outer_loop"]
+    assert outer["closed"] is True
+    assert len(outer["vertices_3d"]) == 5  # closed: first == last
+    assert abs(outer["area"]) > 1.0
+    assert geom["inner_loops"] == []
+
+    # Right-handed frame: u x v == normal.
+    u = (geom["u"]["x"], geom["u"]["y"], geom["u"]["z"])
+    v = (geom["v"]["x"], geom["v"]["y"], geom["v"]["z"])
+    nn = (geom["normal_vec"]["x"], geom["normal_vec"]["y"], geom["normal_vec"]["z"])
+
+    def cross(a, b):
+        return (a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0])
+
+    c = cross(u, v)
+    assert abs(c[0] - nn[0]) < 1e-9 and abs(c[1] - nn[1]) < 1e-9 and abs(c[2] - nn[2]) < 1e-9
+
+    # Projection round-trip: origin + s*u + t*v == vertex.
+    O = (geom["origin"]["x"], geom["origin"]["y"], geom["origin"]["z"])
+    for v3d, v2d in zip(outer["vertices_3d"], outer["vertices_2d"]):
+        s, t = v2d[0], v2d[1]
+        recon = (O[0] + s * u[0] + t * v[0],
+                 O[1] + s * u[1] + t * v[1],
+                 O[2] + s * u[2] + t * v[2])
+        for i in range(3):
+            assert abs(recon[i] - v3d[i]) < 1e-6
+
+
+def test_fem_validate_face_deterministic():
+    from freecad_mcp.freecad_bridge.runner import _fem_validate_face
+
+    face = _rect_face((1.0, 2.0, 3.0), 7.0, 5.0)
+    shape = _shape([face])
+    g1 = _fem_validate_face(shape, "Face1", 15.0)
+    g2 = _fem_validate_face(shape, "Face1", 15.0)
+    assert g1 == g2  # fully deterministic
+
+
+def test_fem_validate_face_face_with_hole():
+    from freecad_mcp.freecad_bridge.runner import _fem_validate_face
+
+    face = _rect_face((0.0, 0.0, 0.0), 10.0, 10.0, holes=[(3.0, 3.0, 2.0, 2.0)])
+    shape = _shape([face])
+    geom = _fem_validate_face(shape, "Face1", 20.0)
+    assert geom["wire_count"] == 2
+    assert len(geom["inner_loops"]) == 1
+    # Outer loop is the larger area loop.
+    assert abs(geom["outer_loop"]["area"]) > abs(geom["inner_loops"][0]["area"])
+
+
+def test_fem_validate_face_missing_face():
+    from freecad_mcp.freecad_bridge.runner import _fem_validate_face
+
+    face = _rect_face((0.0, 0.0, 0.0), 10.0, 10.0)
+    shape = _shape([face])
+    try:
+        _fem_validate_face(shape, "Face99", 20.0)
+        assert False, "Missing face should raise invalid_face"
+    except ValueError as exc:
+        assert str(exc) == "invalid_face"
+
+
+def test_fem_validate_face_non_planar_surface():
+    from freecad_mcp.freecad_bridge.runner import _fem_validate_face
+
+    face = _rect_face((0.0, 0.0, 0.0), 10.0, 10.0)
+    face.Surface.TypeId = "Part::GeomCylinder"  # not a plane
+    shape = _shape([face])
+    try:
+        _fem_validate_face(shape, "Face1", 20.0)
+        assert False, "Non-planar surface should raise non_planar_face"
+    except ValueError as exc:
+        assert str(exc) == "non_planar_face"
+
+
+def test_fem_validate_face_curved_boundary():
+    from freecad_mcp.freecad_bridge.runner import _fem_validate_face
+
+    face = _rect_face((0.0, 0.0, 0.0), 10.0, 10.0)
+    edges = list(face.Wires[0].Edges)
+    edges[-1] = _edge(edges[-1].Vertexes[0].Point, edges[-1].Vertexes[1].Point, curved=True)
+    face.Wires = [_wire(edges)]
+    shape = _shape([face])
+    try:
+        _fem_validate_face(shape, "Face1", 20.0)
+        assert False, "Curved boundary should raise curved_boundary_unsupported"
+    except ValueError as exc:
+        assert str(exc) == "curved_boundary_unsupported"
+
+
+def test_fem_validate_face_zero_length_edge():
+    from freecad_mcp.freecad_bridge.runner import _fem_validate_face
+
+    face = _rect_face((0.0, 0.0, 0.0), 10.0, 10.0)
+    edges = list(face.Wires[0].Edges)
+    edges[0] = _edge(edges[0].Vertexes[0].Point, edges[0].Vertexes[0].Point)  # zero length
+    face.Wires = [_wire(edges)]
+    shape = _shape([face])
+    try:
+        _fem_validate_face(shape, "Face1", 20.0)
+        assert False, "Zero-length edge should raise invalid_face"
+    except ValueError as exc:
+        assert str(exc) == "invalid_face"
+
+
+def test_fem_validate_face_self_intersecting_bowtie():
+    from freecad_mcp.freecad_bridge.runner import _fem_validate_face
+
+    # Bowtie quad: edges 0 and 2 cross at the centre.
+    pts = [(_vec(0, 0, 0), _vec(10, 10, 0)), (_vec(10, 10, 0), _vec(0, 10, 0)),
+           (_vec(0, 10, 0), _vec(10, 0, 0)), (_vec(10, 0, 0), _vec(0, 0, 0))]
+    edges = [_edge(p0, p1) for p0, p1 in pts]
+    face = _face(_surface((0, 0, 0), (0, 0, 1)), [_wire(edges)], area=1.0)
+    shape = _shape([face])
+    try:
+        _fem_validate_face(shape, "Face1", 20.0)
+        assert False, "Self-intersecting loop should raise invalid_face"
+    except ValueError as exc:
+        assert str(exc) == "invalid_face"
+
+
+def test_fem_validate_face_zero_area_collinear():
+    from freecad_mcp.freecad_bridge.runner import _fem_validate_face
+
+    pts = [(_vec(0, 0, 0), _vec(10, 0, 0)), (_vec(10, 0, 0), _vec(20, 0, 0)),
+           (_vec(20, 0, 0), _vec(0, 0, 0))]
+    edges = [_edge(p0, p1) for p0, p1 in pts]
+    face = _face(_surface((0, 0, 0), (0, 0, 1)), [_wire(edges)], area=1.0)
+    shape = _shape([face])
+    try:
+        _fem_validate_face(shape, "Face1", 20.0)
+        assert False, "Zero-area loop should raise invalid_face"
+    except ValueError as exc:
+        assert str(exc) == "invalid_face"
+
+
+def test_fem_validate_face_non_coplanar_loop():
+    from freecad_mcp.freecad_bridge.runner import _fem_validate_face
+
+    face = _rect_face((0.0, 0.0, 0.0), 10.0, 10.0)
+    # Move the last outer vertex off the XY plane.
+    edges = list(face.Wires[0].Edges)
+    last = edges[-1]
+    v0 = last.Vertexes[0].Point
+    edges[-1] = _edge(v0, _vec(0.0, 10.0, 5.0))  # z=5 off plane
+    face.Wires = [_wire(edges)]
+    shape = _shape([face])
+    try:
+        _fem_validate_face(shape, "Face1", 20.0)
+        assert False, "Non-coplanar loop should raise invalid_face"
+    except ValueError as exc:
+        assert str(exc) == "invalid_face"
+
+
+def test_fem_validate_face_loop_orientation_deterministic():
+    from freecad_mcp.freecad_bridge.runner import _fem_validate_face
+
+    # Reference rectangle with a known edge order.
+    face = _rect_face((0.0, 0.0, 0.0), 10.0, 10.0)
+    shape = _shape([face])
+    g_ref = _fem_validate_face(shape, "Face1", 20.0)
+    assert g_ref["outer_loop"]["area"] > 0.0  # outer loop: CCW along normal
+
+    edges = list(face.Wires[0].Edges)
+
+    # Test 1: same edges, scrambled enumeration order.
+    scrambled = [edges[2], edges[0], edges[3], edges[1]]
+    face_s = _face(face.Surface, [_wire(scrambled)], area=face.Area)
+    shape_s = _shape([face_s])
+    g_s = _fem_validate_face(shape_s, "Face1", 20.0)
+    assert g_s == g_ref  # identical: vertices, 2D projection, signed area
+
+    # Test 2: same edges, all directions reversed.
+    reversed_edges = [_edge(e.Vertexes[1].Point, e.Vertexes[0].Point) for e in edges]
+    face_r = _face(face.Surface, [_wire(reversed_edges)], area=face.Area)
+    shape_r = _shape([face_r])
+    g_r = _fem_validate_face(shape_r, "Face1", 20.0)
+    assert g_r == g_ref
+
+    # Test 3: mixed scrambled order with mixed reversed directions.
+    mixed = [reversed_edges[1], reversed_edges[3], reversed_edges[0], reversed_edges[2]]
+    face_m = _face(face.Surface, [_wire(mixed)], area=face.Area)
+    shape_m = _shape([face_m])
+    g_m = _fem_validate_face(shape_m, "Face1", 20.0)
+    assert g_m == g_ref
+
+    # Inner loop (hole) must have negative signed area; outer loop positive.
+    face_hole = _rect_face((0.0, 0.0, 0.0), 10.0, 10.0, holes=[(3.0, 3.0, 2.0, 2.0)])
+    shape_hole = _shape([face_hole])
+    g_hole = _fem_validate_face(shape_hole, "Face1", 20.0)
+    assert len(g_hole["inner_loops"]) == 1
+    assert g_hole["outer_loop"]["area"] > 0.0
+    assert g_hole["inner_loops"][0]["area"] < 0.0
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare_holed_face(tmp_path):
+    """FEM prepare on a planar face with an inner loop (hole) via real FreeCAD.
+
+    Creates a box, subtracts a smaller intersecting box to produce a face with
+    a rectangular hole (2 wires), then locates that face by trying each FaceN
+    and checking wire_count == 2.
+    """
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {
+        "document_id": "doc", "workspace": workspace,
+        "object_name": "B", "length": 10, "width": 10, "height": 10,
+    })
+    bridge.run("create_box", {
+        "document_id": "doc", "workspace": workspace,
+        "object_name": "C", "length": 2, "width": 2, "height": 5,
+        "x": 4.0, "y": 4.0, "z": 8.0,
+    })
+    r_cut = bridge.run("boolean_cut", {
+        "document_id": "doc", "workspace": workspace,
+        "base_object": "B", "tool_object": "C", "result_name": "Cut1",
+    })
+    result_obj_name = r_cut["object_name"]
+
+    # Locate the holed face: the one with wire_count == 2 (outer + inner).
+    holed_face_name = None
+    holed_geom = None
+    for face_num in range(1, 11):
+        face_name = f"Face{face_num}"
+        try:
+            r = bridge.run("fem_prepare", {
+                "document_id": "doc", "object_name": result_obj_name,
+                "fixed_face": face_name, "load_face": face_name, "workspace": workspace,
+            })
+        except Exception:
+            continue
+        if r.get("success"):
+            fixed = r.get("fixed_face") or {}
+            if fixed.get("wire_count") == 2:
+                holed_face_name = face_name
+                holed_geom = fixed
+                break
+
+    assert holed_face_name is not None, "No holed face (wire_count==2) found on Cut1"
+    inner_loops = holed_geom.get("inner_loops") or []
+    assert len(inner_loops) == 1, inner_loops
+    assert holed_geom.get("outer_loop", {}).get("area", 0) > 0
+    assert inner_loops[0].get("area", 0) < 0
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare_load_face_invalid(tmp_path):
+    """fixed_face valid, load_face nonexistent -> invalid_face (not hidden by fixed-face success)."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {
+        "document_id": "doc", "workspace": workspace,
+        "object_name": "B", "length": 5, "width": 5, "height": 5,
+    })
+    try:
+        bridge.run("fem_prepare", {
+            "document_id": "doc", "object_name": "B",
+            "fixed_face": "Face1", "load_face": "Face99", "workspace": workspace,
+        })
+        assert False, "Invalid load face should fail"
+    except Exception as exc:
+        assert "invalid_face" in str(exc), str(exc)
