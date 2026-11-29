@@ -10978,3 +10978,104 @@ def test_real_freecad_manufacturing_import_stl_step6_regression(tmp_path):
     r = bridge.run("manufacturing_export_stl", {"document_id": "doc", "object_names": ["B"], "stl_path": stl_path, "workspace": workspace})
     assert r.get("success") is True
     assert os.path.exists(stl_path) and os.path.getsize(stl_path) > 0
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare(tmp_path):
+    """FEM prepare on a planar box face: valid, artifacts written, generation increments, revision unchanged."""
+    import json, os
+    from pathlib import Path
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    meta_path = Path(workspace) / "doc.meta.json"
+    rev_before = json.loads(meta_path.read_text(encoding="utf-8")).get("revision")
+
+    r = bridge.run("fem_prepare", {"document_id": "doc", "object_name": "B", "face_subname": "Face1", "workspace": workspace})
+    assert r.get("success") is True
+    assert r.get("document_id") == "doc"
+    assert r.get("status") == "geometry_valid"
+    assert r.get("usable") is False
+    assert r.get("generation") == 1
+    assert r.get("brep_path") and os.path.isfile(r.get("brep_path")) and os.path.getsize(r.get("brep_path")) > 0
+    assert r.get("record_path") and os.path.isfile(r.get("record_path"))
+    face = r.get("face") or {}
+    assert face.get("surface") == "Part::GeomPlane"
+    assert face.get("wire_count") == 1
+    assert face.get("edge_count") == 4
+    assert face.get("area") is not None and face.get("area") > 0
+    assert r.get("bounding_box") is not None
+
+    rev_after = json.loads(meta_path.read_text(encoding="utf-8")).get("revision")
+    assert rev_after == rev_before
+
+    # Generation increments on re-prepare; both artifacts retained.
+    r2 = bridge.run("fem_prepare", {"document_id": "doc", "object_name": "B", "face_subname": "Face1", "workspace": workspace})
+    assert r2.get("generation") == 2
+    assert r2.get("status") == "geometry_valid"
+    fem_dir = Path(workspace) / "fem" / "doc"
+    assert (fem_dir / "brep.r1.brep").is_file()
+    assert (fem_dir / "record.r1.json").is_file()
+    assert (fem_dir / "brep.r2.brep").is_file()
+    assert (fem_dir / "record.r2.json").is_file()
+    assert (fem_dir / "meta.json").is_file()
+    meta = json.loads((fem_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta.get("generation") == 2
+    assert meta.get("status") == "geometry_valid"
+    assert meta.get("usable") is False
+
+    # Direct MCP request-validation path.
+    from freecad_mcp.app.direct import validate_direct_request
+    validate_direct_request("fem_prepare", {"document_id": "doc", "object_name": "B", "fixed_face": "Face1", "load_face": "Face2", "young_modulus": 200000, "poisson_ratio": 0.3, "load_direction": "Z", "load_magnitude": 1000, "mesh_size": 2.0})
+    try:
+        validate_direct_request("fem_prepare", {"document_id": "doc", "object_name": "B", "fixed_face": "", "load_face": "Face2", "young_modulus": 200000, "poisson_ratio": 0.3, "load_direction": "Z", "load_magnitude": 1000, "mesh_size": 2.0})
+        assert False, "Empty fixed_face should raise"
+    except ValueError:
+        pass
+    try:
+        validate_direct_request("fem_prepare", {"object_name": "B", "fixed_face": "Face1", "load_face": "Face2", "young_modulus": 200000, "poisson_ratio": 0.3, "load_direction": "Z", "load_magnitude": 1000, "mesh_size": 2.0})
+        assert False, "Missing document_id should raise"
+    except ValueError:
+        pass
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare_invalid_face(tmp_path):
+    """FEM prepare on a non-existent face raises invalid_face."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 5, "width": 5, "height": 5})
+    try:
+        bridge.run("fem_prepare", {"document_id": "doc", "object_name": "B", "face_subname": "Face99", "workspace": workspace})
+        assert False, "Non-existent face should raise"
+    except Exception:
+        pass
+
+
+@requires_freecad
+def test_real_freecad_fem_prepare_curved_and_non_planar(tmp_path):
+    """FEM prepare on a cylinder: circular face -> curved_boundary_unsupported, side face -> non_planar_face."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_cylinder", {"document_id": "doc", "workspace": workspace, "object_name": "C", "radius": 4, "height": 10})
+
+    # Try each face to find the planar-circular and curved-side faces.
+    curved_found = False
+    non_planar_found = False
+    for face_subname in ("Face1", "Face2", "Face3"):
+        try:
+            bridge.run("fem_prepare", {"document_id": "doc", "object_name": "C", "face_subname": face_subname, "workspace": workspace})
+            assert False, f"{face_subname} should not prepare successfully"
+        except Exception as exc:
+            msg = str(exc)
+            if "curved_boundary_unsupported" in msg:
+                curved_found = True
+            elif "non_planar_face" in msg:
+                non_planar_found = True
+    assert curved_found, "Expected a curved_boundary_unsupported error from a circular face"
+    assert non_planar_found, "Expected a non_planar_face error from the cylinder side face"

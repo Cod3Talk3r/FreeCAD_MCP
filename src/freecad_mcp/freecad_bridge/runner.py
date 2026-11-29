@@ -78,6 +78,7 @@ OP_INSPECT_SKETCH = "inspect_sketch"
 OP_SKETCH_INSPECT_PROFILES = "inspect_sketch_profiles"
 OP_SKETCH_SELECT_PROFILE = "select_sketch_profile"
 OP_SKETCH_DELETE_GEOMETRY = "sketch_delete_geometry"
+OP_FEM_PREPARE = "fem_prepare"
 OP_SKETCH_EDIT_LINE = "sketch_edit_line"
 OP_SKETCH_EDIT_CIRCLE = "sketch_edit_circle"
 OP_SKETCH_EDIT_ELLIPSE = "sketch_edit_ellipse"
@@ -18568,6 +18569,210 @@ def _op_design_table_apply(params):
         except Exception:
             pass
 
+def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
+    """Prepare a referenced face for FEM analysis.
+
+    Validates that the face exists, is planar (Part::GeomPlane surface), and has
+    a boundary composed entirely of straight line segments (Part::GeomLine curves).
+    On success writes a BREP export and a JSON record under
+    ``<workspace>/fem/<document_id>/`` at the next generation, updates the FEM meta
+    sidecar (generation incremented, status geometry_valid, usable false), and does
+    not increment the document revision.
+
+    Error codes: ``invalid_face``, ``non_planar_face``, ``curved_boundary_unsupported``.
+    """
+    import datetime, json
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+
+    document_id = params.get("document_id") or ""
+    object_name = params.get("object_name") or ""
+    face_subname = params.get("face_subname") or ""
+    workspace_str = params.get("workspace") or ""
+
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "op": "fem_prepare", "error": str(exc)}
+
+    if not object_name.strip():
+        return {"ok": False, "op": "fem_prepare", "error": "object_name must not be empty."}
+    if not face_subname.strip():
+        return {"ok": False, "op": "fem_prepare", "error": "face_subname must not be empty."}
+
+    try:
+        wks = (
+            ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+        )
+    except Exception as exc:
+        return {"ok": False, "op": "fem_prepare", "error": "workspace error: %s" % exc}
+
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired", "reacquired"):
+        return {"ok": False, "op": "fem_prepare", "error": ls.get("error", "lock failed")}
+
+    try:
+        import FreeCAD as _FC  # noqa: PLC0415 - imported lazily inside FreeCAD runtime
+        import Part as _Part  # noqa: PLC0415 - Part module needed for face/brep handling
+        doc = _open_existing_document(_FC, wks, normalized)
+        obj = doc.getObject(object_name)
+        if obj is None:
+            return {"ok": False, "op": "fem_prepare", "error": "object not found: %s" % object_name}
+        shape = getattr(obj, "Shape", None)
+        if shape is None or shape.isNull():
+            return {"ok": False, "op": "fem_prepare", "error": "object has no valid shape: %s" % object_name}
+
+        # Resolve the face subelement by name (e.g. "Face1").
+        face = getattr(shape, face_subname, None)
+        if face is None or not hasattr(face, "Surface") or not hasattr(face, "Wires"):
+            return {"ok": False, "op": "fem_prepare", "error": "invalid_face"}
+
+        # Planarity check: surface must be Part::GeomPlane.
+        surface = getattr(face, "Surface", None)
+        if getattr(surface, "TypeId", "") != "Part::GeomPlane":
+            return {"ok": False, "op": "fem_prepare", "error": "non_planar_face"}
+
+        # Boundary check: every edge in every wire must be a straight line (Part::GeomLine).
+        wire_count = 0
+        edge_count = 0
+        try:
+            wires = list(face.Wires) or []
+        except Exception:
+            wires = []
+        for wire in wires:
+            wire_count += 1
+            try:
+                edges = list(wire.Edges) or []
+            except Exception:
+                edges = []
+            for edge in edges:
+                edge_count += 1
+                curve = getattr(edge, "Curve", None)
+                if getattr(curve, "TypeId", "") != "Part::GeomLine":
+                    return {"ok": False, "op": "fem_prepare", "error": "curved_boundary_unsupported"}
+
+        # Face metadata.
+        area = None
+        center = None
+        normal = None
+        try:
+            area = float(face.Area)
+        except Exception:
+            pass
+        try:
+            com = getattr(face, "CenterOfMass", None)
+            if com is not None:
+                center = {"x": float(com.x), "y": float(com.y), "z": float(com.z)}
+        except Exception:
+            pass
+        try:
+            axis = getattr(surface, "Axis", None)
+            if axis is not None:
+                normal = {"x": float(axis.x), "y": float(axis.y), "z": float(axis.z)}
+        except Exception:
+            pass
+
+        bb = None
+        try:
+            shape_bb = shape.BoundBox
+            bb = {
+                "xmin": shape_bb.XMin, "xmax": shape_bb.XMax,
+                "ymin": shape_bb.YMin, "ymax": shape_bb.YMax,
+                "zmin": shape_bb.ZMin, "zmax": shape_bb.ZMax,
+            }
+        except Exception:
+            pass
+
+        # Write artifacts under <workspace>/fem/<document_id>/ at the next generation.
+        fdir = ws_mod.fem_dir(wks, normalized)
+        fdir.mkdir(parents=True, exist_ok=True)
+
+        meta_path = ws_mod.fem_meta_path(wks, normalized)
+        current_meta = {}
+        if meta_path.is_file():
+            try:
+                current_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                current_meta = {}
+        current_generation = int(current_meta.get("generation", 0) or 0)
+        new_generation = current_generation + 1
+
+        brep_path = ws_mod.fem_brep_path(wks, normalized, new_generation)
+        record_path = ws_mod.fem_record_path(wks, normalized, new_generation)
+
+        # Export the face to BREP.
+        try:
+            _Part.export([face], str(brep_path))
+        except Exception as exc:
+            return {"ok": False, "op": "fem_prepare", "error": "brep export failed: %s" % exc}
+
+        if not brep_path.is_file() or brep_path.stat().st_size == 0:
+            return {"ok": False, "op": "fem_prepare", "error": "brep export produced empty file"}
+
+        prepared_at = datetime.datetime.utcnow().isoformat() + "Z"
+
+        # Write the JSON record atomically.
+        record = {
+            "document_id": normalized,
+            "object_name": obj.Name,
+            "face_subname": face_subname,
+            "generation": new_generation,
+            "status": "geometry_valid",
+            "usable": False,
+            "prepared_at": prepared_at,
+            "brep_path": str(brep_path),
+            "record_path": str(record_path),
+            "face": {
+                "area": area,
+                "center": center,
+                "normal": normal,
+                "surface": getattr(surface, "TypeId", None),
+                "wire_count": wire_count,
+                "edge_count": edge_count,
+            },
+            "bounding_box": bb,
+        }
+        record_tmp = record_path.with_suffix(".json.tmp")
+        with open(record_tmp, "w", encoding="utf-8") as f:
+            json.dump(record, f, indent=2)
+        os.replace(record_tmp, record_path)
+
+        # Update the FEM meta sidecar atomically.
+        new_meta = {
+            "generation": new_generation,
+            "status": "geometry_valid",
+            "usable": False,
+            "last_prepared_at": prepared_at,
+            "object_name": obj.Name,
+            "face_subname": face_subname,
+            "brep_path": str(brep_path),
+            "record_path": str(record_path),
+        }
+        meta_tmp = meta_path.with_suffix(".json.tmp")
+        with open(meta_tmp, "w", encoding="utf-8") as f:
+            json.dump(new_meta, f, indent=2)
+        os.replace(meta_tmp, meta_path)
+
+        return {"ok": True, "op": "fem_prepare", "result": {
+            "document_id": normalized,
+            "fem_dir": str(fdir),
+            "brep_path": str(brep_path),
+            "record_path": str(record_path),
+            "generation": new_generation,
+            "status": "geometry_valid",
+            "usable": False,
+            "face": record["face"],
+            "bounding_box": bb,
+            "success": True,
+        }}
+    except Exception as exc:
+        return {"ok": False, "op": "fem_prepare", "error": str(exc)}
+    finally:
+        try: ws_mod.release_lock(lock_path, pid)
+        except Exception: pass
+
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
@@ -18585,6 +18790,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_MANUFACTURING_IMPORT_STL: _op_manufacturing_import_stl,
     OP_MANUFACTURING_EXPORT_STEP: _op_manufacturing_export_step,
     OP_MANUFACTURING_EXPORT_STL: _op_manufacturing_export_stl,
+    OP_FEM_PREPARE: _op_fem_prepare,
     OP_TANK: _op_tank,
     OP_TUBULAR_COIL: _op_tubular_coil,
     OP_SWEEP_WIRE: _op_sweep_wire,

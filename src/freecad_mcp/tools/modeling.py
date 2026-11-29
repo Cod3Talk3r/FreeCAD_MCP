@@ -7162,6 +7162,46 @@ def _register_tools(server: Any, settings: Settings) -> None:
             bounding_box_match=r.get("bounding_box_match"),
         )
 
+    # fem_prepare
+    @server.tool(name="fem_prepare", description="Prepare a referenced face for FEM analysis: validate planarity and straight boundary, write BREP and record artifacts.", structured_output=True)
+    def fem_prepare_tool(params: FemPrepareParams) -> FemPrepareResult:
+        validate_direct_request("fem_prepare", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {
+            "document_id": params.document_id,
+            "object_name": params.object_name,
+            "fixed_face": params.fixed_face,
+            "load_face": params.load_face,
+            "young_modulus": params.young_modulus,
+            "poisson_ratio": params.poisson_ratio,
+            "load_direction": params.load_direction,
+            "load_magnitude": params.load_magnitude,
+            "mesh_size": params.mesh_size,
+            "workspace": params.workspace or "",
+        }
+        result = _run_bridge_op(bridge, "fem_prepare", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        face = r.get("face") or {}
+        return FemPrepareResult(
+            document_id=r.get("document_id", params.document_id),
+            fem_dir=r.get("fem_dir", ""),
+            brep_path=r.get("brep_path", ""),
+            record_path=r.get("record_path", ""),
+            generation=r.get("generation", 0),
+            status=r.get("status", ""),
+            usable=r.get("usable", False),
+            success=r.get("success", False),
+            face_area=face.get("area"),
+            face_center=face.get("center"),
+            face_normal=face.get("normal"),
+            face_surface=face.get("surface"),
+            face_wire_count=face.get("wire_count"),
+            face_edge_count=face.get("edge_count"),
+            bounding_box=r.get("bounding_box"),
+        )
+
     # manufacturing_import_stl
     @server.tool(name="manufacturing_import_stl", description="Import STL into a document as a mesh with provenance manifest.", structured_output=True)
     def manufacturing_import_stl_tool(params: ManufacturingImportStlParams) -> ManufacturingImportStlResult:
@@ -7338,6 +7378,37 @@ class ManufacturingExportStlResult(BaseModel):
     mesh_face_count: Optional[int] = Field(default=None, description="Number of mesh faces in the exported STL.")
     mesh_valid: Optional[bool] = Field(default=None, description="Whether the exported mesh is valid.")
     bounding_box_match: Optional[bool] = Field(default=None, description="Whether the mesh bounding box matches the source within tessellation tolerance.")
+
+
+class FemPrepareParams(BaseModel):
+    document_id: str = Field(description="Document containing the target object.")
+    object_name: str = Field(description="Object carrying the faces to prepare.")
+    fixed_face: str = Field(description="Face subelement name constrained as fixed support (e.g. 'Face1').")
+    load_face: str = Field(description="Face subelement name where the load is applied (e.g. 'Face2').")
+    young_modulus: float = Field(description="Young's modulus in MPa (N/mm^2).")
+    poisson_ratio: float = Field(description="Poisson's ratio (unitless).")
+    load_direction: str = Field(description="Load direction (e.g. 'X', 'Y', 'Z' or a vector description).")
+    load_magnitude: float = Field(description="Load magnitude in N.")
+    mesh_size: float = Field(description="Target mesh size in mm.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace.")
+
+
+class FemPrepareResult(BaseModel):
+    document_id: str
+    fem_dir: str
+    brep_path: str
+    record_path: str
+    generation: int
+    status: str
+    usable: bool
+    success: bool
+    face_area: Optional[float] = Field(default=None, description="Face area in mm^2.")
+    face_center: Optional[dict[str, float]] = Field(default=None, description="Face center of mass {x, y, z} in mm.")
+    face_normal: Optional[dict[str, float]] = Field(default=None, description="Face normal {x, y, z} from the plane axis.")
+    face_surface: Optional[str] = Field(default=None, description="Face surface type id (e.g. 'Part::GeomPlane').")
+    face_wire_count: Optional[int] = Field(default=None, description="Number of wires in the face boundary.")
+    face_edge_count: Optional[int] = Field(default=None, description="Total number of edges across all boundary wires.")
+    bounding_box: Optional[dict[str, float]] = Field(default=None, description="Source shape bounding box.")
 
 
 class ManufacturingImportStlParams(BaseModel):

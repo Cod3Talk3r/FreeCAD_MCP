@@ -959,6 +959,48 @@ def validate_direct_request(op: str, params: Any) -> None:
         stl_path = params.get("stl_path")
         if stl_path is not None and (not isinstance(stl_path, str) or not stl_path.strip()):
             raise ValueError("stl_path must be a non-empty string when provided.")
+    elif op == "fem_prepare":
+        if not str(params.get("document_id", "")).strip():
+            raise ValueError("document_id must not be empty.")
+        if not str(params.get("object_name", "")).strip():
+            raise ValueError("object_name must not be empty.")
+        fixed_face = params.get("fixed_face")
+        if not isinstance(fixed_face, str) or not fixed_face.strip():
+            raise ValueError("fixed_face must be a non-empty string (e.g. 'Face1').")
+        load_face = params.get("load_face")
+        if not isinstance(load_face, str) or not load_face.strip():
+            raise ValueError("load_face must be a non-empty string (e.g. 'Face2').")
+        try:
+            young_modulus_val = float(params.get("young_modulus"))
+        except (TypeError, ValueError):
+            raise ValueError("young_modulus must be a finite number.")
+        if not math.isfinite(young_modulus_val):
+            raise ValueError("young_modulus must be a finite number.")
+        if young_modulus_val <= 0:
+            raise ValueError("young_modulus must be positive.")
+        try:
+            poisson_ratio_val = float(params.get("poisson_ratio"))
+        except (TypeError, ValueError):
+            raise ValueError("poisson_ratio must be a finite number.")
+        if not math.isfinite(poisson_ratio_val):
+            raise ValueError("poisson_ratio must be a finite number.")
+        load_direction = params.get("load_direction")
+        if not isinstance(load_direction, str) or not load_direction.strip():
+            raise ValueError("load_direction must be a non-empty string.")
+        try:
+            load_magnitude_val = float(params.get("load_magnitude"))
+        except (TypeError, ValueError):
+            raise ValueError("load_magnitude must be a finite number.")
+        if not math.isfinite(load_magnitude_val):
+            raise ValueError("load_magnitude must be a finite number.")
+        try:
+            mesh_size_val = float(params.get("mesh_size"))
+        except (TypeError, ValueError):
+            raise ValueError("mesh_size must be a finite number.")
+        if not math.isfinite(mesh_size_val):
+            raise ValueError("mesh_size must be a finite number.")
+        if mesh_size_val <= 0:
+            raise ValueError("mesh_size must be positive.")
     elif op == "manufacturing_import_stl":
         if not str(params.get("document_id", "")).strip():
             raise ValueError("document_id must not be empty.")

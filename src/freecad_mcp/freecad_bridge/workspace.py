@@ -822,6 +822,39 @@ def restore_snapshot(
 
 
 # ---------------------------------------------------------------------------
+# FEM artifact paths
+# ---------------------------------------------------------------------------
+
+FEM_SUBDIR = "fem"
+
+
+def fem_dir(workspace: Workspace, document_id: str) -> Path:
+    """Return the FEM artifact directory for *document_id*: ``<workspace>/fem/<document_id>/``."""
+    return workspace.root / FEM_SUBDIR / document_id
+
+
+def fem_meta_path(workspace: Workspace, document_id: str) -> Path:
+    """Return the FEM meta sidecar path for *document_id*."""
+    return fem_dir(workspace, document_id) / "meta.json"
+
+
+def fem_brep_path(workspace: Workspace, document_id: str, generation: int) -> Path:
+    """Return the FEM BREP artifact path for *document_id* at *generation*.
+
+    Naming convention: ``brep.r<generation>.brep``.
+    """
+    return fem_dir(workspace, document_id) / f"brep.r{generation}.brep"
+
+
+def fem_record_path(workspace: Workspace, document_id: str, generation: int) -> Path:
+    """Return the FEM record artifact path for *document_id* at *generation*.
+
+    Naming convention: ``record.r<generation>.json``.
+    """
+    return fem_dir(workspace, document_id) / f"record.r{generation}.json"
+
+
+# ---------------------------------------------------------------------------
 # High-level convenience: create-document workflow
 # ---------------------------------------------------------------------------
 
