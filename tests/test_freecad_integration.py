@@ -11546,7 +11546,461 @@ def test_real_freecad_fem_prepare_revision_unchanged(tmp_path):
     assert fcstd_path.is_file()
 
 
-# --- Unit tests for canonical record helpers (no FreeCAD required) ---
+# --- fem_mesh direct validation tests (no FreeCAD required) ---
+
+def test_fem_mesh_direct_validation_valid(tmp_path):
+    """fem_mesh direct validation accepts valid params."""
+    from freecad_mcp.app.direct import validate_direct_request
+    validate_direct_request("fem_mesh", {"document_id": "doc", "workspace": str(tmp_path)})
+    validate_direct_request("fem_mesh", {"document_id": "doc", "mesh_size": 2.0, "workspace": str(tmp_path)})
+
+
+def test_fem_mesh_direct_validation_missing_document_id(tmp_path):
+    """fem_mesh direct validation rejects missing document_id."""
+    from freecad_mcp.app.direct import validate_direct_request
+    try:
+        validate_direct_request("fem_mesh", {"workspace": str(tmp_path)})
+        assert False, "Missing document_id should raise"
+    except ValueError:
+        pass
+
+
+def test_fem_mesh_direct_validation_invalid_mesh_size(tmp_path):
+    """fem_mesh direct validation rejects invalid mesh_size."""
+    from freecad_mcp.app.direct import validate_direct_request
+    base = {"document_id": "doc", "workspace": str(tmp_path)}
+    for bad in (0, -1, "abc", float("nan"), float("inf")):
+        try:
+            validate_direct_request("fem_mesh", dict(base, mesh_size=bad))
+            assert False, "mesh_size=%r should raise" % bad
+        except ValueError:
+            pass
+
+
+# --- fem_mesh mesh parsing unit tests (no FreeCAD required) ---
+
+def _write_msh(tmp_path, content):
+    msh_path = tmp_path / "test.msh"
+    msh_path.write_text(content, encoding="utf-8")
+    return msh_path
+
+
+def test_fem_mesh_parse_valid_c3d10(tmp_path):
+    """Parsing a valid C3D10 Gmsh v2.2 mesh succeeds."""
+    from freecad_mcp.freecad_bridge.runner import _fem_parse_gmsh_msh, _fem_validate_mesh_structure
+    msh_path = _write_msh(tmp_path, """$MeshFormat
+2.2 0 8
+$EndMeshFormat
+$Nodes
+10
+1 0.0 0.0 0.0
+2 1.0 0.0 0.0
+3 0.0 1.0 0.0
+4 0.0 0.0 1.0
+5 0.5 0.0 0.0
+6 0.0 0.5 0.0
+7 0.0 0.0 0.5
+8 0.5 0.5 0.0
+9 0.5 0.0 0.5
+10 0.0 0.5 0.5
+$EndNodes
+$Elements
+1
+1 11 2 1 2 1 2 3 4 5 6 7 8 9 10
+$EndElements
+""")
+    mesh = _fem_parse_gmsh_msh(msh_path)
+    assert mesh["node_count"] == 10
+    assert mesh["element_count"] == 1
+    assert mesh["c3d10_count"] == 1
+    _fem_validate_mesh_structure(mesh)
+
+
+def test_fem_mesh_parse_missing_nodes_section(tmp_path):
+    """Missing $Nodes section raises ValueError."""
+    from freecad_mcp.freecad_bridge.runner import _fem_parse_gmsh_msh
+    msh_path = _write_msh(tmp_path, "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Elements\n0\n$EndElements\n")
+    try:
+        _fem_parse_gmsh_msh(msh_path)
+        assert False, "Missing $Nodes should raise"
+    except ValueError:
+        pass
+
+
+def test_fem_mesh_parse_missing_elements_section(tmp_path):
+    """Missing $Elements section raises ValueError."""
+    from freecad_mcp.freecad_bridge.runner import _fem_parse_gmsh_msh
+    msh_path = _write_msh(tmp_path, "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n0\n$EndNodes\n")
+    try:
+        _fem_parse_gmsh_msh(msh_path)
+        assert False, "Missing $Elements should raise"
+    except ValueError:
+        pass
+
+
+def test_fem_mesh_parse_unsupported_version(tmp_path):
+    """Unsupported mesh format version raises ValueError."""
+    from freecad_mcp.freecad_bridge.runner import _fem_parse_gmsh_msh
+    msh_path = _write_msh(tmp_path, "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n$Nodes\n0\n$EndNodes\n$Elements\n0\n$EndElements\n")
+    try:
+        _fem_parse_gmsh_msh(msh_path)
+        assert False, "Unsupported version should raise"
+    except ValueError:
+        pass
+
+
+def test_fem_mesh_parse_surface_only_mesh(tmp_path):
+    """Surface-only mesh (no volume tetrahedra) raises ValueError."""
+    from freecad_mcp.freecad_bridge.runner import _fem_parse_gmsh_msh
+    # Type 2 = triangle (surface element), no type 11 tetrahedra
+    msh_path = _write_msh(tmp_path, """$MeshFormat
+2.2 0 8
+$EndMeshFormat
+$Nodes
+3
+1 0.0 0.0 0.0
+2 1.0 0.0 0.0
+3 0.0 1.0 0.0
+$EndNodes
+$Elements
+1
+1 2 2 1 1 2 3
+$EndElements
+""")
+    try:
+        _fem_parse_gmsh_msh(msh_path)
+        assert False, "Surface-only mesh should raise"
+    except ValueError as exc:
+        assert "no volume tetrahedra" in str(exc)
+
+
+def test_fem_mesh_parse_c3d4_rejected(tmp_path):
+    """First-order tetrahedra (C3D4 / type 4) are explicitly rejected."""
+    from freecad_mcp.freecad_bridge.runner import _fem_parse_gmsh_msh
+    msh_path = _write_msh(tmp_path, """$MeshFormat
+2.2 0 8
+$EndMeshFormat
+$Nodes
+4
+1 0.0 0.0 0.0
+2 1.0 0.0 0.0
+3 0.0 1.0 0.0
+4 0.0 0.0 1.0
+$EndNodes
+$Elements
+1
+1 4 2 1 1 2 3 4
+$EndElements
+""")
+    try:
+        _fem_parse_gmsh_msh(msh_path)
+        assert False, "C3D4 should be rejected"
+    except ValueError as exc:
+        assert "C3D4" in str(exc) or "type 4" in str(exc)
+
+
+def test_fem_mesh_parse_invalid_node_reference(tmp_path):
+    """Element referencing a missing node raises ValueError."""
+    from freecad_mcp.freecad_bridge.runner import _fem_parse_gmsh_msh
+    msh_path = _write_msh(tmp_path, """$MeshFormat
+2.2 0 8
+$EndMeshFormat
+$Nodes
+3
+1 0.0 0.0 0.0
+2 1.0 0.0 0.0
+3 0.0 1.0 0.0
+$EndNodes
+$Elements
+1
+1 11 2 1 2 1 2 3 4 5 6 7 8 9 10
+$EndElements
+""")
+    try:
+        _fem_parse_gmsh_msh(msh_path)
+        assert False, "Missing node reference should raise"
+    except ValueError:
+        pass
+
+
+def test_fem_mesh_parse_declared_vs_parsed_count_mismatch(tmp_path):
+    """Declared vs parsed element count mismatch raises ValueError."""
+    from freecad_mcp.freecad_bridge.runner import _fem_parse_gmsh_msh
+    # Declares 2 elements but only provides 1 element line; the parser reads
+    # exactly elem_count lines and $EndElements gets consumed as malformed.
+    msh_path = _write_msh(tmp_path, """$MeshFormat
+2.2 0 8
+$EndMeshFormat
+$Nodes
+10
+1 0.0 0.0 0.0
+2 1.0 0.0 0.0
+3 0.0 1.0 0.0
+4 0.0 0.0 1.0
+5 0.5 0.0 0.0
+6 0.0 0.5 0.0
+7 0.0 0.0 0.5
+8 0.5 0.5 0.0
+9 0.5 0.0 0.5
+10 0.0 0.5 0.5
+$EndNodes
+$Elements
+2
+1 11 2 1 2 1 2 3 4 5 6 7 8 9 10
+$EndElements
+""")
+    try:
+        _fem_parse_gmsh_msh(msh_path)
+        assert False, "Count mismatch should raise"
+    except ValueError:
+        pass
+
+
+# --- fem_mesh integration tests (require FreeCAD and Gmsh) ---
+
+@requires_freecad
+def test_real_freecad_fem_mesh_gmsh_not_available(tmp_path):
+    """fem_mesh fails cleanly when Gmsh is not installed."""
+    import shutil
+    if shutil.which("gmsh") is not None:
+        pytest.skip("Gmsh is installed; this test requires Gmsh to be absent")
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+    # Prepare first
+    bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6", "workspace": workspace,
+    })
+    try:
+        bridge.run("fem_mesh", {"document_id": "doc", "workspace": workspace})
+        assert False, "Should have raised (gmsh not available)"
+    except Exception:
+        pass
+
+
+@requires_freecad
+def test_real_freecad_fem_mesh_not_prepared(tmp_path):
+    """fem_mesh without a prior successful prepare is rejected."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+    try:
+        bridge.run("fem_mesh", {"document_id": "doc", "workspace": workspace})
+        assert False, "Should have raised (not prepared)"
+    except Exception:
+        pass
+
+
+@requires_freecad
+def test_real_freecad_fem_mesh_end_to_end(tmp_path):
+    """Full fem_prepare -> BREP -> GEO -> Gmsh subprocess -> MSH -> validation -> lifecycle workflow."""
+    import json, os, subprocess
+    from pathlib import Path
+    from freecad_mcp.freecad_bridge.runner import (
+        _fem_parse_gmsh_msh,
+        _fem_validate_mesh_structure,
+        _fem_mesh_file_checksum,
+    )
+
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B",
+                              "length": 10, "width": 8, "height": 6})
+
+    # --- fem_prepare with a valid mesh_size ---
+    r_prepare = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face6",
+        "mesh_size": 2.0, "workspace": workspace,
+    })
+    assert r_prepare.get("success") is True, r_prepare.get("error")
+    assert r_prepare.get("status") == "geometry_valid"
+    assert r_prepare.get("generation") == 1
+
+    fem_dir = Path(r_prepare["fem_dir"])
+    brep_path = Path(r_prepare["brep_path"])
+    record_path = Path(r_prepare["record_path"])
+
+    # Record the BREP checksum from preparation for later verification.
+    brep_checksum = _fem_mesh_file_checksum(brep_path)
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record.get("brep_checksum") == brep_checksum
+
+    # --- Gmsh discovered from the FreeCAD runtime ---
+    # fem_mesh runs inside FreeCAD; _fem_find_gmsh() derives gmsh from the
+    # FreeCAD install dir (sys.executable = freecadcmd.exe).  We confirm the
+    # same installed gmsh is used by deriving it from the FreeCAD executable
+    # and comparing versions with what fem_mesh reports.
+    gmsh_bin = Path(str(_DISCOVERED)).parent / "gmsh.exe"
+    assert gmsh_bin.is_file(), "Gmsh not found beside FreeCAD executable: %s" % gmsh_bin
+    gmsh_ver = subprocess.run(
+        [str(gmsh_bin), "-version"], capture_output=True, text=True, timeout=30, check=False
+    )
+    assert gmsh_ver.returncode == 0, "gmsh -version failed: %s" % gmsh_ver.stderr
+    gmsh_version = gmsh_ver.stdout.strip()
+    assert gmsh_version == "4.15.0", "unexpected Gmsh version: %r" % gmsh_version
+
+    # --- fem_mesh WITHOUT passing mesh_size again (reuses stored size) ---
+    r_mesh = bridge.run("fem_mesh", {
+        "document_id": "doc", "workspace": workspace,
+    })
+    assert r_mesh.get("success") is True, r_mesh.get("error")
+    assert r_mesh.get("status") == "mesh_ready"
+    assert r_mesh.get("usable") is False
+    assert r_mesh.get("generation") == 1
+    assert r_mesh.get("mesh_generation") == 1
+    assert r_mesh.get("solve_generation") is None
+    assert r_mesh.get("mesh_size") == 2.0, "stored mesh_size not reused: %r" % r_mesh.get("mesh_size")
+    assert r_mesh.get("element_type") == "C3D10"
+    assert r_mesh.get("c3d10_count") > 0, "no C3D10 volume elements produced"
+    assert r_mesh.get("node_count") > 0
+    assert r_mesh.get("element_count") > 0
+    assert r_mesh.get("gmsh_version") == gmsh_version, (
+        "fem_mesh used a different gmsh: %r" % r_mesh.get("gmsh_version"))
+
+    # --- Generation-specific GEO and MSH artifact paths ---
+    geo_path = fem_dir / "mesh.r1.geo"
+    msh_path = Path(r_mesh["mesh_path"])
+    assert geo_path.is_file(), "Gmsh .geo script was not generated: %s" % geo_path
+    assert geo_path.stat().st_size > 0, "Gmsh .geo script is empty"
+    geo_text = geo_path.read_text(encoding="utf-8")
+    assert "Merge" in geo_text and "Mesh.CharacteristicLengthMax" in geo_text
+    assert msh_path == fem_dir / "mesh.r1.msh", "mesh path is not generation-specific: %s" % msh_path
+    assert msh_path.is_file(), "Gmsh MSH output was not produced: %s" % msh_path
+    assert msh_path.stat().st_size > 0, "Gmsh MSH output is empty"
+
+    # --- Parse the actual Gmsh output using the production parser ---
+    mesh = _fem_parse_gmsh_msh(msh_path)
+    _fem_validate_mesh_structure(mesh)
+
+    # --- Verify actual node and element counts match the bridge result ---
+    assert mesh["node_count"] == r_mesh["node_count"], (
+        "node count mismatch: parsed %d vs bridge %d" % (mesh["node_count"], r_mesh["node_count"]))
+    assert mesh["element_count"] == r_mesh["element_count"], (
+        "element count mismatch: parsed %d vs bridge %d" % (mesh["element_count"], r_mesh["element_count"]))
+    assert mesh["c3d10_count"] == r_mesh["c3d10_count"], (
+        "c3d10 count mismatch: parsed %d vs bridge %d" % (mesh["c3d10_count"], r_mesh["c3d10_count"]))
+    assert mesh["c3d10_count"] > 0, "no type-11 C3D10 volume elements in parsed mesh"
+
+    # --- Verify all node references resolve and are unique per element ---
+    node_tags = set(range(1, mesh["node_count"] + 1))
+    for tet in mesh["tetrahedra"]:
+        assert len(tet["nodes"]) == 10, "C3D10 element %d has %d node refs" % (tet["tag"], len(tet["nodes"]))
+        missing = [nr for nr in tet["nodes"] if nr not in node_tags]
+        assert not missing, "element %d references missing nodes: %s" % (tet["tag"], missing)
+        assert len(set(tet["nodes"])) == 10, "C3D10 element %d has duplicate node refs" % tet["tag"]
+
+    # --- Verify BREP checksum against recorded preparation checksum ---
+    record_after = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record_after.get("brep_checksum") == brep_checksum, "BREP checksum changed after meshing"
+
+    # --- Lifecycle verification ---
+    assert record_after["status"] == "mesh_ready"
+    assert record_after["usable"] is False
+    assert record_after["analysis_state"]["mesh_generation"] == 1
+    assert record_after["analysis_state"]["solve_generation"] is None
+    assert record_after["analysis_state"]["generation"] == 1
+    assert record_after["latest_attempt"]["op"] == "fem_mesh"
+    assert record_after["latest_attempt"]["status"] == "ok"
+    assert record_after["latest_attempt"]["generation"] == 1
+    assert record_after["last_successful_mesh"] is not None
+    assert record_after["last_successful_mesh"]["generation"] == 1
+    assert record_after["last_successful_mesh"]["mesh_path"] == str(msh_path)
+    assert record_after["last_successful_mesh"]["node_count"] == mesh["node_count"]
+    assert record_after["last_successful_mesh"]["element_count"] == mesh["element_count"]
+    assert record_after["last_successful_solve"] is None
+
+
+# --- fem_mesh mesh parsing + lifecycle unit tests (no FreeCAD required) ---
+
+def test_fem_mesh_record_helpers_mesh_lifecycle(tmp_path):
+    """Canonical record helpers correctly represent mesh lifecycle transitions."""
+    from freecad_mcp.freecad_bridge.runner import (
+        _default_canonical_record,
+        _read_canonical_record,
+        _write_canonical_record,
+    )
+    canonical_path = tmp_path / "record.json"
+
+    # Start from idle
+    rec = _read_canonical_record(canonical_path)
+    assert rec["generation"] == 0
+    assert rec["status"] == "idle"
+    assert rec["analysis_state"]["mesh_generation"] is None
+    assert rec["analysis_state"]["solve_generation"] is None
+
+    # Simulate a successful prepare at generation 1
+    rec = dict(_default_canonical_record())
+    rec.update({
+        "document_id": "doc",
+        "generation": 1,
+        "status": "geometry_valid",
+        "usable": False,
+        "brep_path": str(tmp_path / "brep.r1.brep"),
+        "record_path": str(canonical_path),
+        "analysis_state": {
+            "generation": 1,
+            "status": "geometry_valid",
+            "usable": False,
+            "mesh_generation": None,
+            "solve_generation": None,
+        },
+        "latest_attempt": {"op": "fem_prepare", "status": "ok", "at": "t1", "generation": 1},
+        "last_successful_prepare": {"generation": 1, "at": "t1"},
+        "mesh_size": 2.0,
+    })
+    _write_canonical_record(canonical_path, rec)
+
+    # Simulate a successful mesh at generation 1
+    mesh_rec = dict(rec)
+    mesh_rec.update({
+        "status": "mesh_ready",
+        "usable": False,
+        "meshed_at": "t2",
+        "mesh_path": str(tmp_path / "mesh.r1.msh"),
+        "mesh_checksum": "abc123",
+        "gmsh_version": "4.11",
+        "mesh_size": 2.0,
+        "element_order": "second",
+        "element_type": "C3D10",
+        "node_count": 100,
+        "element_count": 50,
+        "c3d10_count": 50,
+        "analysis_state": {
+            "generation": 1,
+            "status": "mesh_ready",
+            "usable": False,
+            "mesh_generation": 1,
+            "solve_generation": None,
+        },
+        "latest_attempt": {"op": "fem_mesh", "status": "ok", "at": "t2", "generation": 1},
+        "last_successful_mesh": {
+            "generation": 1,
+            "at": "t2",
+            "mesh_path": str(tmp_path / "mesh.r1.msh"),
+            "mesh_checksum": "abc123",
+            "node_count": 100,
+            "element_count": 50,
+        },
+        "last_successful_solve": None,
+    })
+    _write_canonical_record(canonical_path, mesh_rec)
+
+    final = _read_canonical_record(canonical_path)
+    assert final["status"] == "mesh_ready"
+    assert final["usable"] is False
+    assert final["analysis_state"]["mesh_generation"] == 1
+    assert final["analysis_state"]["solve_generation"] is None
+    assert final["node_count"] == 100
+    assert final["element_count"] == 50
+    assert final["c3d10_count"] == 50
+    assert final["last_successful_mesh"]["generation"] == 1
+    assert final["last_successful_solve"] is None
 
 def test_canonical_record_helpers_artifact_write_failure(tmp_path):
     """Simulated artifact-write failure: canonical record not replaced when BREP export fails.

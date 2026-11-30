@@ -7202,6 +7202,40 @@ def _register_tools(server: Any, settings: Settings) -> None:
             bounding_box=r.get("bounding_box"),
         )
 
+    # fem_mesh
+    @server.tool(name="fem_mesh", description="Generate a 3D volume mesh from a prepared FEM analysis using Gmsh.", structured_output=True)
+    def fem_mesh_tool(params: FemMeshParams) -> FemMeshResult:
+        validate_direct_request("fem_mesh", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {
+            "document_id": params.document_id,
+            "workspace": params.workspace or "",
+        }
+        if params.mesh_size is not None:
+            bp["mesh_size"] = params.mesh_size
+        result = _run_bridge_op(bridge, "fem_mesh", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        return FemMeshResult(
+            document_id=r.get("document_id", params.document_id),
+            fem_dir=r.get("fem_dir", ""),
+            mesh_path=r.get("mesh_path", ""),
+            record_path=r.get("record_path", ""),
+            generation=r.get("generation", 0),
+            status=r.get("status", ""),
+            usable=r.get("usable", False),
+            success=r.get("success", False),
+            mesh_generation=r.get("mesh_generation"),
+            solve_generation=r.get("solve_generation"),
+            node_count=r.get("node_count"),
+            element_count=r.get("element_count"),
+            c3d10_count=r.get("c3d10_count"),
+            mesh_size=r.get("mesh_size"),
+            element_type=r.get("element_type"),
+            gmsh_version=r.get("gmsh_version"),
+        )
+
     # manufacturing_import_stl
     @server.tool(name="manufacturing_import_stl", description="Import STL into a document as a mesh with provenance manifest.", structured_output=True)
     def manufacturing_import_stl_tool(params: ManufacturingImportStlParams) -> ManufacturingImportStlResult:
@@ -7409,6 +7443,31 @@ class FemPrepareResult(BaseModel):
     face_wire_count: Optional[int] = Field(default=None, description="Number of wires in the face boundary.")
     face_edge_count: Optional[int] = Field(default=None, description="Total number of edges across all boundary wires.")
     bounding_box: Optional[dict[str, float]] = Field(default=None, description="Source shape bounding box.")
+
+
+class FemMeshParams(BaseModel):
+    document_id: str = Field(description="Document containing the prepared FEM analysis.")
+    mesh_size: Optional[float] = Field(default=None, description="Optional mesh size override in mm. Defaults to the value stored by fem_prepare.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace.")
+
+
+class FemMeshResult(BaseModel):
+    document_id: str
+    fem_dir: str
+    mesh_path: str
+    record_path: str
+    generation: int
+    status: str
+    usable: bool
+    success: bool
+    mesh_generation: Optional[int] = Field(default=None, description="Generation at which the mesh was produced.")
+    solve_generation: Optional[int] = Field(default=None, description="Generation at which the solve was produced (cleared on remesh).")
+    node_count: Optional[int] = Field(default=None, description="Number of mesh nodes.")
+    element_count: Optional[int] = Field(default=None, description="Total number of mesh elements.")
+    c3d10_count: Optional[int] = Field(default=None, description="Number of C3D10 second-order tetrahedra.")
+    mesh_size: Optional[float] = Field(default=None, description="Target mesh size in mm.")
+    element_type: Optional[str] = Field(default=None, description="Element type id (e.g. 'C3D10').")
+    gmsh_version: Optional[str] = Field(default=None, description="Gmsh version string, if available.")
 
 
 class ManufacturingImportStlParams(BaseModel):
