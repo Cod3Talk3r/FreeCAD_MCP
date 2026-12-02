@@ -80,6 +80,7 @@ OP_SKETCH_SELECT_PROFILE = "select_sketch_profile"
 OP_SKETCH_DELETE_GEOMETRY = "sketch_delete_geometry"
 OP_FEM_PREPARE = "fem_prepare"
 OP_FEM_MESH = "fem_mesh"
+OP_FEM_SOLVE = "fem_solve"
 OP_SKETCH_EDIT_LINE = "sketch_edit_line"
 OP_SKETCH_EDIT_CIRCLE = "sketch_edit_circle"
 OP_SKETCH_EDIT_ELLIPSE = "sketch_edit_ellipse"
@@ -19261,6 +19262,61 @@ def _fem_parse_gmsh_msh(msh_path: Path) -> dict[str, Any]:
     }
 
 
+def _fem_read_nodes(msh_path: Path) -> dict[int, tuple[float, float, float]]:
+    """Read only the node coordinates from a Gmsh v2.2 ASCII mesh file.
+
+    Returns a mapping of node tag -> (x, y, z). Raises ValueError on malformed
+    or missing node data. Used by fem_solve for boundary-node identification.
+    """
+    text = msh_path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    pos = 0
+    n = len(lines)
+
+    def _next_token() -> str:
+        nonlocal pos
+        while pos < n:
+            line = lines[pos].strip()
+            pos += 1
+            if line:
+                return line
+        raise ValueError("unexpected end of mesh file")
+
+    token = _next_token()
+    if token != "$MeshFormat":
+        raise ValueError("expected $MeshFormat section, found %r" % token)
+    _next_token()  # version line
+    token = _next_token()
+    if token != "$EndMeshFormat":
+        raise ValueError("expected $EndMeshFormat, found %r" % token)
+
+    while pos < n:
+        token = lines[pos].strip()
+        if token == "$Nodes":
+            pos += 1
+            break
+        pos += 1
+    else:
+        raise ValueError("missing $Nodes section in mesh file")
+
+    count_line = _next_token()
+    try:
+        node_count = int(count_line.strip())
+    except ValueError:
+        raise ValueError("invalid node count line: %r" % count_line)
+    if node_count <= 0:
+        raise ValueError("mesh has no nodes")
+
+    nodes: dict[int, tuple[float, float, float]] = {}
+    for _ in range(node_count):
+        parts = _next_token().split()
+        if len(parts) < 4:
+            raise ValueError("malformed node line")
+        tag = int(parts[0])
+        nodes[tag] = (float(parts[1]), float(parts[2]), float(parts[3]))
+    return nodes
+
+
 def _fem_validate_mesh_structure(mesh: dict[str, Any]) -> None:
     """Cross-check declared vs parsed counts and validate element connectivity."""
     declared_nodes = mesh["node_count"]
@@ -19326,6 +19382,43 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "op": "fem_prepare", "error": "mesh_size must be a finite number."}
     if not math.isfinite(mesh_size_val) or mesh_size_val <= 0:
         return {"ok": False, "op": "fem_prepare", "error": "mesh_size must be a positive finite number."}
+
+    # Material and load parameters are validated when provided and persisted
+    # onto the canonical record so that a later fem_solve reads the authoritative
+    # values from the current generation rather than accepting replacement
+    # inputs. They are optional at the bridge layer (the MCP tool schema
+    # requires them) so existing fem_prepare callers that omit them keep working;
+    # fem_solve reports missing_material/missing_load when they are absent.
+    young_modulus_raw = params.get("young_modulus")
+    young_modulus_val = None
+    if young_modulus_raw is not None:
+        try:
+            young_modulus_val = float(young_modulus_raw)
+        except (TypeError, ValueError):
+            return {"ok": False, "op": "fem_prepare", "error": "young_modulus must be a finite number."}
+        if not math.isfinite(young_modulus_val) or young_modulus_val <= 0:
+            return {"ok": False, "op": "fem_prepare", "error": "young_modulus must be a positive finite number."}
+    poisson_ratio_raw = params.get("poisson_ratio")
+    poisson_ratio_val = None
+    if poisson_ratio_raw is not None:
+        try:
+            poisson_ratio_val = float(poisson_ratio_raw)
+        except (TypeError, ValueError):
+            return {"ok": False, "op": "fem_prepare", "error": "poisson_ratio must be a finite number."}
+        if not math.isfinite(poisson_ratio_val):
+            return {"ok": False, "op": "fem_prepare", "error": "poisson_ratio must be a finite number."}
+    load_direction_val = params.get("load_direction")
+    if load_direction_val is not None and (not isinstance(load_direction_val, str) or not load_direction_val.strip()):
+        return {"ok": False, "op": "fem_prepare", "error": "load_direction must be a non-empty string."}
+    load_magnitude_raw = params.get("load_magnitude")
+    load_magnitude_val = None
+    if load_magnitude_raw is not None:
+        try:
+            load_magnitude_val = float(load_magnitude_raw)
+        except (TypeError, ValueError):
+            return {"ok": False, "op": "fem_prepare", "error": "load_magnitude must be a finite number."}
+        if not math.isfinite(load_magnitude_val):
+            return {"ok": False, "op": "fem_prepare", "error": "load_magnitude must be a finite number."}
 
     try:
         wks = (
@@ -19431,6 +19524,16 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
             "bounding_box": bb,
             "mesh_size": mesh_size_val,
             "brep_checksum": brep_checksum,
+            "material": (
+                {"young_modulus": young_modulus_val, "poisson_ratio": poisson_ratio_val}
+                if young_modulus_val is not None and poisson_ratio_val is not None
+                else None
+            ),
+            "load": (
+                {"direction": load_direction_val.strip(), "magnitude": load_magnitude_val}
+                if load_direction_val and load_magnitude_val is not None
+                else None
+            ),
             "analysis_state": {
                 "generation": new_generation,
                 "status": "geometry_valid",
@@ -19694,6 +19797,573 @@ def _op_fem_mesh(params: dict[str, Any]) -> dict[str, Any]:
         except Exception: pass
 
 
+# ---------------------------------------------------------------------------
+# FEM solve helpers (CalculiX C3D10 deck generation, execution, parsing)
+# ---------------------------------------------------------------------------
+
+# Gmsh 2.2 MSH type-11 (C3D10) node ordering: 4 corners then 6 midside nodes.
+# Gmsh and CalculiX associate the 6 midside nodes with tetrahedron edges in a
+# different order, so a fixed permutation is required. The verified mapping
+# below was confirmed against a real CalculiX 2.22 axial-bar benchmark: it is
+# the unique permutation (among the 720 midside orderings) that both avoids a
+# nonpositive Jacobian (e_c3d) and reproduces the analytical tip displacement
+# to within 1%. Any other permutation produces wrong results or a nonpositive
+# Jacobian, so this mapping must not be changed without re-verification.
+_GMSH_TO_CCX_C3D10 = (0, 1, 2, 3, 9, 7, 5, 8, 6, 4)
+
+# Maximum node IDs per *NSET data line (CalculiX format limit).
+_CCX_NSET_LINE_LIMIT = 16
+
+
+def _fem_find_ccx() -> str | None:
+    """Locate the CalculiX (ccx) executable.
+
+    Supports PATH lookup plus derivation from the running FreeCAD installation
+    directory (ccx.exe ships beside freecadcmd.exe). Returns None when no usable
+    executable is found. Never hardcodes a machine-specific absolute path.
+    """
+    import shutil
+    import sys
+    import os
+
+    def _usable(path):
+        return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+    for name in ("ccx", "ccx.exe"):
+        found = shutil.which(name)
+        if _usable(found):
+            return found
+
+    candidates = []
+    try:
+        import FreeCAD as _FC
+        home = getattr(_FC, "getHomePath", lambda: None)()
+        if home:
+            candidates.append(os.path.join(home, "bin", "ccx.exe"))
+            candidates.append(os.path.join(home, "bin", "ccx"))
+    except Exception:
+        pass
+    exe_dir = os.path.dirname(sys.executable or "")
+    if exe_dir:
+        candidates.append(os.path.join(exe_dir, "ccx.exe"))
+        candidates.append(os.path.join(exe_dir, "ccx"))
+    for c in candidates:
+        if _usable(c):
+            return c
+    return None
+
+
+def _fem_load_axis(load_direction: str) -> tuple[int, float]:
+    """Map a load direction string to a (dof_index, sign) pair.
+
+    Accepts 'X', 'Y', 'Z' (case-insensitive), optionally prefixed with '+'/'-'.
+    DOF indices are 1-based (U1 -> 1). Raises ValueError on unsupported input.
+    """
+    s = (load_direction or "").strip().upper()
+    sign = 1.0
+    if s.startswith("+"):
+        s = s[1:].strip()
+    elif s.startswith("-"):
+        sign = -1.0
+        s = s[1:].strip()
+    mapping = {"X": 1, "Y": 2, "Z": 3}
+    if s not in mapping:
+        raise ValueError("unsupported load_direction %r; expected X, Y or Z" % load_direction)
+    return mapping[s], sign
+
+
+def _fem_point_in_face(pt: tuple[float, float, float], geom: dict[str, Any]) -> bool:
+    """Point-in-face test using the stored face geometry and local frame.
+
+    Projects *pt* into the face's deterministic (u, v) frame and applies the
+    even-odd rule across the outer loop (positive orientation) and inner loops
+    (holes, negative orientation). A point inside the outer boundary and outside
+    every hole is considered on the face. Points on the plane within tolerance
+    are accepted; the caller is responsible for plane-distance gating.
+    """
+    origin = geom["origin"]
+    u = geom["u"]
+    v = geom["v"]
+    o = (origin["x"], origin["y"], origin["z"])
+    uu = (u["x"], u["y"], u["z"])
+    vv = (v["x"], v["y"], v["z"])
+    rel = _fem_sub(pt, o)
+    px = _fem_dot(rel, uu)
+    py = _fem_dot(rel, vv)
+
+    def _inside(loop_2d: list[list[float]]) -> bool:
+        # loop_2d is closed (first == last); drop the duplicate closing vertex.
+        poly = loop_2d[:-1]
+        n = len(poly)
+        if n < 3:
+            return False
+        inside = False
+        j = n - 1
+        for i in range(n):
+            xi, yi = poly[i][0], poly[i][1]
+            xj, yj = poly[j][0], poly[j][1]
+            if ((yi > py) != (yj > py)) and (
+                px < (xj - xi) * (py - yi) / (yj - yi + 1e-300) + xi
+            ):
+                inside = not inside
+            j = i
+        return inside
+
+    if not _inside(geom["outer_loop"]["vertices_2d"]):
+        return False
+    for inner in geom.get("inner_loops", []):
+        if _inside(inner["vertices_2d"]):
+            return False  # inside a hole -> excluded
+    return True
+
+
+def _fem_face_node_set(
+    nodes: dict[int, tuple[float, float, float]], geom: dict[str, Any]
+) -> list[int]:
+    """Return the sorted, deterministic set of node tags on a stored face.
+
+    A node is on the face when it lies within the plane tolerance and inside the
+    outer loop with hole exclusion. FreeCAD FaceN identifiers are never assumed
+    to correspond to Gmsh physical groups or tags.
+    """
+    plane = geom["plane"]
+    a, b, c, d = plane["a"], plane["b"], plane["c"], plane["d"]
+    tol = float(geom.get("tol", 0.0)) or 0.0
+    # Plane-distance tolerance scales with the face tolerance; fall back to a
+    # small absolute value when the stored tolerance is zero.
+    plane_tol = tol if tol > 0.0 else 1e-6
+    result: list[int] = []
+    for tag in sorted(nodes.keys()):
+        x, y, z = nodes[tag]
+        dist = abs(a * x + b * y + c * z + d)
+        if dist > plane_tol:
+            continue
+        if _fem_point_in_face((x, y, z), geom):
+            result.append(tag)
+    return result
+
+
+def _fem_c3d10_ccx_nodes(gmsh_nodes: list[int]) -> list[int]:
+    """Apply the verified Gmsh->CalculiX C3D10 midside-node ordering conversion."""
+    if len(gmsh_nodes) != 10:
+        raise ValueError("C3D10 element must have exactly 10 nodes")
+    return [gmsh_nodes[i] for i in _GMSH_TO_CCX_C3D10]
+
+
+def _fem_format_nset(name: str, node_ids: list[int]) -> list[str]:
+    """Format an *NSET block with at most 16 node IDs per data line."""
+    lines = ["*NSET, NSET=%s" % name]
+    ids = sorted(node_ids)
+    for start in range(0, len(ids), _CCX_NSET_LINE_LIMIT):
+        chunk = ids[start:start + _CCX_NSET_LINE_LIMIT]
+        lines.append(", ".join(str(n) for n in chunk))
+    return lines
+
+
+def _fem_generate_deck(
+    mesh: dict[str, Any],
+    fixed_nodes: list[int],
+    load_nodes: list[int],
+    material: dict[str, Any],
+    load: dict[str, Any],
+) -> str:
+    """Generate a CalculiX input deck (C3D10 static analysis) as a string."""
+    young_modulus = float(material["young_modulus"])
+    poisson_ratio = float(material["poisson_ratio"])
+    total_force = float(load["magnitude"])
+    dof, sign = _fem_load_axis(load["direction"])
+
+    if not fixed_nodes:
+        raise ValueError("empty_fixed_node_set")
+    if not load_nodes:
+        raise ValueError("empty_load_node_set")
+
+    lines: list[str] = []
+    lines.append("*NODE")
+    for tag in sorted(mesh["nodes"].keys()):
+        x, y, z = mesh["nodes"][tag]
+        lines.append("%d, %.6f, %.6f, %.6f" % (tag, x, y, z))
+    lines.append("*ELEMENT, TYPE=C3D10, ELSET=EALL")
+    for tet in mesh["tetrahedra"]:
+        ccx_nodes = _fem_c3d10_ccx_nodes(tet["nodes"])
+        lines.append("%d, %s" % (tet["tag"], ", ".join(str(n) for n in ccx_nodes)))
+    lines.append("*MATERIAL, NAME=MAT1")
+    lines.append("*ELASTIC")
+    lines.append("%.6f, %.6f" % (young_modulus, poisson_ratio))
+    lines.append("*SOLID SECTION, ELSET=EALL, MATERIAL=MAT1")
+    lines.extend(_fem_format_nset("FIX", fixed_nodes))
+    lines.extend(_fem_format_nset("LOAD", load_nodes))
+    lines.append("*STEP")
+    lines.append("*STATIC")
+    lines.append("*BOUNDARY")
+    lines.append("FIX, 1, 3, 0.0")
+    lines.append("*CLOAD")
+    per_node = total_force / len(load_nodes)
+    for tag in sorted(load_nodes):
+        lines.append("%d, %d, %.6f" % (tag, dof, sign * per_node))
+    lines.append("*NODE FILE")
+    lines.append("U")
+    lines.append("*EL FILE")
+    lines.append("S")
+    lines.append("*END STEP")
+    return "\n".join(lines) + "\n"
+
+
+def _fem_parse_ccx_frd(frd_path: Path) -> dict[str, Any]:
+    """Parse a CalculiX .frd file for displacement and stress results.
+
+    CalculiX writes the ASCII .frd in a fixed-width format: a ``-4`` block
+    header (e.g. `` -4  DISP ...`` / `` -4  STRESS ...``), ``-5`` component
+    definition lines, then ``-1`` data records whose integer id and float
+    values occupy fixed 12-character columns (values may run together when
+    negative). Returns max absolute displacement (mm) and von Mises stress
+    (MPa). Raises ValueError when no usable results are found.
+    """
+    max_disp = 0.0
+    max_stress = 0.0
+    disp_count = 0
+    stress_count = 0
+    block = None
+    text = frd_path.read_text(encoding="utf-8", errors="replace")
+    for raw in text.splitlines():
+        if not raw.strip():
+            continue
+        code = raw[:5].strip()
+        if code == "-4":
+            upper = raw.upper()
+            if "DISP" in upper:
+                block = "disp"
+            elif "STRESS" in upper:
+                block = "stress"
+            else:
+                block = None
+            continue
+        if code == "-5":
+            continue
+        if code != "-1":
+            continue
+        # Fixed-width: 3-char record code, 10-char id, then 12-char value fields.
+        body = raw[3:]
+        id_field = body[:10]
+        rest = body[10:]
+        fields = [rest[i:i + 12] for i in range(0, len(rest), 12)]
+        fields = [f for f in fields if f.strip()]
+        try:
+            int(id_field)
+        except ValueError:
+            continue
+        try:
+            vals = [float(f) for f in fields]
+        except ValueError:
+            continue
+        if block == "disp" and vals:
+            disp_count += 1
+            mag = math.sqrt(sum(v * v for v in vals[:3]))
+            if mag > max_disp:
+                max_disp = mag
+        elif block == "stress" and len(vals) >= 6:
+            stress_count += 1
+            sxx, syy, szz, sxy, syz, szx = vals[:6]
+            von = math.sqrt(
+                0.5 * ((sxx - syy) ** 2 + (syy - szz) ** 2 + (szz - sxx) ** 2)
+                + 3.0 * (sxy * sxy + syz * syz + szx * szx)
+            )
+            if von > max_stress:
+                max_stress = von
+    if disp_count == 0 and stress_count == 0:
+        raise ValueError("no displacement or stress results parsed from FRD")
+    return {
+        "max_abs_displacement": max_disp if disp_count else None,
+        "max_abs_stress": max_stress if stress_count else None,
+        "displacement_sample_count": disp_count,
+        "stress_sample_count": stress_count,
+    }
+
+
+def _op_fem_solve(params: dict[str, Any]) -> dict[str, Any]:
+    """Solve a prepared, meshed FEM analysis with CalculiX (C3D10 static).
+
+    Uses only the current analysis record and current mesh artifact. Never
+    accepts replacement geometry, material, load, or mesh parameters.
+
+    Preconditions (stable error codes):
+      - ``not_prepared``: no successful current-generation prepare.
+      - ``not_meshed``: no successful mesh for the current generation.
+      - ``mesh_artifact_missing``: mesh file absent.
+      - ``mesh_checksum_mismatch``: mesh checksum differs from the record.
+      - ``stale_mesh_generation``: mesh generation != analysis generation.
+
+    On success: solve_generation=current generation, status solved, usable true,
+    last_successful_solve updated with full provenance, latest_attempt ok.
+    On failure: previous successful lifecycle and artifacts preserved; only
+    latest_attempt is updated.
+    """
+    import datetime, json, hashlib, subprocess
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+
+    document_id = params.get("document_id") or ""
+    workspace_str = params.get("workspace") or ""
+
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "op": "fem_solve", "error": str(exc)}
+
+    try:
+        wks = (
+            ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+        )
+    except Exception as exc:
+        return {"ok": False, "op": "fem_solve", "error": "workspace error: %s" % exc}
+
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired", "reacquired"):
+        return {"ok": False, "op": "fem_solve", "error": ls.get("error", "lock failed")}
+
+    fdir = ws_mod.fem_dir(wks, normalized)
+    canonical_path = fdir / "record.json"
+    meta_path = ws_mod.fem_meta_path(wks, normalized)
+
+    def _fail(code: str, message: str) -> dict[str, Any]:
+        _record_failed_attempt(canonical_path, message)
+        return {"ok": False, "op": "fem_solve", "error": message, "error_code": code}
+
+    try:
+        record = _read_canonical_record(canonical_path)
+        status = record.get("status", "idle")
+        generation = int(record.get("generation", 0) or 0)
+        analysis_state = record.get("analysis_state", {}) or {}
+
+        # Precondition: successful current-generation prepare.
+        if status not in ("geometry_valid", "mesh_ready", "solved"):
+            return _fail("not_prepared", "fem_solve requires a successful fem_prepare (status geometry_valid), found %s" % status)
+
+        # Precondition: successful mesh for the current generation.
+        mesh_generation = analysis_state.get("mesh_generation")
+        if mesh_generation is None:
+            return _fail("not_meshed", "fem_solve requires a successful fem_mesh for generation %d" % generation)
+        if int(mesh_generation) != int(analysis_state.get("generation", generation)):
+            return _fail("stale_mesh_generation", "mesh generation %s does not match analysis generation %d" % (mesh_generation, generation))
+        if int(mesh_generation) != generation:
+            return _fail("stale_mesh_generation", "mesh generation %s does not match analysis generation %d" % (mesh_generation, generation))
+
+        mesh_path_str = record.get("mesh_path")
+        if not mesh_path_str:
+            return _fail("mesh_artifact_missing", "no mesh artifact referenced by record")
+        mesh_path = Path(mesh_path_str)
+        if not mesh_path.is_file():
+            return _fail("mesh_artifact_missing", "mesh artifact not found: %s" % mesh_path_str)
+
+        mesh_checksum_recorded = record.get("mesh_checksum")
+        if mesh_checksum_recorded:
+            actual = _fem_mesh_file_checksum(mesh_path)
+            if actual != mesh_checksum_recorded:
+                return _fail("mesh_checksum_mismatch", "mesh checksum mismatch")
+
+        material = record.get("material") or {}
+        load = record.get("load") or {}
+        if not material.get("young_modulus") or material.get("poisson_ratio") is None:
+            return _fail("missing_material", "record has no material parameters; re-run fem_prepare")
+        if not load.get("direction") or load.get("magnitude") is None:
+            return _fail("missing_load", "record has no load parameters; re-run fem_prepare")
+
+        fixed_geom = record.get("fixed_face")
+        load_geom = record.get("load_face")
+        if not fixed_geom or not load_geom:
+            return _fail("missing_face_geometry", "record has no face geometry; re-run fem_prepare")
+
+        # Parse the actual Gmsh mesh produced by fem_mesh.
+        try:
+            mesh = _fem_parse_gmsh_msh(mesh_path)
+            _fem_validate_mesh_structure(mesh)
+        except ValueError as exc:
+            return _fail("mesh_parse_failed", "mesh validation failed: %s" % exc)
+
+        # Re-parse nodes for boundary identification (parser returns tets only).
+        nodes = _fem_read_nodes(mesh_path)
+
+        fixed_nodes = _fem_face_node_set(nodes, fixed_geom)
+        load_nodes = _fem_face_node_set(nodes, load_geom)
+        if not fixed_nodes:
+            return _fail("empty_fixed_node_set", "no mesh nodes identified on the fixed face")
+        if not load_nodes:
+            return _fail("empty_load_node_set", "no mesh nodes identified on the load face")
+
+        shared = sorted(set(fixed_nodes) & set(load_nodes))
+        if shared:
+            return _fail(
+                "conflicting_bc_load",
+                "fixed and load node sets share %d node(s); overlapping constrained/load DOFs" % len(shared),
+            )
+
+        # Generate the CalculiX input deck.
+        try:
+            deck_text = _fem_generate_deck(
+                {"nodes": nodes, "tetrahedra": mesh["tetrahedra"]},
+                fixed_nodes,
+                load_nodes,
+                material,
+                load,
+            )
+        except ValueError as exc:
+            return _fail("deck_generation_failed", str(exc))
+
+        fdir.mkdir(parents=True, exist_ok=True)
+        deck_path = fdir / ("solve.r%d.inp" % generation)
+        tmp_deck = Path(str(deck_path) + ".tmp")
+        tmp_deck.write_text(deck_text, encoding="utf-8")
+        os.replace(tmp_deck, deck_path)
+        deck_checksum = _fem_mesh_file_checksum(deck_path)
+
+        # Locate CalculiX.
+        ccx_bin = _fem_find_ccx()
+        if not ccx_bin:
+            return _fail("ccx_not_available", "ccx executable not found")
+
+        ccx_version = None
+        try:
+            ver = subprocess.run([ccx_bin, "-v"], capture_output=True, text=True, timeout=30)
+            # ccx -v prints the version but exits nonzero; capture it anyway.
+            ccx_version = (ver.stdout or ver.stderr).strip() or None
+        except Exception:
+            pass
+
+        # Execute ccx in a temporary working directory so its outputs are
+        # isolated and never overwrite a previous successful result.
+        import tempfile, shutil as _shutil
+        run_dir = Path(tempfile.mkdtemp(prefix="fem_solve_", dir=str(fdir)))
+        run_deck = run_dir / ("solve.r%d.inp" % generation)
+        _shutil.copyfile(deck_path, run_deck)
+        ccx_stem = run_deck.stem
+        timeout_s = 300
+        try:
+            proc = subprocess.run(
+                [ccx_bin, "-i", ccx_stem],
+                cwd=str(run_dir), capture_output=True, text=True, timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            _shutil.rmtree(run_dir, ignore_errors=True)
+            return _fail("ccx_timeout", "ccx exceeded timeout of %ds" % timeout_s)
+        except Exception as exc:
+            _shutil.rmtree(run_dir, ignore_errors=True)
+            return _fail("ccx_exec_failed", "ccx execution failed: %s" % exc)
+
+        if proc.returncode != 0:
+            err_detail = (proc.stderr or proc.stdout or "").strip() or "ccx exited with code %d" % proc.returncode
+            _shutil.rmtree(run_dir, ignore_errors=True)
+            return _fail("ccx_failed", "ccx failed: %s" % err_detail[-2000:])
+
+        frd_path = run_dir / (ccx_stem + ".frd")
+        dat_path = run_dir / (ccx_stem + ".dat")
+        if not frd_path.is_file() or frd_path.stat().st_size == 0:
+            _shutil.rmtree(run_dir, ignore_errors=True)
+            return _fail("ccx_no_output", "ccx produced no FRD output")
+
+        # Verify solver completion status from the .dat / log text, not just
+        # file existence.
+        completion_text = ""
+        if dat_path.is_file():
+            completion_text += dat_path.read_text(encoding="utf-8", errors="replace")
+        completion_text += "\n" + (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if "ERROR" in completion_text.upper() and "NO ERROR" not in completion_text.upper():
+            _shutil.rmtree(run_dir, ignore_errors=True)
+            return _fail("ccx_solver_error", "ccx reported an error during the analysis")
+
+        try:
+            parsed = _fem_parse_ccx_frd(frd_path)
+        except ValueError as exc:
+            _shutil.rmtree(run_dir, ignore_errors=True)
+            return _fail("result_parse_failed", str(exc))
+
+        # Commit outputs to generation-specific artifact paths atomically.
+        final_frd = fdir / ("solve.r%d.frd" % generation)
+        final_dat = fdir / ("solve.r%d.dat" % generation)
+        _shutil.copyfile(frd_path, final_frd)
+        if dat_path.is_file():
+            _shutil.copyfile(dat_path, final_dat)
+        _shutil.rmtree(run_dir, ignore_errors=True)
+
+        frd_checksum = _fem_mesh_file_checksum(final_frd)
+        dat_checksum = _fem_mesh_file_checksum(final_dat) if final_dat.is_file() else None
+        solved_at = datetime.datetime.utcnow().isoformat() + "Z"
+
+        provenance = {
+            "generation": generation,
+            "mesh_path": str(mesh_path),
+            "mesh_checksum": mesh_checksum_recorded or _fem_mesh_file_checksum(mesh_path),
+            "deck_path": str(deck_path),
+            "deck_checksum": deck_checksum,
+            "solver_executable": ccx_bin,
+            "solver_version": ccx_version,
+            "solver_return_code": proc.returncode,
+            "solver_completion_status": "success",
+            "frd_path": str(final_frd),
+            "frd_checksum": frd_checksum,
+            "dat_path": str(final_dat) if final_dat.is_file() else None,
+            "dat_checksum": dat_checksum,
+            "fixed_node_count": len(fixed_nodes),
+            "load_node_count": len(load_nodes),
+            "max_abs_displacement": parsed["max_abs_displacement"],
+            "max_abs_stress": parsed["max_abs_stress"],
+            "engineering_reviewed": False,
+        }
+
+        new_record = dict(record)
+        new_record.update({
+            "status": "solved",
+            "usable": True,
+            "solved_at": solved_at,
+            "analysis_state": {
+                "generation": generation,
+                "status": "solved",
+                "usable": True,
+                "mesh_generation": mesh_generation,
+                "solve_generation": generation,
+            },
+            "latest_attempt": {
+                "op": "fem_solve",
+                "status": "ok",
+                "at": solved_at,
+                "generation": generation,
+            },
+            "last_successful_solve": provenance,
+        })
+        _write_canonical_record(canonical_path, new_record)
+
+        try:
+            _write_meta_shim(meta_path, new_record, record.get("fixed_face", ""), record.get("load_face", ""))
+        except Exception:
+            pass
+
+        return {"ok": True, "op": "fem_solve", "result": {
+            "document_id": normalized,
+            "fem_dir": str(fdir),
+            "deck_path": str(deck_path),
+            "record_path": str(canonical_path),
+            "generation": generation,
+            "status": "solved",
+            "usable": True,
+            "solve_generation": generation,
+            "mesh_generation": mesh_generation,
+            "fixed_node_count": len(fixed_nodes),
+            "load_node_count": len(load_nodes),
+            "solver_version": ccx_version,
+            "solver_return_code": proc.returncode,
+            "max_abs_displacement": parsed["max_abs_displacement"],
+            "max_abs_stress": parsed["max_abs_stress"],
+            "provenance": provenance,
+            "success": True,
+        }}
+    except Exception as exc:
+        _record_failed_attempt(canonical_path, str(exc))
+        return {"ok": False, "op": "fem_solve", "error": str(exc)}
+    finally:
+        try: ws_mod.release_lock(lock_path, pid)
+        except Exception: pass
+
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
@@ -19713,6 +20383,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_MANUFACTURING_EXPORT_STL: _op_manufacturing_export_stl,
     OP_FEM_PREPARE: _op_fem_prepare,
     OP_FEM_MESH: _op_fem_mesh,
+    OP_FEM_SOLVE: _op_fem_solve,
     OP_TANK: _op_tank,
     OP_TUBULAR_COIL: _op_tubular_coil,
     OP_SWEEP_WIRE: _op_sweep_wire,

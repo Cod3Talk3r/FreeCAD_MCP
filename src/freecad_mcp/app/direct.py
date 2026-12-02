@@ -1014,6 +1014,9 @@ def validate_direct_request(op: str, params: Any) -> None:
                 raise ValueError("mesh_size must be a finite number.")
             if mesh_size_val <= 0:
                 raise ValueError("mesh_size must be positive.")
+    elif op == "fem_solve":
+        if not str(params.get("document_id", "")).strip():
+            raise ValueError("document_id must not be empty.")
     elif op == "manufacturing_import_stl":
         if not str(params.get("document_id", "")).strip():
             raise ValueError("document_id must not be empty.")

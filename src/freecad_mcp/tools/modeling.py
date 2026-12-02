@@ -7236,6 +7236,39 @@ def _register_tools(server: Any, settings: Settings) -> None:
             gmsh_version=r.get("gmsh_version"),
         )
 
+    # fem_solve
+    @server.tool(name="fem_solve", description="Solve a prepared, meshed FEM analysis with CalculiX (C3D10 static). Uses only the current analysis record and mesh artifact.", structured_output=True)
+    def fem_solve_tool(params: FemSolveParams) -> FemSolveResult:
+        validate_direct_request("fem_solve", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {
+            "document_id": params.document_id,
+            "workspace": params.workspace or "",
+        }
+        result = _run_bridge_op(bridge, "fem_solve", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        return FemSolveResult(
+            document_id=r.get("document_id", params.document_id),
+            fem_dir=r.get("fem_dir", ""),
+            deck_path=r.get("deck_path", ""),
+            record_path=r.get("record_path", ""),
+            generation=r.get("generation", 0),
+            status=r.get("status", ""),
+            usable=r.get("usable", False),
+            success=r.get("success", False),
+            solve_generation=r.get("solve_generation"),
+            mesh_generation=r.get("mesh_generation"),
+            fixed_node_count=r.get("fixed_node_count"),
+            load_node_count=r.get("load_node_count"),
+            solver_version=r.get("solver_version"),
+            solver_return_code=r.get("solver_return_code"),
+            max_abs_displacement=r.get("max_abs_displacement"),
+            max_abs_stress=r.get("max_abs_stress"),
+            provenance=r.get("provenance"),
+        )
+
     # manufacturing_import_stl
     @server.tool(name="manufacturing_import_stl", description="Import STL into a document as a mesh with provenance manifest.", structured_output=True)
     def manufacturing_import_stl_tool(params: ManufacturingImportStlParams) -> ManufacturingImportStlResult:
@@ -7468,6 +7501,31 @@ class FemMeshResult(BaseModel):
     mesh_size: Optional[float] = Field(default=None, description="Target mesh size in mm.")
     element_type: Optional[str] = Field(default=None, description="Element type id (e.g. 'C3D10').")
     gmsh_version: Optional[str] = Field(default=None, description="Gmsh version string, if available.")
+
+
+class FemSolveParams(BaseModel):
+    document_id: str = Field(description="Document containing the prepared, meshed FEM analysis.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace.")
+
+
+class FemSolveResult(BaseModel):
+    document_id: str
+    fem_dir: str
+    deck_path: str
+    record_path: str
+    generation: int
+    status: str
+    usable: bool
+    success: bool
+    solve_generation: Optional[int] = Field(default=None, description="Generation at which the solve was produced.")
+    mesh_generation: Optional[int] = Field(default=None, description="Generation of the mesh used by this solve.")
+    fixed_node_count: Optional[int] = Field(default=None, description="Number of nodes on the fixed face.")
+    load_node_count: Optional[int] = Field(default=None, description="Number of nodes on the load face.")
+    solver_version: Optional[str] = Field(default=None, description="CalculiX version string, if available.")
+    solver_return_code: Optional[int] = Field(default=None, description="CalculiX process return code.")
+    max_abs_displacement: Optional[float] = Field(default=None, description="Maximum absolute displacement magnitude in mm.")
+    max_abs_stress: Optional[float] = Field(default=None, description="Maximum absolute von Mises stress in MPa.")
+    provenance: Optional[dict[str, Any]] = Field(default=None, description="Complete solve provenance record.")
 
 
 class ManufacturingImportStlParams(BaseModel):

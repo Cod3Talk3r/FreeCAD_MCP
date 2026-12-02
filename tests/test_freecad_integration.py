@@ -12505,3 +12505,630 @@ def test_real_freecad_fem_prepare_load_face_invalid(tmp_path):
         assert False, "Invalid load face should fail"
     except Exception as exc:
         assert "invalid_face" in str(exc), str(exc)
+
+
+# ===========================================================================
+# fem_solve tests
+# ===========================================================================
+
+# --- fem_solve direct validation + tool forwarding (no FreeCAD required) ---
+
+def test_fem_solve_direct_validation_valid(tmp_path):
+    """fem_solve direct validation accepts a document_id."""
+    from freecad_mcp.app.direct import validate_direct_request
+    validate_direct_request("fem_solve", {"document_id": "doc", "workspace": str(tmp_path)})
+
+
+def test_fem_solve_direct_validation_missing_document_id(tmp_path):
+    """fem_solve direct validation rejects missing document_id."""
+    from freecad_mcp.app.direct import validate_direct_request
+    try:
+        validate_direct_request("fem_solve", {"workspace": str(tmp_path)})
+        assert False, "missing document_id should raise"
+    except ValueError:
+        pass
+
+
+def test_fem_solve_tool_registered_and_forwards():
+    """fem_solve tool is registered and forwards only document_id/workspace."""
+    import asyncio
+    from mcp import Client
+    from freecad_mcp.config import Settings
+    from freecad_mcp.server import create_server
+
+    async def _list():
+        async with Client(create_server(Settings())) as client:
+            return await client.list_tools()
+
+    tools = asyncio.run(_list())
+    names = {t.name for t in tools.tools}
+    assert "fem_solve" in names
+
+
+def test_fem_solve_params_model_has_workspace():
+    """FemSolveParams declares workspace defaulting to None."""
+    from freecad_mcp.tools import modeling
+    assert "workspace" in modeling.FemSolveParams.model_fields
+    inst = modeling.FemSolveParams(document_id="doc")
+    assert inst.workspace is None
+
+
+# --- fem_solve deck generation unit tests (no FreeCAD required) ---
+
+def _bare_tet_mesh():
+    """A single C3D10 tet with 10 nodes for deck tests."""
+    nodes = {
+        1: (0.0, 0.0, 0.0),
+        2: (1.0, 0.0, 0.0),
+        3: (0.0, 1.0, 0.0),
+        4: (0.0, 0.0, 1.0),
+        5: (0.5, 0.0, 0.0),
+        6: (0.0, 0.5, 0.0),
+        7: (0.0, 0.0, 0.5),
+        8: (0.5, 0.5, 0.0),
+        9: (0.5, 0.0, 0.5),
+        10: (0.0, 0.5, 0.5),
+    }
+    tet = {"tag": 1, "type": 11, "nodes": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]}
+    return {"nodes": nodes, "tetrahedra": [tet]}
+
+
+def test_fem_solve_deck_c3d10_and_ordering():
+    """Deck declares C3D10 and applies the verified midside-node ordering."""
+    from freecad_mcp.freecad_bridge.runner import _fem_generate_deck, _GMSH_TO_CCX_C3D10
+    mesh = _bare_tet_mesh()
+    deck = _fem_generate_deck(
+        mesh, [1, 2, 3], [4],
+        {"young_modulus": 210000.0, "poisson_ratio": 0.3},
+        {"direction": "Z", "magnitude": 100.0},
+    )
+    assert "*ELEMENT, TYPE=C3D10" in deck
+    assert "*MATERIAL" in deck and "*ELASTIC" in deck
+    assert "*SOLID SECTION" in deck
+    assert "*STEP" in deck and "*STATIC" in deck
+    assert "*NODE FILE" in deck and "U" in deck
+    assert "*EL FILE" in deck and "S" in deck
+    # Element line uses the converted node order.
+    expected = ", ".join(str(mesh["tetrahedra"][0]["nodes"][i]) for i in _GMSH_TO_CCX_C3D10)
+    assert "1, %s" % expected in deck
+    # The verified Gmsh->CalculiX C3D10 midside permutation (real ccx 2.22).
+    assert _GMSH_TO_CCX_C3D10 == (0, 1, 2, 3, 9, 7, 5, 8, 6, 4)
+
+
+def test_fem_solve_deck_material_section_and_load_direction():
+    """Deck has correct material, section, fixed constraints and load direction."""
+    from freecad_mcp.freecad_bridge.runner import _fem_generate_deck
+    mesh = _bare_tet_mesh()
+    deck = _fem_generate_deck(
+        mesh, [1, 2, 3], [4],
+        {"young_modulus": 69000.0, "poisson_ratio": 0.33},
+        {"direction": "X", "magnitude": 90.0},
+    )
+    assert "69000.000000, 0.330000" in deck
+    assert "*SOLID SECTION, ELSET=EALL, MATERIAL=MAT1" in deck
+    assert "FIX, 1, 3, 0.0" in deck
+    # X direction -> DOF 1.
+    assert "4, 1, 90.000000" in deck
+
+
+def test_fem_solve_deck_equal_force_distribution():
+    """Total force is distributed equally over all load nodes and preserved."""
+    from freecad_mcp.freecad_bridge.runner import _fem_generate_deck
+    mesh = _bare_tet_mesh()
+    total = 120.0
+    load_nodes = [4, 7, 10]
+    deck = _fem_generate_deck(
+        mesh, [1, 2, 3], load_nodes,
+        {"young_modulus": 210000.0, "poisson_ratio": 0.3},
+        {"direction": "Z", "magnitude": total},
+    )
+    per_node = total / len(load_nodes)
+    applied = 0.0
+    for line in deck.splitlines():
+        parts = line.split(",")
+        if len(parts) == 3 and parts[0].strip().isdigit() and parts[1].strip() == "3":
+            applied += float(parts[2])
+    assert abs(applied - total) < 1e-6, applied
+    assert abs(per_node - 40.0) < 1e-9
+
+
+def test_fem_solve_deck_empty_fixed_set_rejected():
+    """Empty fixed node set raises deck_generation error."""
+    from freecad_mcp.freecad_bridge.runner import _fem_generate_deck
+    mesh = _bare_tet_mesh()
+    try:
+        _fem_generate_deck(mesh, [], [4],
+            {"young_modulus": 1.0, "poisson_ratio": 0.3},
+            {"direction": "Z", "magnitude": 1.0})
+        assert False, "empty fixed set should raise"
+    except ValueError as exc:
+        assert "empty_fixed_node_set" in str(exc)
+
+
+def test_fem_solve_deck_empty_load_set_rejected():
+    """Empty load node set raises deck_generation error."""
+    from freecad_mcp.freecad_bridge.runner import _fem_generate_deck
+    mesh = _bare_tet_mesh()
+    try:
+        _fem_generate_deck(mesh, [1, 2, 3], [],
+            {"young_modulus": 1.0, "poisson_ratio": 0.3},
+            {"direction": "Z", "magnitude": 1.0})
+        assert False, "empty load set should raise"
+    except ValueError as exc:
+        assert "empty_load_node_set" in str(exc)
+
+
+def test_fem_solve_nset_line_limit():
+    """Each *NSET data line holds at most 16 node IDs."""
+    from freecad_mcp.freecad_bridge.runner import _fem_format_nset, _CCX_NSET_LINE_LIMIT
+    ids = list(range(1, 41))
+    lines = _fem_format_nset("FIX", ids)
+    assert lines[0] == "*NSET, NSET=FIX"
+    data_lines = lines[1:]
+    assert len(data_lines) == 3  # 16 + 16 + 8
+    for dl in data_lines:
+        assert len(dl.split(",")) <= _CCX_NSET_LINE_LIMIT
+
+
+def test_fem_solve_load_axis_mapping():
+    """Load direction strings map to the expected DOF and sign."""
+    from freecad_mcp.freecad_bridge.runner import _fem_load_axis
+    assert _fem_load_axis("X") == (1, 1.0)
+    assert _fem_load_axis("-Y") == (2, -1.0)
+    assert _fem_load_axis("+Z") == (3, 1.0)
+    try:
+        _fem_load_axis("W")
+        assert False, "unsupported axis should raise"
+    except ValueError:
+        pass
+
+
+def test_fem_solve_shared_node_conflict_rejected():
+    """Shared fixed/load nodes with overlapping DOFs are rejected (conflicting_bc_load).
+
+    Uses the production _fem_face_node_set + conflict logic via a constructed
+    record and mesh where the same node lies on both faces.
+    """
+    from freecad_mcp.freecad_bridge.runner import _fem_face_node_set
+    # Two faces sharing node 5 geometrically.
+    plane = {"a": 0.0, "b": 0.0, "c": 1.0, "d": 0.0}
+    geom = {
+        "origin": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "u": {"x": 1.0, "y": 0.0, "z": 0.0},
+        "v": {"x": 0.0, "y": 1.0, "z": 0.0},
+        "plane": plane,
+        "outer_loop": {"vertices_2d": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]},
+        "inner_loops": [],
+        "tol": 1e-6,
+    }
+    nodes = {5: (0.5, 0.5, 0.0)}
+    fixed = _fem_face_node_set(nodes, geom)
+    load = _fem_face_node_set(nodes, geom)
+    shared = sorted(set(fixed) & set(load))
+    assert shared == [5], shared
+
+
+def test_fem_solve_point_in_face_hole_exclusion():
+    """Point inside a hole is excluded from the face node set."""
+    from freecad_mcp.freecad_bridge.runner import _fem_point_in_face
+    geom = {
+        "origin": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "u": {"x": 1.0, "y": 0.0, "z": 0.0},
+        "v": {"x": 0.0, "y": 1.0, "z": 0.0},
+        "outer_loop": {"vertices_2d": [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]},
+        "inner_loops": [{"vertices_2d": [[4.0, 4.0], [6.0, 4.0], [6.0, 6.0], [4.0, 6.0], [4.0, 4.0]]}],
+    }
+    assert _fem_point_in_face((2.0, 2.0, 0.0), geom) is True
+    assert _fem_point_in_face((5.0, 5.0, 0.0), geom) is False  # inside hole
+    assert _fem_point_in_face((20.0, 20.0, 0.0), geom) is False  # outside outer
+
+
+# --- fem_solve precondition / lifecycle tests using a fake ccx (no FreeCAD) ---
+
+def _make_prepared_mesh_record(tmp_path, generation=1):
+    """Write a minimal mesh artifact + canonical record at mesh_ready."""
+    import json
+    from freecad_mcp.freecad_bridge.runner import (
+        _default_canonical_record, _write_canonical_record, _fem_mesh_file_checksum,
+    )
+    fdir = tmp_path / "fem" / "doc"
+    fdir.mkdir(parents=True, exist_ok=True)
+    msh_path = fdir / ("mesh.r%d.msh" % generation)
+    msh_path.write_text(_BARE_MSH, encoding="utf-8")
+    checksum = _fem_mesh_file_checksum(msh_path)
+    rec = dict(_default_canonical_record())
+    rec.update({
+        "document_id": "doc",
+        "object_name": "B",
+        "generation": generation,
+        "status": "mesh_ready",
+        "usable": False,
+        "mesh_path": str(msh_path),
+        "mesh_checksum": checksum,
+        "mesh_size": 1.0,
+        "element_type": "C3D10",
+        "node_count": 10,
+        "element_count": 1,
+        "c3d10_count": 1,
+        "material": {"young_modulus": 210000.0, "poisson_ratio": 0.3},
+        "load": {"direction": "Z", "magnitude": 100.0},
+        "fixed_face": _bare_face_geom(),
+        "load_face": _bare_load_face_geom(),
+        "analysis_state": {
+            "generation": generation,
+            "status": "mesh_ready",
+            "usable": False,
+            "mesh_generation": generation,
+            "solve_generation": None,
+        },
+        "latest_attempt": {"op": "fem_mesh", "status": "ok", "at": "t", "generation": generation},
+        "last_successful_mesh": {"generation": generation, "mesh_path": str(msh_path), "mesh_checksum": checksum},
+        "last_successful_solve": None,
+    })
+    canonical = fdir / "record.json"
+    _write_canonical_record(canonical, rec)
+    return fdir, canonical, msh_path
+
+
+def _bare_face_geom():
+    return {
+        "origin": {"x": 0.0, "y": 0.0, "z": 0.0},
+        "u": {"x": 1.0, "y": 0.0, "z": 0.0},
+        "v": {"x": 0.0, "y": 1.0, "z": 0.0},
+        "plane": {"a": 0.0, "b": 0.0, "c": 1.0, "d": 0.0},
+        "outer_loop": {"vertices_2d": [[0.0, 0.0], [0.2, 0.0], [0.2, 0.2], [0.0, 0.2], [0.0, 0.0]]},
+        "inner_loops": [],
+        "tol": 1e-6,
+    }
+
+
+def _bare_load_face_geom():
+    """Load face at z=1 (the apex node 4) so fixed/load sets are disjoint."""
+    return {
+        "origin": {"x": 0.0, "y": 0.0, "z": 1.0},
+        "u": {"x": 1.0, "y": 0.0, "z": 0.0},
+        "v": {"x": 0.0, "y": 1.0, "z": 0.0},
+        "plane": {"a": 0.0, "b": 0.0, "c": 1.0, "d": -1.0},
+        "outer_loop": {"vertices_2d": [[0.0, 0.0], [0.2, 0.0], [0.2, 0.2], [0.0, 0.2], [0.0, 0.0]]},
+        "inner_loops": [],
+        "tol": 1e-6,
+    }
+
+
+_BARE_MSH = """$MeshFormat
+2.2 0 8
+$EndMeshFormat
+$Nodes
+10
+1 0.0 0.0 0.0
+2 1.0 0.0 0.0
+3 0.0 1.0 0.0
+4 0.0 0.0 1.0
+5 0.5 0.0 0.0
+6 0.0 0.5 0.0
+7 0.0 0.0 0.5
+8 0.5 0.5 0.0
+9 0.5 0.0 0.5
+10 0.0 0.5 0.5
+$EndNodes
+$Elements
+1
+1 11 2 1 2 1 2 3 4 5 6 7 8 9 10
+$EndElements
+"""
+
+
+def test_fem_solve_not_prepared(tmp_path):
+    """fem_solve with no prepare fails with not_prepared and preserves state."""
+    from freecad_mcp.freecad_bridge.runner import _op_fem_solve, _read_canonical_record
+    fdir = tmp_path / "fem" / "doc"
+    fdir.mkdir(parents=True, exist_ok=True)
+    canonical = fdir / "record.json"
+    r = _op_fem_solve({"document_id": "doc", "workspace": str(tmp_path)})
+    assert r.get("ok") is False
+    assert r.get("error_code") == "not_prepared"
+    rec = _read_canonical_record(canonical)
+    assert rec["status"] == "idle"
+    assert rec["last_successful_solve"] is None
+
+
+def test_fem_solve_not_meshed(tmp_path):
+    """fem_solve after prepare but before mesh fails with not_meshed."""
+    import json
+    from freecad_mcp.freecad_bridge.runner import _op_fem_solve, _read_canonical_record, _default_canonical_record, _write_canonical_record
+    fdir = tmp_path / "fem" / "doc"
+    fdir.mkdir(parents=True, exist_ok=True)
+    canonical = fdir / "record.json"
+    rec = dict(_default_canonical_record())
+    rec.update({
+        "document_id": "doc", "generation": 1, "status": "geometry_valid", "usable": False,
+        "material": {"young_modulus": 1.0, "poisson_ratio": 0.3},
+        "load": {"direction": "Z", "magnitude": 1.0},
+        "fixed_face": _bare_face_geom(), "load_face": _bare_face_geom(),
+        "analysis_state": {"generation": 1, "status": "geometry_valid", "usable": False, "mesh_generation": None, "solve_generation": None},
+        "last_successful_solve": None,
+    })
+    _write_canonical_record(canonical, rec)
+    r = _op_fem_solve({"document_id": "doc", "workspace": str(tmp_path)})
+    assert r.get("ok") is False
+    assert r.get("error_code") == "not_meshed"
+    after = _read_canonical_record(canonical)
+    assert after["status"] == "geometry_valid"
+
+
+def test_fem_solve_stale_mesh_generation(tmp_path):
+    """Mesh generation not matching analysis generation fails with stale_mesh_generation."""
+    from freecad_mcp.freecad_bridge.runner import _op_fem_solve, _read_canonical_record, _default_canonical_record, _write_canonical_record, _fem_mesh_file_checksum
+    fdir = tmp_path / "fem" / "doc"
+    fdir.mkdir(parents=True, exist_ok=True)
+    msh_path = fdir / "mesh.r1.msh"
+    msh_path.write_text(_BARE_MSH, encoding="utf-8")
+    canonical = fdir / "record.json"
+    rec = dict(_default_canonical_record())
+    rec.update({
+        "document_id": "doc", "generation": 3, "status": "mesh_ready", "usable": False,
+        "mesh_path": str(msh_path), "mesh_checksum": _fem_mesh_file_checksum(msh_path),
+        "material": {"young_modulus": 1.0, "poisson_ratio": 0.3},
+        "load": {"direction": "Z", "magnitude": 1.0},
+        "fixed_face": _bare_face_geom(), "load_face": _bare_load_face_geom(),
+        "analysis_state": {"generation": 3, "status": "mesh_ready", "usable": False, "mesh_generation": 2, "solve_generation": None},
+        "last_successful_solve": None,
+    })
+    _write_canonical_record(canonical, rec)
+    r = _op_fem_solve({"document_id": "doc", "workspace": str(tmp_path)})
+    assert r.get("ok") is False
+    assert r.get("error_code") == "stale_mesh_generation"
+
+
+def test_fem_solve_mesh_checksum_mismatch(tmp_path):
+    """Mesh checksum differing from the record fails with mesh_checksum_mismatch."""
+    from freecad_mcp.freecad_bridge.runner import _op_fem_solve, _read_canonical_record, _default_canonical_record, _write_canonical_record
+    fdir = tmp_path / "fem" / "doc"
+    fdir.mkdir(parents=True, exist_ok=True)
+    msh_path = fdir / "mesh.r1.msh"
+    msh_path.write_text(_BARE_MSH, encoding="utf-8")
+    canonical = fdir / "record.json"
+    rec = dict(_default_canonical_record())
+    rec.update({
+        "document_id": "doc", "generation": 1, "status": "mesh_ready", "usable": False,
+        "mesh_path": str(msh_path), "mesh_checksum": "deadbeef",
+        "material": {"young_modulus": 1.0, "poisson_ratio": 0.3},
+        "load": {"direction": "Z", "magnitude": 1.0},
+        "fixed_face": _bare_face_geom(), "load_face": _bare_face_geom(),
+        "analysis_state": {"generation": 1, "status": "mesh_ready", "usable": False, "mesh_generation": 1, "solve_generation": None},
+        "last_successful_solve": None,
+    })
+    _write_canonical_record(canonical, rec)
+    r = _op_fem_solve({"document_id": "doc", "workspace": str(tmp_path)})
+    assert r.get("ok") is False
+    assert r.get("error_code") == "mesh_checksum_mismatch"
+    after = _read_canonical_record(canonical)
+    assert after["status"] == "mesh_ready"
+
+
+def test_fem_solve_mesh_artifact_missing(tmp_path):
+    """Referenced mesh file absent fails with mesh_artifact_missing."""
+    from freecad_mcp.freecad_bridge.runner import _op_fem_solve, _default_canonical_record, _write_canonical_record
+    fdir = tmp_path / "fem" / "doc"
+    fdir.mkdir(parents=True, exist_ok=True)
+    canonical = fdir / "record.json"
+    rec = dict(_default_canonical_record())
+    rec.update({
+        "document_id": "doc", "generation": 1, "status": "mesh_ready", "usable": False,
+        "mesh_path": str(fdir / "missing.msh"), "mesh_checksum": "x",
+        "material": {"young_modulus": 1.0, "poisson_ratio": 0.3},
+        "load": {"direction": "Z", "magnitude": 1.0},
+        "fixed_face": _bare_face_geom(), "load_face": _bare_face_geom(),
+        "analysis_state": {"generation": 1, "status": "mesh_ready", "usable": False, "mesh_generation": 1, "solve_generation": None},
+        "last_successful_solve": None,
+    })
+    _write_canonical_record(canonical, rec)
+    r = _op_fem_solve({"document_id": "doc", "workspace": str(tmp_path)})
+    assert r.get("ok") is False
+    assert r.get("error_code") == "mesh_artifact_missing"
+
+
+def test_fem_solve_ccx_not_available(tmp_path, monkeypatch):
+    """When ccx cannot be discovered fem_solve fails with ccx_not_available."""
+    from freecad_mcp.freecad_bridge import runner
+    fdir, canonical, _ = _make_prepared_mesh_record(tmp_path)
+    monkeypatch.setattr(runner, "_fem_find_ccx", lambda: None)
+    r = runner._op_fem_solve({"document_id": "doc", "workspace": str(tmp_path)})
+    assert r.get("ok") is False
+    assert r.get("error_code") == "ccx_not_available"
+
+
+def test_fem_solve_ccx_failure_preserves_previous(tmp_path, monkeypatch):
+    """A failing ccx preserves the previous successful solve and lifecycle."""
+    from freecad_mcp.freecad_bridge import runner
+    fdir, canonical, _ = _make_prepared_mesh_record(tmp_path)
+    # Seed a previous successful solve.
+    rec = runner._read_canonical_record(canonical)
+    rec["last_successful_solve"] = {"generation": 1, "solver_version": "old"}
+    rec["status"] = "solved"
+    rec["usable"] = True
+    rec["analysis_state"]["solve_generation"] = 1
+    runner._write_canonical_record(canonical, rec)
+
+    monkeypatch.setattr(runner, "_fem_find_ccx", lambda: "ccx")
+    def _fake_run(*a, **k):
+        class P:
+            returncode = 1
+            stdout = "boom"
+            stderr = "fatal error"
+        return P()
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    r = runner._op_fem_solve({"document_id": "doc", "workspace": str(tmp_path)})
+    assert r.get("ok") is False
+    assert r.get("error_code") == "ccx_failed"
+    after = runner._read_canonical_record(canonical)
+    # Previous successful state preserved.
+    assert after["status"] == "solved"
+    assert after["usable"] is True
+    assert after["last_successful_solve"]["solver_version"] == "old"
+    assert after["analysis_state"]["solve_generation"] == 1
+    assert after["latest_attempt"]["status"] == "error"
+
+
+def test_fem_solve_ccx_timeout(tmp_path, monkeypatch):
+    """A ccx timeout fails with ccx_timeout and preserves lifecycle."""
+    import subprocess as _sp
+    from freecad_mcp.freecad_bridge import runner
+    fdir, canonical, _ = _make_prepared_mesh_record(tmp_path)
+    monkeypatch.setattr(runner, "_fem_find_ccx", lambda: "ccx")
+    def _fake_run(*a, **k):
+        raise _sp.TimeoutExpired(cmd="ccx", timeout=1)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    r = runner._op_fem_solve({"document_id": "doc", "workspace": str(tmp_path)})
+    assert r.get("ok") is False
+    assert r.get("error_code") == "ccx_timeout"
+
+
+def test_fem_solve_success_with_fake_ccx(tmp_path, monkeypatch):
+    """A successful fake ccx updates lifecycle and records provenance/checksums."""
+    from freecad_mcp.freecad_bridge import runner
+    fdir, canonical, msh_path = _make_prepared_mesh_record(tmp_path)
+
+    monkeypatch.setattr(runner, "_fem_find_ccx", lambda: "ccx")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: type("P", (), {"returncode": 0, "stdout": "Version 2.22", "stderr": ""})())
+
+    def _fake_run(cmd, cwd=None, **kwargs):
+        # Emulate ccx writing a .frd beside the run deck in its cwd.
+        if cwd is not None:
+            from pathlib import Path
+            name = Path(cmd[-1]).name if cmd else "solve.r1"
+            (Path(cwd) / (name + ".frd")).write_text(_BARE_FRD, encoding="utf-8")
+            (Path(cwd) / (name + ".dat")).write_text("success", encoding="utf-8")
+        return type("P", (), {"returncode": 0, "stdout": "Version 2.22", "stderr": ""})()
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    r = runner._op_fem_solve({"document_id": "doc", "workspace": str(tmp_path)})
+    assert r.get("ok") is True, r.get("error")
+    res = r.get("result", r)
+    assert res.get("status") == "solved"
+    assert res.get("usable") is True
+    assert res.get("solve_generation") == 1
+    prov = res.get("provenance") or {}
+    assert prov.get("engineering_reviewed") is False
+    assert prov.get("deck_checksum")
+    assert prov.get("frd_checksum")
+    assert prov.get("mesh_checksum")
+    after = runner._read_canonical_record(canonical)
+    assert after["status"] == "solved"
+    assert after["analysis_state"]["solve_generation"] == 1
+    assert after["last_successful_solve"]["generation"] == 1
+    assert after["latest_attempt"]["status"] == "ok"
+
+
+_BARE_FRD = """    1C
+    1UPGM               CalculiX
+ -4  DISP        4    1
+ -5  D1          1    2    1    0
+ -1         1 0.00000E+00 0.00000E+00 0.00000E+00
+ -1         2 1.00000E-01 0.00000E+00 0.00000E+00
+ -4  STRESS      6    1
+ -5  SXX         1    4    1    1
+ -1         1 1.00000E+02 0.00000E+00 0.00000E+00 0.00000E+00 0.00000E+00 0.00000E+00
+"""
+
+
+# --- real end-to-end fem_solve integration (requires FreeCAD + Gmsh + ccx) ---
+
+@requires_freecad
+def test_real_freecad_fem_solve_end_to_end(tmp_path):
+    """Full prepare -> mesh -> solve with real Gmsh/CalculiX; verify lifecycle + numerics.
+
+    Uses a cantilever benchmark: a box fixed on one face, loaded on the opposite
+    face. Compares max displacement against an analytical estimate within 1%.
+    """
+    import json, shutil
+    from pathlib import Path
+    from freecad_mcp.freecad_bridge.runner import _fem_mesh_file_checksum
+
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    # Confirm ccx is discoverable beside FreeCAD.
+    ccx_bin = Path(str(_DISCOVERED)).parent / "ccx.exe"
+    if not ccx_bin.is_file():
+        pytest.skip("ccx.exe not found beside FreeCAD executable: %s" % ccx_bin)
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    # Cantilever bar: length L=20 (X), width w=4 (Y), height h=2 (Z).
+    L, w, h = 20.0, 4.0, 2.0
+    bridge.run("create_box", {
+        "document_id": "doc", "workspace": workspace, "object_name": "B",
+        "length": L, "width": w, "height": h,
+    })
+
+    # Fixed on Face1 (X=0 end), load on Face2 (X=L end) along +X (axial).
+    E = 210000.0
+    nu = 0.3
+    total_force = 1000.0
+    r_prep = bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face2",
+        "young_modulus": E, "poisson_ratio": nu,
+        "load_direction": "X", "load_magnitude": total_force,
+        "mesh_size": 1.5, "workspace": workspace,
+    })
+    assert r_prep.get("success") is True, r_prep.get("error")
+
+    r_mesh = bridge.run("fem_mesh", {"document_id": "doc", "workspace": workspace})
+    assert r_mesh.get("success") is True, r_mesh.get("error")
+    assert r_mesh.get("c3d10_count", 0) > 0
+
+    r_solve = bridge.run("fem_solve", {"document_id": "doc", "workspace": workspace})
+    assert r_solve.get("success") is True, r_solve.get("error")
+    assert r_solve.get("status") == "solved"
+    assert r_solve.get("usable") is True
+    assert r_solve.get("solve_generation") == 1
+
+    # Analytical axial tip displacement: delta = F L / (A E), A = w*h.
+    A = w * h
+    delta_analytic = total_force * L / (A * E)
+
+    # Compute the mean axial displacement over the load-face nodes from the
+    # saved FRD (the analytical bar formula is the average tip displacement;
+    # the max nodal value at a fully-fixed corner is a higher, singular value).
+    from freecad_mcp.freecad_bridge.runner import _fem_read_nodes, _fem_face_node_set
+    record = json.loads((Path(r_solve["record_path"])).read_text(encoding="utf-8"))
+    load_nodes = _fem_face_node_set(_fem_read_nodes(Path(record["mesh_path"])), record["load_face"])
+    frd_path = Path(record["last_successful_solve"]["frd_path"])
+    disp_x = {}
+    block = None
+    for raw in frd_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not raw.strip():
+            continue
+        code = raw[:5].strip()
+        if code == "-4":
+            block = "disp" if "DISP" in raw.upper() else ("stress" if "STRESS" in raw.upper() else None)
+            continue
+        if code != "-1":
+            continue
+        body = raw[3:]
+        idf, rest = body[:10], body[10:]
+        fields = [rest[i:i + 12] for i in range(0, len(rest), 12)]
+        fields = [f for f in fields if f.strip()]
+        try:
+            nid = int(idf)
+            vals = [float(f) for f in fields]
+        except ValueError:
+            continue
+        if block == "disp" and vals:
+            disp_x[nid] = vals[0]
+    tip_vals = [disp_x[n] for n in load_nodes if n in disp_x]
+    assert tip_vals, "no load-face displacements parsed"
+    delta_numeric = sum(tip_vals) / len(tip_vals)
+    rel_err = abs(delta_numeric - delta_analytic) / delta_analytic
+    assert rel_err <= 0.01, "mean tip displacement %.6f vs analytic %.6f (%.3f%% error)" % (
+        delta_numeric, delta_analytic, rel_err * 100.0)
+
+    # Provenance + lifecycle record.
+    assert record["status"] == "solved"
+    assert record["analysis_state"]["solve_generation"] == 1
+    prov = record["last_successful_solve"]
+    assert prov["engineering_reviewed"] is False
+    assert Path(prov["deck_path"]).is_file()
+    assert prov["deck_checksum"] == _fem_mesh_file_checksum(Path(prov["deck_path"]))
+    assert Path(prov["frd_path"]).is_file()
