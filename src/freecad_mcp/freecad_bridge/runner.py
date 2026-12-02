@@ -81,6 +81,7 @@ OP_SKETCH_DELETE_GEOMETRY = "sketch_delete_geometry"
 OP_FEM_PREPARE = "fem_prepare"
 OP_FEM_MESH = "fem_mesh"
 OP_FEM_SOLVE = "fem_solve"
+OP_FEM_INSPECT = "fem_inspect"
 OP_SKETCH_EDIT_LINE = "sketch_edit_line"
 OP_SKETCH_EDIT_CIRCLE = "sketch_edit_circle"
 OP_SKETCH_EDIT_ELLIPSE = "sketch_edit_ellipse"
@@ -20364,6 +20365,188 @@ def _op_fem_solve(params: dict[str, Any]) -> dict[str, Any]:
         except Exception: pass
 
 
+# ---------------------------------------------------------------------------
+# FEM inspect helpers (strictly read-only)
+# ---------------------------------------------------------------------------
+
+def _fem_inspect_artifact(path_str: Any, recorded_checksum: Any) -> dict[str, Any]:
+    """Describe one artifact's on-disk state without modifying anything.
+
+    Returns a dict with ``path``, ``exists``, ``checksum`` (actual SHA-256 when
+    the file exists), ``recorded_checksum`` and ``checksum_match``. A missing
+    path or absent file is reported accurately; ``checksum_match`` is True only
+    when a recorded checksum is present and equals the actual checksum.
+    """
+    if not path_str:
+        return {
+            "path": None,
+            "exists": False,
+            "checksum": None,
+            "recorded_checksum": recorded_checksum,
+            "checksum_match": False,
+        }
+    p = Path(str(path_str))
+    if not p.is_file():
+        return {
+            "path": str(p),
+            "exists": False,
+            "checksum": None,
+            "recorded_checksum": recorded_checksum,
+            "checksum_match": False,
+        }
+    try:
+        actual = _fem_mesh_file_checksum(p)
+    except Exception:
+        return {
+            "path": str(p),
+            "exists": True,
+            "checksum": None,
+            "recorded_checksum": recorded_checksum,
+            "checksum_match": False,
+        }
+    match = recorded_checksum is not None and actual == recorded_checksum
+    return {
+        "path": str(p),
+        "exists": True,
+        "checksum": actual,
+        "recorded_checksum": recorded_checksum,
+        "checksum_match": match,
+    }
+
+
+def _op_fem_inspect(params: dict[str, Any]) -> dict[str, Any]:
+    """Read-only inspection of the current FEM analysis lifecycle.
+
+    Returns the canonical analysis information (generation, status, usable,
+    mesh/solve generations and currency, engineering-review state, latest
+    attempt, last successful prepare/mesh/solve provenance, and artifact
+    states with recorded checksums).
+
+    Strictly read-only: never writes record.json or meta.json, never updates
+    latest_attempt, never changes lifecycle state, never repairs or deletes
+    artifacts. Does not acquire the document lock.
+
+    Error codes: ``analysis_not_found`` (no record.json), ``record_unreadable``
+    (record.json exists but is not valid JSON), ``record_malformed`` (JSON is
+    not an object).
+    """
+    import json
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+
+    document_id = params.get("document_id") or ""
+    workspace_str = params.get("workspace") or ""
+
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "op": "fem_inspect", "error": str(exc)}
+
+    try:
+        wks = (
+            ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+        )
+    except Exception as exc:
+        return {"ok": False, "op": "fem_inspect", "error": "workspace error: %s" % exc}
+
+    fdir = ws_mod.fem_dir(wks, normalized)
+    canonical_path = fdir / "record.json"
+    meta_path = ws_mod.fem_meta_path(wks, normalized)
+
+    # Strict read: distinguish missing vs malformed without mutating anything.
+    if not canonical_path.is_file():
+        return {"ok": False, "op": "fem_inspect", "error": "no FEM analysis record for document %s" % normalized, "error_code": "analysis_not_found"}
+    try:
+        record = json.loads(canonical_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"ok": False, "op": "fem_inspect", "error": "FEM analysis record is unreadable: %s" % exc, "error_code": "record_unreadable"}
+    if not isinstance(record, dict):
+        return {"ok": False, "op": "fem_inspect", "error": "FEM analysis record is malformed (not an object)", "error_code": "record_malformed"}
+
+    generation = int(record.get("generation", 0) or 0)
+    analysis_state = record.get("analysis_state", {}) or {}
+    mesh_generation = analysis_state.get("mesh_generation")
+    solve_generation = analysis_state.get("solve_generation")
+    status = record.get("status", "idle")
+    usable = bool(record.get("usable", False))
+
+    # Artifact states (read-only).
+    brep_state = _fem_inspect_artifact(record.get("brep_path"), record.get("brep_checksum"))
+    mesh_state = _fem_inspect_artifact(record.get("mesh_path"), record.get("mesh_checksum"))
+
+    last_solve = record.get("last_successful_solve") or {}
+    deck_state = _fem_inspect_artifact(last_solve.get("deck_path"), last_solve.get("deck_checksum"))
+    frd_state = _fem_inspect_artifact(last_solve.get("frd_path"), last_solve.get("frd_checksum"))
+    dat_state = _fem_inspect_artifact(last_solve.get("dat_path"), last_solve.get("dat_checksum"))
+
+    # mesh_current: recorded mesh generation == current generation AND the mesh
+    # artifact exists with a matching checksum.
+    mesh_current = bool(
+        mesh_generation is not None
+        and int(mesh_generation) == generation
+        and mesh_state["exists"]
+        and mesh_state["checksum_match"]
+    )
+
+    # solve_current: solve generation and mesh generation both == current
+    # generation, the solve references the current mesh artifact/checksum, and
+    # the required solve artifacts (deck + FRD) exist with matching checksums.
+    solve_mesh_ref_ok = bool(
+        last_solve
+        and last_solve.get("mesh_path") == record.get("mesh_path")
+        and last_solve.get("mesh_checksum") == record.get("mesh_checksum")
+    )
+    solve_current = bool(
+        solve_generation is not None
+        and int(solve_generation) == generation
+        and mesh_generation is not None
+        and int(mesh_generation) == generation
+        and mesh_current
+        and solve_mesh_ref_ok
+        and deck_state["exists"]
+        and deck_state["checksum_match"]
+        and frd_state["exists"]
+        and frd_state["checksum_match"]
+    )
+
+    # Engineering review is never inferred from a numerical solve. It is only
+    # true when explicitly recorded by an authorized external process.
+    engineering_reviewed = bool(
+        record.get("engineering_reviewed", False) or last_solve.get("engineering_reviewed", False)
+    )
+
+    meta_exists = meta_path.is_file()
+
+    return {"ok": True, "op": "fem_inspect", "result": {
+        "document_id": normalized,
+        "object_name": record.get("object_name"),
+        "fem_dir": str(fdir),
+        "record_path": str(canonical_path),
+        "meta_path": str(meta_path),
+        "meta_exists": meta_exists,
+        "generation": generation,
+        "status": status,
+        "usable": usable,
+        "analysis_state": analysis_state,
+        "mesh_generation": mesh_generation,
+        "solve_generation": solve_generation,
+        "mesh_current": mesh_current,
+        "solve_current": solve_current,
+        "engineering_reviewed": engineering_reviewed,
+        "latest_attempt": record.get("latest_attempt"),
+        "last_successful_prepare": record.get("last_successful_prepare"),
+        "last_successful_mesh": record.get("last_successful_mesh"),
+        "last_successful_solve": record.get("last_successful_solve"),
+        "artifacts": {
+            "brep": brep_state,
+            "mesh": mesh_state,
+            "deck": deck_state,
+            "frd": frd_state,
+            "dat": dat_state,
+        },
+        "success": True,
+    }}
+
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
@@ -20384,6 +20567,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_FEM_PREPARE: _op_fem_prepare,
     OP_FEM_MESH: _op_fem_mesh,
     OP_FEM_SOLVE: _op_fem_solve,
+    OP_FEM_INSPECT: _op_fem_inspect,
     OP_TANK: _op_tank,
     OP_TUBULAR_COIL: _op_tubular_coil,
     OP_SWEEP_WIRE: _op_sweep_wire,

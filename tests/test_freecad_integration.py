@@ -13132,3 +13132,401 @@ def test_real_freecad_fem_solve_end_to_end(tmp_path):
     assert Path(prov["deck_path"]).is_file()
     assert prov["deck_checksum"] == _fem_mesh_file_checksum(Path(prov["deck_path"]))
     assert Path(prov["frd_path"]).is_file()
+
+
+# ===========================================================================
+# fem_inspect tests
+# ===========================================================================
+
+# --- fem_inspect direct validation + tool forwarding (no FreeCAD required) ---
+
+def test_fem_inspect_direct_validation_valid(tmp_path):
+    from freecad_mcp.app.direct import validate_direct_request
+    validate_direct_request("fem_inspect", {"document_id": "doc", "workspace": str(tmp_path)})
+
+
+def test_fem_inspect_direct_validation_missing_document_id(tmp_path):
+    from freecad_mcp.app.direct import validate_direct_request
+    try:
+        validate_direct_request("fem_inspect", {"workspace": str(tmp_path)})
+        assert False, "missing document_id should raise"
+    except ValueError:
+        pass
+
+
+def test_fem_inspect_tool_registered():
+    import asyncio
+    from mcp import Client
+    from freecad_mcp.config import Settings
+    from freecad_mcp.server import create_server
+
+    async def _list():
+        async with Client(create_server(Settings())) as client:
+            return await client.list_tools()
+
+    names = {t.name for t in asyncio.run(_list()).tools}
+    assert "fem_inspect" in names
+
+
+def test_fem_inspect_params_model_has_workspace():
+    from freecad_mcp.tools import modeling
+    assert "workspace" in modeling.FemInspectParams.model_fields
+    assert modeling.FemInspectParams(document_id="doc").workspace is None
+
+
+# --- fem_inspect unit tests using constructed records (no FreeCAD required) ---
+
+def _inspect_run(tmp_path):
+    from freecad_mcp.freecad_bridge.runner import _op_fem_inspect
+    return _op_fem_inspect({"document_id": "doc", "workspace": str(tmp_path)})
+
+
+def _write_record(tmp_path, rec):
+    import json
+    from pathlib import Path
+    fdir = tmp_path / "fem" / "doc"
+    fdir.mkdir(parents=True, exist_ok=True)
+    (fdir / "record.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    return fdir
+
+
+def _solved_record(tmp_path, generation=1, with_solve_artifacts=True):
+    """Build a fully-solved canonical record with real on-disk artifacts."""
+    import json
+    from pathlib import Path
+    from freecad_mcp.freecad_bridge.runner import _fem_mesh_file_checksum
+    fdir = tmp_path / "fem" / "doc"
+    fdir.mkdir(parents=True, exist_ok=True)
+    msh = fdir / ("mesh.r%d.msh" % generation)
+    msh.write_text(_BARE_MSH, encoding="utf-8")
+    mesh_ck = _fem_mesh_file_checksum(msh)
+    deck = fdir / ("solve.r%d.inp" % generation)
+    deck.write_text("*NODE\n", encoding="utf-8")
+    deck_ck = _fem_mesh_file_checksum(deck)
+    frd = fdir / ("solve.r%d.frd" % generation)
+    frd.write_text(_BARE_FRD, encoding="utf-8")
+    frd_ck = _fem_mesh_file_checksum(frd)
+    solve = {
+        "generation": generation,
+        "mesh_path": str(msh),
+        "mesh_checksum": mesh_ck,
+        "deck_path": str(deck),
+        "deck_checksum": deck_ck,
+        "frd_path": str(frd),
+        "frd_checksum": frd_ck,
+        "dat_path": None,
+        "dat_checksum": None,
+        "engineering_reviewed": False,
+    }
+    rec = {
+        "document_id": "doc",
+        "object_name": "B",
+        "generation": generation,
+        "status": "solved",
+        "usable": True,
+        "brep_path": None,
+        "brep_checksum": None,
+        "mesh_path": str(msh),
+        "mesh_checksum": mesh_ck,
+        "material": {"young_modulus": 210000.0, "poisson_ratio": 0.3},
+        "load": {"direction": "X", "magnitude": 1000.0},
+        "fixed_face": _bare_face_geom(),
+        "load_face": _bare_load_face_geom(),
+        "analysis_state": {
+            "generation": generation,
+            "status": "solved",
+            "usable": True,
+            "mesh_generation": generation,
+            "solve_generation": generation if with_solve_artifacts else None,
+        },
+        "latest_attempt": {"op": "fem_solve", "status": "ok", "at": "t", "generation": generation},
+        "last_successful_prepare": {"generation": generation, "at": "t"},
+        "last_successful_mesh": {"generation": generation, "mesh_path": str(msh), "mesh_checksum": mesh_ck},
+        "last_successful_solve": solve if with_solve_artifacts else None,
+    }
+    (fdir / "record.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    return fdir, rec
+
+
+def test_fem_inspect_missing_record(tmp_path):
+    r = _inspect_run(tmp_path)
+    assert r.get("ok") is False
+    assert r.get("error_code") == "analysis_not_found"
+
+
+def test_fem_inspect_malformed_record(tmp_path):
+    fdir = tmp_path / "fem" / "doc"
+    fdir.mkdir(parents=True, exist_ok=True)
+    (fdir / "record.json").write_text("{not valid json", encoding="utf-8")
+    r = _inspect_run(tmp_path)
+    assert r.get("ok") is False
+    assert r.get("error_code") == "record_unreadable"
+
+
+def test_fem_inspect_record_not_object(tmp_path):
+    fdir = tmp_path / "fem" / "doc"
+    fdir.mkdir(parents=True, exist_ok=True)
+    (fdir / "record.json").write_text("[1, 2, 3]", encoding="utf-8")
+    r = _inspect_run(tmp_path)
+    assert r.get("ok") is False
+    assert r.get("error_code") == "record_malformed"
+
+
+def test_fem_inspect_freshly_prepared(tmp_path):
+    """Prepared geometry, no mesh/solve: mesh_current/solve_current false."""
+    from freecad_mcp.freecad_bridge.runner import _default_canonical_record
+    rec = dict(_default_canonical_record())
+    rec.update({
+        "document_id": "doc", "generation": 1, "status": "geometry_valid", "usable": False,
+        "analysis_state": {"generation": 1, "status": "geometry_valid", "usable": False, "mesh_generation": None, "solve_generation": None},
+        "last_successful_prepare": {"generation": 1},
+        "last_successful_mesh": None, "last_successful_solve": None,
+    })
+    _write_record(tmp_path, rec)
+    res = _inspect_run(tmp_path).get("result", {})
+    assert res["status"] == "geometry_valid"
+    assert res["mesh_current"] is False
+    assert res["solve_current"] is False
+    assert res["usable"] is False
+    assert res["engineering_reviewed"] is False
+
+
+def test_fem_inspect_current_mesh_no_solve(tmp_path):
+    fdir, rec = _solved_record(tmp_path, with_solve_artifacts=False)
+    # Downgrade to mesh_ready.
+    rec["status"] = "mesh_ready"
+    rec["usable"] = False
+    rec["analysis_state"]["status"] = "mesh_ready"
+    rec["analysis_state"]["usable"] = False
+    import json
+    (fdir / "record.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    res = _inspect_run(tmp_path).get("result", {})
+    assert res["status"] == "mesh_ready"
+    assert res["mesh_current"] is True
+    assert res["solve_current"] is False
+    assert res["usable"] is False
+
+
+def test_fem_inspect_current_solve(tmp_path):
+    fdir, rec = _solved_record(tmp_path)
+    res = _inspect_run(tmp_path).get("result", {})
+    assert res["status"] == "solved"
+    assert res["mesh_current"] is True
+    assert res["solve_current"] is True
+    assert res["usable"] is True
+    assert res["engineering_reviewed"] is False
+    assert res["artifacts"]["deck"]["checksum_match"] is True
+    assert res["artifacts"]["frd"]["checksum_match"] is True
+
+
+def test_fem_inspect_stale_mesh_generation(tmp_path):
+    fdir, rec = _solved_record(tmp_path, generation=2)
+    # Current generation is 3 but mesh/solve are at 2.
+    rec["generation"] = 3
+    rec["analysis_state"]["generation"] = 3
+    import json
+    (fdir / "record.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    res = _inspect_run(tmp_path).get("result", {})
+    assert res["generation"] == 3
+    assert res["mesh_current"] is False
+    assert res["solve_current"] is False
+
+
+def test_fem_inspect_stale_solve_generation(tmp_path):
+    fdir, rec = _solved_record(tmp_path, generation=1)
+    # Solve generation lags behind current generation.
+    rec["generation"] = 2
+    rec["analysis_state"]["generation"] = 2
+    rec["analysis_state"]["mesh_generation"] = 2
+    # Mesh artifact is at r1 but generation says 2 -> mesh not current either.
+    import json
+    (fdir / "record.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    res = _inspect_run(tmp_path).get("result", {})
+    assert res["solve_current"] is False
+
+
+def test_fem_inspect_missing_mesh_artifact(tmp_path):
+    fdir, rec = _solved_record(tmp_path)
+    # Delete the mesh file but keep the record.
+    from pathlib import Path
+    Path(rec["mesh_path"]).unlink()
+    res = _inspect_run(tmp_path).get("result", {})
+    assert res["mesh_current"] is False
+    assert res["solve_current"] is False
+    assert res["artifacts"]["mesh"]["exists"] is False
+
+
+def test_fem_inspect_mesh_checksum_mismatch(tmp_path):
+    fdir, rec = _solved_record(tmp_path)
+    rec["mesh_checksum"] = "deadbeef"
+    import json
+    (fdir / "record.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    res = _inspect_run(tmp_path).get("result", {})
+    assert res["mesh_current"] is False
+    assert res["solve_current"] is False
+    assert res["artifacts"]["mesh"]["checksum_match"] is False
+
+
+def test_fem_inspect_missing_solve_artifacts(tmp_path):
+    fdir, rec = _solved_record(tmp_path)
+    from pathlib import Path
+    Path(rec["last_successful_solve"]["deck_path"]).unlink()
+    res = _inspect_run(tmp_path).get("result", {})
+    assert res["mesh_current"] is True
+    assert res["solve_current"] is False
+    assert res["artifacts"]["deck"]["exists"] is False
+
+
+def test_fem_inspect_solve_artifact_checksum_mismatch(tmp_path):
+    fdir, rec = _solved_record(tmp_path)
+    rec["last_successful_solve"]["frd_checksum"] = "badchecksum"
+    import json
+    (fdir / "record.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    res = _inspect_run(tmp_path).get("result", {})
+    assert res["solve_current"] is False
+    assert res["artifacts"]["frd"]["checksum_match"] is False
+
+
+def test_fem_inspect_historical_not_current(tmp_path):
+    """A solve referencing a superseded mesh is not reported as current."""
+    fdir, rec = _solved_record(tmp_path, generation=1)
+    # Current mesh is at generation 2 (different path), solve still references r1.
+    from pathlib import Path
+    from freecad_mcp.freecad_bridge.runner import _fem_mesh_file_checksum
+    msh2 = fdir / "mesh.r2.msh"
+    msh2.write_text(_BARE_MSH, encoding="utf-8")
+    rec["generation"] = 2
+    rec["mesh_path"] = str(msh2)
+    rec["mesh_checksum"] = _fem_mesh_file_checksum(msh2)
+    rec["analysis_state"]["generation"] = 2
+    rec["analysis_state"]["mesh_generation"] = 2
+    rec["analysis_state"]["solve_generation"] = 1
+    import json
+    (fdir / "record.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    res = _inspect_run(tmp_path).get("result", {})
+    assert res["mesh_current"] is True
+    assert res["solve_current"] is False  # solve references old mesh
+
+
+def test_fem_inspect_usable_matches_record(tmp_path):
+    """usable reflects the canonical record, not file existence."""
+    fdir, rec = _solved_record(tmp_path)
+    rec["usable"] = True
+    rec["analysis_state"]["usable"] = True
+    import json
+    (fdir / "record.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    assert _inspect_run(tmp_path).get("result", {})["usable"] is True
+    # Flip usable off without touching artifacts.
+    rec["usable"] = False
+    rec["analysis_state"]["usable"] = False
+    (fdir / "record.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    res = _inspect_run(tmp_path).get("result", {})
+    assert res["usable"] is False
+    # Artifacts still exist and are current, but usable stays false.
+    assert res["solve_current"] is True
+
+
+def test_fem_inspect_engineering_review_flag(tmp_path):
+    """engineering_reviewed only true when explicitly recorded."""
+    fdir, rec = _solved_record(tmp_path)
+    res = _inspect_run(tmp_path).get("result", {})
+    assert res["engineering_reviewed"] is False
+    # An authorized external process records review.
+    rec["engineering_reviewed"] = True
+    import json
+    (fdir / "record.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    assert _inspect_run(tmp_path).get("result", {})["engineering_reviewed"] is True
+
+
+def test_fem_inspect_strict_read_only(tmp_path):
+    """Inspection must not modify record.json or meta.json bytes or mtime."""
+    import json, time
+    from pathlib import Path
+    fdir, rec = _solved_record(tmp_path)
+    meta = fdir / "meta.json"
+    meta.write_text(json.dumps({"generation": 1, "status": "solved"}), encoding="utf-8")
+    rec_path = fdir / "record.json"
+    rec_bytes = rec_path.read_bytes()
+    meta_bytes = meta.read_bytes()
+    rec_mtime = rec_path.stat().st_mtime_ns
+    meta_mtime = meta.stat().st_mtime_ns
+    time.sleep(0.02)
+    r = _inspect_run(tmp_path)
+    assert r.get("ok") is True
+    assert rec_path.read_bytes() == rec_bytes, "record.json bytes changed"
+    assert meta.read_bytes() == meta_bytes, "meta.json bytes changed"
+    assert rec_path.stat().st_mtime_ns == rec_mtime, "record.json mtime changed"
+    assert meta.stat().st_mtime_ns == meta_mtime, "meta.json mtime changed"
+    # No latest_attempt mutation.
+    after = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert after["latest_attempt"] == rec["latest_attempt"]
+
+
+# --- real end-to-end fem_inspect integration (requires FreeCAD + Gmsh + ccx) ---
+
+@requires_freecad
+def test_real_freecad_fem_inspect_end_to_end(tmp_path):
+    """prepare -> mesh -> solve -> inspect with real Gmsh/CalculiX."""
+    import json
+    from pathlib import Path
+    from freecad_mcp.freecad_bridge.runner import _fem_mesh_file_checksum
+
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    ccx_bin = Path(str(_DISCOVERED)).parent / "ccx.exe"
+    if not ccx_bin.is_file():
+        pytest.skip("ccx.exe not found beside FreeCAD executable: %s" % ccx_bin)
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace,
+                              "object_name": "B", "length": 20, "width": 4, "height": 2})
+    bridge.run("fem_prepare", {
+        "document_id": "doc", "object_name": "B",
+        "fixed_face": "Face1", "load_face": "Face2",
+        "young_modulus": 210000.0, "poisson_ratio": 0.3,
+        "load_direction": "X", "load_magnitude": 1000.0,
+        "mesh_size": 1.5, "workspace": workspace,
+    })
+
+    # Inspect after prepare: geometry_valid, nothing current.
+    r_prep = bridge.run("fem_inspect", {"document_id": "doc", "workspace": workspace})
+    res_prep = r_prep.get("result", r_prep)
+    assert res_prep["status"] == "geometry_valid"
+    assert res_prep["mesh_current"] is False
+    assert res_prep["solve_current"] is False
+    assert res_prep["engineering_reviewed"] is False
+
+    bridge.run("fem_mesh", {"document_id": "doc", "workspace": workspace})
+    r_mesh = bridge.run("fem_inspect", {"document_id": "doc", "workspace": workspace})
+    res_mesh = r_mesh.get("result", r_mesh)
+    assert res_mesh["status"] == "mesh_ready"
+    assert res_mesh["mesh_current"] is True
+    assert res_mesh["solve_current"] is False
+
+    bridge.run("fem_solve", {"document_id": "doc", "workspace": workspace})
+    r_solve = bridge.run("fem_inspect", {"document_id": "doc", "workspace": workspace})
+    res = r_solve.get("result", r_solve)
+    assert res["status"] == "solved"
+    assert res["usable"] is True
+    assert res["mesh_current"] is True
+    assert res["solve_current"] is True
+    assert res["engineering_reviewed"] is False
+    assert res["generation"] == 1
+    assert res["mesh_generation"] == 1
+    assert res["solve_generation"] == 1
+
+    # Artifact checksums verified against on-disk files.
+    arts = res["artifacts"]
+    assert arts["mesh"]["checksum_match"] is True
+    assert arts["deck"]["checksum_match"] is True
+    assert arts["frd"]["checksum_match"] is True
+    prov = res["last_successful_solve"]
+    assert prov["deck_checksum"] == _fem_mesh_file_checksum(Path(prov["deck_path"]))
+    assert prov["frd_checksum"] == _fem_mesh_file_checksum(Path(prov["frd_path"]))
+    assert prov["max_abs_displacement"] is not None
+
+    # Strict read-only: record bytes unchanged by inspection.
+    rec_path = Path(res["record_path"])
+    before = rec_path.read_bytes()
+    bridge.run("fem_inspect", {"document_id": "doc", "workspace": workspace})
+    assert rec_path.read_bytes() == before

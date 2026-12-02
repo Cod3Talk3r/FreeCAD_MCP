@@ -7269,6 +7269,43 @@ def _register_tools(server: Any, settings: Settings) -> None:
             provenance=r.get("provenance"),
         )
 
+    # fem_inspect
+    @server.tool(name="fem_inspect", description="Read-only inspection of the current FEM analysis lifecycle, mesh, solve state, and recorded provenance.", structured_output=True)
+    def fem_inspect_tool(params: FemInspectParams) -> FemInspectResult:
+        validate_direct_request("fem_inspect", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {
+            "document_id": params.document_id,
+            "workspace": params.workspace or "",
+        }
+        result = _run_bridge_op(bridge, "fem_inspect", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        return FemInspectResult(
+            document_id=r.get("document_id", params.document_id),
+            object_name=r.get("object_name"),
+            fem_dir=r.get("fem_dir", ""),
+            record_path=r.get("record_path", ""),
+            meta_path=r.get("meta_path", ""),
+            meta_exists=r.get("meta_exists", False),
+            generation=r.get("generation", 0),
+            status=r.get("status", ""),
+            usable=r.get("usable", False),
+            analysis_state=r.get("analysis_state"),
+            mesh_generation=r.get("mesh_generation"),
+            solve_generation=r.get("solve_generation"),
+            mesh_current=r.get("mesh_current", False),
+            solve_current=r.get("solve_current", False),
+            engineering_reviewed=r.get("engineering_reviewed", False),
+            latest_attempt=r.get("latest_attempt"),
+            last_successful_prepare=r.get("last_successful_prepare"),
+            last_successful_mesh=r.get("last_successful_mesh"),
+            last_successful_solve=r.get("last_successful_solve"),
+            artifacts=r.get("artifacts"),
+            success=r.get("success", False),
+        )
+
     # manufacturing_import_stl
     @server.tool(name="manufacturing_import_stl", description="Import STL into a document as a mesh with provenance manifest.", structured_output=True)
     def manufacturing_import_stl_tool(params: ManufacturingImportStlParams) -> ManufacturingImportStlResult:
@@ -7526,6 +7563,35 @@ class FemSolveResult(BaseModel):
     max_abs_displacement: Optional[float] = Field(default=None, description="Maximum absolute displacement magnitude in mm.")
     max_abs_stress: Optional[float] = Field(default=None, description="Maximum absolute von Mises stress in MPa.")
     provenance: Optional[dict[str, Any]] = Field(default=None, description="Complete solve provenance record.")
+
+
+class FemInspectParams(BaseModel):
+    document_id: str = Field(description="Document containing the FEM analysis to inspect.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace.")
+
+
+class FemInspectResult(BaseModel):
+    document_id: str
+    object_name: Optional[str] = Field(default=None, description="Object carrying the FEM analysis.")
+    fem_dir: str
+    record_path: str
+    meta_path: str
+    meta_exists: bool
+    generation: int
+    status: str
+    usable: bool
+    analysis_state: Optional[dict[str, Any]] = Field(default=None, description="Canonical analysis_state block.")
+    mesh_generation: Optional[int] = Field(default=None, description="Generation at which the mesh was produced.")
+    solve_generation: Optional[int] = Field(default=None, description="Generation at which the solve was produced.")
+    mesh_current: bool = Field(default=False, description="True only when the recorded mesh generation matches the current generation and the mesh artifact exists with a matching checksum.")
+    solve_current: bool = Field(default=False, description="True only when the solve and mesh generations match the current generation, the solve references the current mesh artifact/checksum, and the required solve artifacts exist with matching checksums.")
+    engineering_reviewed: bool = Field(default=False, description="True only when explicitly recorded by an authorized external process; never inferred from a numerical solve.")
+    latest_attempt: Optional[dict[str, Any]] = Field(default=None, description="Most recent attempt record.")
+    last_successful_prepare: Optional[dict[str, Any]] = Field(default=None, description="Last successful prepare provenance.")
+    last_successful_mesh: Optional[dict[str, Any]] = Field(default=None, description="Last successful mesh provenance.")
+    last_successful_solve: Optional[dict[str, Any]] = Field(default=None, description="Last successful solve provenance.")
+    artifacts: Optional[dict[str, Any]] = Field(default=None, description="Per-artifact path/exists/checksum state.")
+    success: bool
 
 
 class ManufacturingImportStlParams(BaseModel):
