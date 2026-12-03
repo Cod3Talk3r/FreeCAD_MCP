@@ -82,6 +82,7 @@ OP_FEM_PREPARE = "fem_prepare"
 OP_FEM_MESH = "fem_mesh"
 OP_FEM_SOLVE = "fem_solve"
 OP_FEM_INSPECT = "fem_inspect"
+OP_PIPING_CALCULATE = "piping_calculate"
 OP_SKETCH_EDIT_LINE = "sketch_edit_line"
 OP_SKETCH_EDIT_CIRCLE = "sketch_edit_circle"
 OP_SKETCH_EDIT_ELLIPSE = "sketch_edit_ellipse"
@@ -20547,6 +20548,11 @@ def _op_fem_inspect(params: dict[str, Any]) -> dict[str, Any]:
     }}
 
 
+def _op_piping_calculate(params: dict[str, Any]) -> dict[str, Any]:
+    from freecad_mcp.calculations.piping import piping_calculate
+    return piping_calculate(params)
+
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
@@ -20568,6 +20574,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_FEM_MESH: _op_fem_mesh,
     OP_FEM_SOLVE: _op_fem_solve,
     OP_FEM_INSPECT: _op_fem_inspect,
+    OP_PIPING_CALCULATE: _op_piping_calculate,
     OP_TANK: _op_tank,
     OP_TUBULAR_COIL: _op_tubular_coil,
     OP_SWEEP_WIRE: _op_sweep_wire,

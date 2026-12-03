@@ -1020,6 +1020,17 @@ def validate_direct_request(op: str, params: Any) -> None:
     elif op == "fem_inspect":
         if not str(params.get("document_id", "")).strip():
             raise ValueError("document_id must not be empty.")
+    elif op == "piping_calculate":
+        import math
+        keys = ("pipe_length", "internal_diameter", "absolute_roughness", "fluid_density",
+                "dynamic_viscosity", "volumetric_flow_rate")
+        for k in keys:
+            try:
+                v = float(params.get(k))
+            except (TypeError, ValueError):
+                raise ValueError("%s must be a finite number." % k)
+            if not math.isfinite(v) or v <= 0:
+                raise ValueError("%s must be a positive finite number." % k)
     elif op == "manufacturing_import_stl":
         if not str(params.get("document_id", "")).strip():
             raise ValueError("document_id must not be empty.")

@@ -13530,3 +13530,339 @@ def test_real_freecad_fem_inspect_end_to_end(tmp_path):
     before = rec_path.read_bytes()
     bridge.run("fem_inspect", {"document_id": "doc", "workspace": workspace})
     assert rec_path.read_bytes() == before
+
+
+# =====================================================================
+# piping_calculate adapter (pure stdlib; no FreeCAD, no scientific packages)
+# =====================================================================
+
+def _piping_base() -> dict:
+    return {
+        "pipe_length": 10.0,
+        "internal_diameter": 0.05,
+        "absolute_roughness": 1e-6,
+        "fluid_density": 1000.0,
+        "dynamic_viscosity": 1e-3,
+        "volumetric_flow_rate": 7.853981633974483e-05,  # Re == 2000 (laminar)
+    }
+
+
+def _colebrook_residual(f: float, re: float, eps_d: float) -> float:
+    """Independent residual of Colebrook-White (textbook form)."""
+    return 1.0 / math.sqrt(f) + 2.0 * math.log10(eps_d / 3.7 + 2.51 / (re * math.sqrt(f)))
+
+
+def _run_piping(p: dict) -> dict:
+    """Invoke the public piping_calculate entry point with MCP-named params."""
+    from freecad_mcp.calculations.piping import piping_calculate
+    return piping_calculate(p)
+
+
+def test_piping_laminar_darcy_friction_and_pressure_drop(tmp_path):
+    """64/Re laminar Darcy factor and Darcy-Weisbach pressure drop."""
+    p = dict(_piping_base())
+    p["volumetric_flow_rate"] = 7.853981633974483e-05  # Re=2000
+    r = _run_piping(p)
+    assert r["ok"] is True
+    h = r["result"]["hydraulics"]
+    rho = 1000.0
+    D = 0.05
+    mu = 1e-3
+    V = p["volumetric_flow_rate"] / (math.pi * (D / 2.0) ** 2)
+    Re = rho * V * D / mu
+    assert 1999.0 <= Re <= 2001.0
+    # Laminar Darcy factor from textbook: 64/Re (independent formula).
+    assert h["flow_regime"] == "laminar"
+    assert h["transitional"] is False
+    assert abs(h["darcy_friction_factor"] - 64.0 / Re) <= 1e-12 * max(1.0, 64.0 / Re)
+    assert h["friction_factor_method"] == "laminar_64_over_Re"
+    # Darcy-Weisbach pressure drop (independent formula).
+    dp = h["darcy_friction_factor"] * (p["pipe_length"] / D) * (rho * V * V / 2.0)
+    assert abs(h["pressure_drop_pa"] - dp) <= 1e-9 * max(1.0, dp)
+    assert abs(h["pressure_gradient_pa_per_m"] - dp / p["pipe_length"]) <= 1e-9 * max(1.0, dp / p["pipe_length"])
+    # Units/convention declared.
+    assert h["friction_factor_convention"] == "Darcy (not Fanning); f_Darcy = 4 * f_Fanning"
+    assert r["result"]["units"]["pressure_drop"] == "Pa"
+
+
+def test_piping_turbulent_colebrook_residual_zero(tmp_path):
+    """Turbulent Colebrook-White factor leaves the textbook residual ~0."""
+    # Smooth pipe, Re = 1e5.
+    p = dict(_piping_base())
+    p["volumetric_flow_rate"] = 0.0039269908169872414  # V=2 m/s, Re=1e5
+    p["absolute_roughness"] = 1e-6
+    r = _run_piping(p)
+    assert r["ok"] is True
+    h = r["result"]["hydraulics"]
+    assert h["flow_regime"] == "turbulent"
+    assert h["transitional"] is False
+    assert h["friction_factor_method"] == "colebrook_white"
+    Re = h["reynolds_number"]
+    assert 99999.0 <= Re <= 100001.0
+    eps_d = h["absolute_roughness_m"] / h["internal_diameter_m"]
+    # Independent residual check: converged f must satisfy Colebrook-White.
+    assert abs(_colebrook_residual(h["darcy_friction_factor"], Re, eps_d)) < 1e-9
+    # Independent Darcy-Weisbach pressure drop.
+    V = h["mean_velocity_m_s"]
+    rho = h["fluid_density_kg_m3"]
+    dp = h["darcy_friction_factor"] * (p["pipe_length"] / h["internal_diameter_m"]) * (rho * V * V / 2.0)
+    assert abs(h["pressure_drop_pa"] - dp) <= 1e-6 * max(1.0, dp)
+    # Converged turbulent f is in a physically plausible Darcy range.
+    assert 0.010 <= h["darcy_friction_factor"] <= 0.100
+
+
+def test_piping_turbulent_rough_colebrook_residual_zero(tmp_path):
+    """Rough turbulent pipe Colebrook-White residual ~0, higher f than smooth."""
+    p = dict(_piping_base())
+    p["volumetric_flow_rate"] = 0.0039269908169872414  # Re=1e5
+    p["absolute_roughness"] = 0.00045  # eps/D = 0.009 (commercial steel-ish)
+    r = _run_piping(p)
+    assert r["ok"] is True
+    h = r["result"]["hydraulics"]
+    assert h["flow_regime"] == "turbulent"
+    Re = h["reynolds_number"]
+    assert 99999.0 <= Re <= 100001.0
+    eps_d = h["absolute_roughness_m"] / h["internal_diameter_m"]
+    assert abs(eps_d - 0.009) <= 1e-9
+    assert abs(_colebrook_residual(h["darcy_friction_factor"], Re, eps_d)) < 1e-9
+    # Rough pipe friction factor exceeds smooth-pipe value at the same Re.
+    assert h["darcy_friction_factor"] > 0.030
+    dp = h["darcy_friction_factor"] * (p["pipe_length"] / h["internal_diameter_m"]) * (h["fluid_density_kg_m3"] * h["mean_velocity_m_s"] ** 2 / 2.0)
+    assert abs(h["pressure_drop_pa"] - dp) <= 1e-6 * max(1.0, dp)
+
+
+def test_piping_transitional_warning_and_fallback(tmp_path):
+    """Transitional regime flagged, laminar fallback used, warning emitted."""
+    p = dict(_piping_base())
+    p["volumetric_flow_rate"] = 1.1780972450961724e-04  # V=0.06 m/s, Re=3000
+    r = _run_piping(p)
+    assert r["ok"] is True
+    h = r["result"]["hydraulics"]
+    Re = h["reynolds_number"]
+    assert 2999.0 <= Re <= 3001.0
+    assert h["flow_regime"] == "transitional"
+    assert h["transitional"] is True
+    assert h["friction_factor_method"] == "laminar_fallback_transitional"
+    assert abs(h["darcy_friction_factor"] - 64.0 / Re) <= 1e-12 * max(1.0, 64.0 / Re)
+    assert len(r["result"]["warnings"]) >= 1
+    assert any("transitional" in w.lower() for w in r["result"]["warnings"])
+
+
+def test_piping_zero_flow_rejected(tmp_path):
+    """Zero volumetric flow rate is rejected (must be positive)."""
+    p = dict(_piping_base())
+    p["volumetric_flow_rate"] = 0.0
+    r = _run_piping(p)
+    assert r["ok"] is False
+    assert r["error_code"] == "invalid_input"
+
+
+def test_piping_invalid_inputs_rejected(tmp_path):
+    """Negative, NaN, and infinite hydraulic inputs are rejected."""
+    base = dict(_piping_base())
+    bad_cases = [
+        dict(base, internal_diameter=-0.05),
+        dict(base, fluid_density=0.0),
+        dict(base, dynamic_viscosity=float("nan")),
+        dict(base, absolute_roughness=float("inf")),
+        dict(base, pipe_length=float("nan")),
+    ]
+    for bad in bad_cases:
+        r = _run_piping(bad)
+        assert r["ok"] is False, bad
+        assert r["error_code"] == "invalid_input"
+    # roughness must be < diameter.
+    r = _run_piping(dict(base, absolute_roughness=0.05))
+    assert r["ok"] is False
+    assert r["error_code"] == "invalid_input"
+
+
+def test_piping_colebrook_non_convergence(tmp_path):
+    """Iteration limit exceeded raises a deterministic colebrook_non_convergence error."""
+    from freecad_mcp.calculations.piping import compute_piping
+    import pytest
+    # Re=1e5 turbulent; force non-convergence with a 1-iteration cap.
+    with pytest.raises(RuntimeError, match="colebrook_non_convergence"):
+        compute_piping(
+            length=10.0, diameter=0.05, roughness=1e-6, density=1000.0,
+            viscosity=1e-3, flow_rate=0.0039269908169872414,
+            colebrook_max_iter=1, colebrook_tol=1e-12,
+        )
+
+
+def test_piping_heat_transfer_heating_energy_balance_and_sign(tmp_path):
+    """Constant-wall-temperature heating: Qht == m_dot*cp*(Tout-Tin), Qht>0, Tout in (Tin, Tw)."""
+    p = dict(_piping_base())
+    p["volumetric_flow_rate"] = 0.0039269908169872414  # Re=1e5
+    p["fluid_thermal_conductivity"] = 0.6
+    p["specific_heat_capacity"] = 4186.0
+    p["inlet_temperature"] = 300.0
+    p["wall_temperature"] = 350.0
+    r = _run_piping(p)
+    assert r["ok"] is True
+    ht = r["result"]["heat_transfer"]
+    assert ht["temperature_mode"] == "heating"
+    assert ht["dittus_boelter_exponent_n"] == 0.4
+    Pr = ht["prandtl_number"]
+    assert 0.7 <= Pr <= 160.0
+    # Independent Prandtl number: cp*mu/k.
+    assert abs(Pr - 4186.0 * 1e-3 / 0.6) <= 1e-9 * max(1.0, Pr)
+    # Independent Dittus-Boelter Nusselt (heating n=0.4).
+    Re = r["result"]["hydraulics"]["reynolds_number"]
+    Nu = 0.023 * (Re ** 0.8) * (Pr ** 0.4)
+    assert abs(ht["nusselt_number"] - Nu) <= 1e-9 * max(1.0, Nu)
+    h = ht["convective_heat_transfer_coefficient_w_m2_k"]
+    assert abs(h - ht["nusselt_number"] * 0.6 / 0.05) <= 1e-9 * max(1.0, h)
+    m_dot = ht["mass_flow_rate_kg_s"]
+    cp = ht["specific_heat_capacity_j_kg_k"]
+    # Energy balance: Qht == m_dot*cp*(Tout-Tin).
+    eb = m_dot * cp * (ht["outlet_temperature_k"] - p["inlet_temperature"])
+    assert abs(ht["heat_transfer_rate_w"] - eb) <= 1e-6 * max(1.0, abs(eb))
+    # Sign convention: heating puts Qht>0 and raises fluid toward wall.
+    assert ht["heat_transfer_rate_w"] > 0.0
+    assert p["inlet_temperature"] < ht["outlet_temperature_k"] < p["wall_temperature"]
+
+
+def test_piping_heat_transfer_cooling_energy_balance_and_sign(tmp_path):
+    """Constant-wall-temperature cooling: Qht<0, Tout in (Tw, Tin)."""
+    p = dict(_piping_base())
+    p["volumetric_flow_rate"] = 0.0039269908169872414  # Re=1e5
+    p["fluid_thermal_conductivity"] = 0.6
+    p["specific_heat_capacity"] = 4186.0
+    p["inlet_temperature"] = 300.0
+    p["wall_temperature"] = 250.0
+    r = _run_piping(p)
+    assert r["ok"] is True
+    ht = r["result"]["heat_transfer"]
+    assert ht["temperature_mode"] == "cooling"
+    assert ht["dittus_boelter_exponent_n"] == 0.3
+    eb = ht["mass_flow_rate_kg_s"] * ht["specific_heat_capacity_j_kg_k"] * (ht["outlet_temperature_k"] - p["inlet_temperature"])
+    assert abs(ht["heat_transfer_rate_w"] - eb) <= 1e-6 * max(1.0, abs(eb))
+    assert ht["heat_transfer_rate_w"] < 0.0
+    assert p["wall_temperature"] < ht["outlet_temperature_k"] < p["inlet_temperature"]
+
+
+def test_piping_dittus_boelter_re_boundary_enforced(tmp_path):
+    """Dittus-Boelter rejected below Re=10000 (no silent extrapolation)."""
+    p = dict(_piping_base())
+    p["volumetric_flow_rate"] = 0.00035342917352885173  # V=0.18 m/s -> Re=9000
+    p["fluid_thermal_conductivity"] = 0.6
+    p["specific_heat_capacity"] = 4186.0
+    p["inlet_temperature"] = 300.0
+    p["wall_temperature"] = 350.0
+    r = _run_piping(p)
+    assert r["ok"] is False
+    assert r["error_code"] == "invalid_input"
+    assert "Dittus-Boelter requires Re >= 10000" in r["error"]
+
+
+def test_piping_dittus_boelter_pr_boundary_enforced(tmp_path):
+    """Dittus-Boelter rejected for Pr outside [0.7, 160]."""
+    p = dict(_piping_base())
+    p["volumetric_flow_rate"] = 0.0039269908169872414  # Re=1e5
+    p["fluid_thermal_conductivity"] = 0.6
+    p["specific_heat_capacity"] = 4186.0
+    p["inlet_temperature"] = 300.0
+    p["wall_temperature"] = 350.0
+    # Pr too low: k very large -> Pr small.
+    r = _run_piping(dict(p, fluid_thermal_conductivity=10000.0))  # Pr ~ 0.0004
+    assert r["ok"] is False
+    assert r["error_code"] == "invalid_input"
+    assert "0.7 <= Pr <= 160" in r["error"]
+    # Pr too high: k very small -> Pr large.
+    r = _run_piping(dict(p, fluid_thermal_conductivity=1e-5))  # Pr ~ 418600
+    assert r["ok"] is False
+    assert r["error_code"] == "invalid_input"
+    assert "0.7 <= Pr <= 160" in r["error"]
+
+
+def test_piping_inlet_equals_wall_rejected(tmp_path):
+    """inlet_temperature == wall_temperature is rejected."""
+    p = dict(_piping_base())
+    p["volumetric_flow_rate"] = 0.0039269908169872414
+    p["fluid_thermal_conductivity"] = 0.6
+    p["specific_heat_capacity"] = 4186.0
+    p["inlet_temperature"] = 300.0
+    p["wall_temperature"] = 300.0
+    r = _run_piping(p)
+    assert r["ok"] is False
+    assert r["error_code"] == "invalid_input"
+
+
+def test_piping_partial_heat_inputs_rejected(tmp_path):
+    """Heat transfer requires all four inputs together."""
+    p = dict(_piping_base())
+    p["fluid_thermal_conductivity"] = 0.6  # only one of four
+    r = _run_piping(p)
+    assert r["ok"] is False
+    assert r["error_code"] == "invalid_input"
+    assert "together" in r["error"]
+
+
+def test_piping_deterministic(tmp_path):
+    """Identical inputs produce byte-identical output (deterministic)."""
+    import json
+    p = dict(_piping_base())
+    p["volumetric_flow_rate"] = 0.0039269908169872414
+    p["fluid_thermal_conductivity"] = 0.6
+    p["specific_heat_capacity"] = 4186.0
+    p["inlet_temperature"] = 300.0
+    p["wall_temperature"] = 350.0
+    a = json.dumps(_run_piping(p), sort_keys=True)
+    b = json.dumps(_run_piping(p), sort_keys=True)
+    assert a == b
+
+
+def test_piping_direct_validation(tmp_path):
+    """validate_direct_request accepts valid piping params and rejects missing/invalid."""
+    from freecad_mcp.app.direct import validate_direct_request
+    base = dict(_piping_base())
+    validate_direct_request("piping_calculate", base)  # valid: no raise
+    # Missing required key.
+    for k in ("pipe_length", "internal_diameter", "absolute_roughness", "fluid_density", "dynamic_viscosity", "volumetric_flow_rate"):
+        bad = dict(base)
+        bad.pop(k)
+        try:
+            validate_direct_request("piping_calculate", bad)
+        except ValueError:
+            continue
+        raise AssertionError("expected ValueError for missing %s" % k)
+    # Non-finite / non-positive rejected.
+    try:
+        validate_direct_request("piping_calculate", dict(base, internal_diameter=float("nan")))
+        raise AssertionError("expected ValueError for nan diameter")
+    except ValueError:
+        pass
+
+
+def test_piping_runner_forwarding_ok(tmp_path):
+    """piping_calculate operation forwards through the runner and returns ok=True with hydraulics."""
+    from freecad_mcp.freecad_bridge.runner import _op_piping_calculate
+    p = dict(_piping_base())
+    p["volumetric_flow_rate"] = 0.0039269908169872414  # Re=1e5
+    r = _op_piping_calculate(p)
+    assert r["ok"] is True
+    res = r["result"]
+    assert res["hydraulics"]["flow_regime"] == "turbulent"
+    assert res["hydraulics"]["darcy_friction_factor"] is not None
+    assert res["hydraulics"]["pressure_drop_pa"] is not None
+    assert res["units"]["pressure_drop"] == "Pa"
+
+
+def test_piping_entry_invalid_input(tmp_path):
+    """piping_calculate entry maps invalid input to ok=False/invalid_input."""
+    p = dict(_piping_base())
+    p["volumetric_flow_rate"] = -1.0
+    r = _run_piping(p)
+    assert r["ok"] is False
+    assert r["error_code"] == "invalid_input"
+
+
+def test_piping_imports_without_freecad_or_scipy(tmp_path):
+    """compute_piping/piping_calculate import and execute using only the standard library."""
+    import importlib
+    mod = importlib.import_module("freecad_mcp.calculations.piping")
+    assert hasattr(mod, "compute_piping")
+    assert hasattr(mod, "piping_calculate")
+    r = mod.piping_calculate(_piping_base())
+    assert r["ok"] is True

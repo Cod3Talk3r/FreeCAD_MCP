@@ -7306,6 +7306,17 @@ def _register_tools(server: Any, settings: Settings) -> None:
             success=r.get("success", False),
         )
 
+    # piping_calculate
+    @server.tool(name="piping_calculate", description="Stateless piping hydraulics and internal convective heat-transfer calculation. Uses Darcy friction factor (not Fanning); Colebrook-White for turbulent flow; Dittus-Boelter within documented applicability. No FreeCAD dependency.", structured_output=True)
+    def piping_calculate_tool(params: PipingCalculateParams) -> PipingCalculateResult:
+        validate_direct_request("piping_calculate", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = params.model_dump()
+        result = _run_bridge_op(bridge, "piping_calculate", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        return PipingCalculateResult(**result)
+
     # manufacturing_import_stl
     @server.tool(name="manufacturing_import_stl", description="Import STL into a document as a mesh with provenance manifest.", structured_output=True)
     def manufacturing_import_stl_tool(params: ManufacturingImportStlParams) -> ManufacturingImportStlResult:
@@ -7716,3 +7727,24 @@ def register_all(server: MCPServer, settings: Settings) -> None:
     This mirrors the pattern from the outer ``tools/__init__.py``.
     """
     _register_tools(server, settings)
+
+
+class PipingCalculateParams(BaseModel):
+    pipe_length: float = Field(description="Pipe length (m).")
+    internal_diameter: float = Field(description="Internal diameter (m).")
+    absolute_roughness: float = Field(description="Absolute roughness (m).")
+    fluid_density: float = Field(description="Fluid density (kg/m3).")
+    dynamic_viscosity: float = Field(description="Dynamic viscosity (Pa*s).")
+    volumetric_flow_rate: float = Field(description="Volumetric flow rate (m3/s).")
+    fluid_thermal_conductivity: Optional[float] = Field(default=None, description="Fluid thermal conductivity (W/m/K) for heat transfer.")
+    specific_heat_capacity: Optional[float] = Field(default=None, description="Specific heat capacity (J/kg/K) for heat transfer.")
+    inlet_temperature: Optional[float] = Field(default=None, description="Inlet temperature (K) for heat transfer.")
+    wall_temperature: Optional[float] = Field(default=None, description="Wall temperature (K) for heat transfer.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class PipingCalculateResult(BaseModel):
+    ok: bool
+    result: Optional[dict[str, Any]] = None
+    error_code: Optional[str] = None
+    error: Optional[str] = None
