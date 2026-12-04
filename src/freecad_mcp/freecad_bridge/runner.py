@@ -20967,6 +20967,152 @@ def _thermal_recover_boundary_sets(shape, cold_face_geom, hot_face_geom, nodes, 
     return sorted(cold_ids), sorted(hot_ids)
 
 
+def _thermal_assemble_solve_input(record, workspace_str):
+    import os
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+
+    if not isinstance(record, dict):
+        raise ValueError("invalid thermal record")
+    if record.get("analysis_type") != "thermal":
+        raise ValueError("not a thermal analysis record")
+    try:
+        normalized = ws_mod.validate_document_id(record.get("document_id") or "")
+    except ValueError as exc:
+        raise ValueError("invalid document_id: %s" % exc)
+    try:
+        wks = ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+    except Exception as exc:
+        raise ValueError("workspace error: %s" % exc)
+
+    generation = int(record.get("generation", 0) or 0)
+    if generation <= 0:
+        raise ValueError("invalid generation")
+    status = record.get("status")
+    if status != "mesh_ready":
+        raise ValueError("mesh not ready (status %s)" % status)
+    analysis_state = record.get("analysis_state")
+    mesh_generation = (
+        analysis_state.get("mesh_generation")
+        if isinstance(analysis_state, dict)
+        else record.get("mesh_generation")
+    )
+    if mesh_generation is None:
+        raise ValueError("missing mesh_generation")
+    if int(mesh_generation) != generation:
+        raise ValueError("stale mesh generation")
+
+    # thermal fields
+    for key in ("cold_face", "hot_face", "cold_temperature", "hot_temperature", "conductivity", "mesh_size"):
+        if record.get(key) is None:
+            raise ValueError("missing thermal field: %s" % key)
+
+    cold_face_geom = record.get("cold_face")
+    hot_face_geom = record.get("hot_face")
+    if not isinstance(cold_face_geom, dict) or not isinstance(hot_face_geom, dict):
+        raise ValueError("invalid face geometry metadata")
+
+    fdir = ws_mod.fem_dir(wks, normalized)
+    canonical_path = fdir / "record.json"
+
+    # Resolve the workspace root once for containment (path-traversal) checks.
+    root_resolved = wks.root.resolve()
+
+    def _contained_in_workspace(path):
+        try:
+            path.resolve().relative_to(root_resolved)
+            return True
+        except ValueError:
+            return False
+
+    # BREP: generation-specific artifact, workspace-contained, present, checksum verified.
+    brep_path_str = record.get("brep_path")
+    if not brep_path_str:
+        raise ValueError("missing BREP artifact")
+    brep_path = __import__("pathlib").Path(brep_path_str)
+    if not _contained_in_workspace(brep_path):
+        raise ValueError("BREP path escapes workspace")
+    expected_brep = ws_mod.fem_brep_path(wks, normalized, generation)
+    if brep_path.resolve() != expected_brep.resolve():
+        raise ValueError("stale BREP artifact path (wrong generation)")
+    if not brep_path.is_file():
+        raise ValueError("BREP artifact not found")
+    brep_checksum = record.get("brep_checksum")
+    if not brep_checksum:
+        raise ValueError("missing BREP checksum")
+    if _fem_mesh_file_checksum(brep_path) != brep_checksum:
+        raise ValueError("BREP checksum mismatch")
+
+    # MSH: generation-specific artifact, workspace-contained, present, checksum verified.
+    mesh_path_str = record.get("mesh_path")
+    if not mesh_path_str:
+        raise ValueError("missing mesh artifact")
+    msh_path = __import__("pathlib").Path(mesh_path_str)
+    if not _contained_in_workspace(msh_path):
+        raise ValueError("mesh path escapes workspace")
+    expected_msh = fdir / ("mesh.r%d.msh" % generation)
+    if msh_path.resolve() != expected_msh.resolve():
+        raise ValueError("stale mesh artifact path (wrong generation)")
+    if not msh_path.is_file():
+        raise ValueError("mesh artifact not found")
+    mesh_checksum = record.get("mesh_checksum")
+    if not mesh_checksum:
+        raise ValueError("missing mesh checksum")
+    if _fem_mesh_file_checksum(msh_path) != mesh_checksum:
+        raise ValueError("mesh checksum mismatch")
+
+    mesh = _fem_parse_gmsh_msh(msh_path)
+    if not mesh or not mesh.get("tetrahedra"):
+        raise ValueError("invalid mesh")
+    # _fem_parse_gmsh_msh validates the volume tetrahedra but does not return
+    # node coordinates; read them with the same node reader fem_solve uses.
+    mesh = dict(mesh)
+    mesh["nodes"] = _fem_read_nodes(msh_path)
+    if not mesh["nodes"]:
+        raise ValueError("invalid mesh")
+
+    # reopen BREP
+    import FreeCAD as _FC
+    import Part as _Part
+    shape = _Part.read(str(brep_path))
+    if shape is None or shape.isNull():
+        raise ValueError("failed to read BREP shape")
+
+    scale = float(record.get("mesh_size") or 1.0)
+    if scale <= 0:
+        scale = 1.0
+    # geometric scale from shape if available
+    try:
+        sc = float(shape.BoundBox.DiagonalLength)
+        if sc > 0:
+            scale = sc
+    except Exception:
+        pass
+
+    cold_ids, hot_ids = _thermal_recover_boundary_sets(shape, cold_face_geom, hot_face_geom, mesh["nodes"], scale)
+
+    deck = _thermal_generate_deck(
+        mesh,
+        cold_ids,
+        hot_ids,
+        float(record["conductivity"]),
+        float(record["cold_temperature"]),
+        float(record["hot_temperature"]),
+    )
+
+    return {
+        "document_id": normalized,
+        "generation": generation,
+        "workspace": str(wks.root),
+        "brep_path": str(brep_path),
+        "msh_path": str(msh_path),
+        "mesh": mesh,
+        "cold_nodes": cold_ids,
+        "hot_nodes": hot_ids,
+        "deck": deck,
+        "shape": shape,
+    }
+
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
