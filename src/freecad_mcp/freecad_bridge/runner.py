@@ -20647,11 +20647,7 @@ def _fem_inspect_artifact(path_str: Any, recorded_checksum: Any) -> dict[str, An
         "exists": True,
         "checksum": actual,
         "recorded_checksum": recorded_checksum,
-        "checksum_match": match,
-    }
-
-
-def _op_fem_inspect(params: dict[str, Any]) -> dict[str, Any]:
+      def _op_fem_inspect(params: dict[str, Any]) -> dict[str, Any]:
     """Read-only inspection of the current FEM analysis lifecycle.
 
     Returns the canonical analysis information (generation, status, usable,
