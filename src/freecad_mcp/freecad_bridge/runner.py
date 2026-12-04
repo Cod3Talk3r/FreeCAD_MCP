@@ -20647,7 +20647,11 @@ def _fem_inspect_artifact(path_str: Any, recorded_checksum: Any) -> dict[str, An
         "exists": True,
         "checksum": actual,
         "recorded_checksum": recorded_checksum,
-      def _op_fem_inspect(params: dict[str, Any]) -> dict[str, Any]:
+        "checksum_match": match,
+    }
+
+
+def _op_fem_inspect(params: dict[str, Any]) -> dict[str, Any]:
     """Read-only inspection of the current FEM analysis lifecycle.
 
     Returns the canonical analysis information (generation, status, usable,
@@ -20783,6 +20787,70 @@ def _fem_inspect_artifact(path_str: Any, recorded_checksum: Any) -> dict[str, An
 def _op_piping_calculate(params: dict[str, Any]) -> dict[str, Any]:
     from freecad_mcp.calculations.piping import piping_calculate
     return piping_calculate(params)
+
+
+_GMSH_TO_CCX_DC3D10 = (0, 1, 2, 3, 4, 6, 7, 5, 8, 9)
+
+
+def _thermal_dc3d10_ccx_nodes(gmsh_nodes):
+    if len(gmsh_nodes) != 10:
+        raise ValueError("DC3D10 element must have exactly 10 nodes")
+    return [gmsh_nodes[i] for i in _GMSH_TO_CCX_DC3D10]
+
+
+def _thermal_generate_deck(mesh, cold_nodes, hot_nodes, conductivity, cold_temperature, hot_temperature):
+    import math as _math
+    for name, val in (("conductivity", conductivity), ("cold_temperature", cold_temperature), ("hot_temperature", hot_temperature)):
+        try:
+            v = float(val)
+        except (TypeError, ValueError):
+            raise ValueError("%s must be a finite number." % name)
+        if not _math.isfinite(v) or v <= 0:
+            raise ValueError("%s must be a positive finite number." % name)
+    cold_set = list(cold_nodes or [])
+    hot_set = list(hot_nodes or [])
+    if not cold_set:
+        raise ValueError("empty_cold_node_set")
+    if not hot_set:
+        raise ValueError("empty_hot_node_set")
+    if set(cold_set) & set(hot_set):
+        raise ValueError("overlapping_cold_hot_node_sets")
+    nodes = mesh.get("nodes", {})
+    tetrahedra = mesh.get("tetrahedra", [])
+    if not isinstance(nodes, dict) or not nodes:
+        raise ValueError("mesh has no nodes")
+    if not isinstance(tetrahedra, (list, tuple)) or not tetrahedra:
+        raise ValueError("mesh has no elements")
+    node_ids = set(nodes.keys())
+    for nid in cold_set + hot_set:
+        if nid not in node_ids:
+            raise ValueError("unknown boundary node id: %s" % nid)
+    lines = []
+    lines.append("*NODE")
+    for tag in sorted(nodes.keys()):
+        x, y, z = nodes[tag]
+        lines.append("%d, %.6f, %.6f, %.6f" % (tag, x, y, z))
+    lines.append("*ELEMENT, TYPE=DC3D10, ELSET=EALL")
+    for tet in tetrahedra:
+        ccx_nodes = _thermal_dc3d10_ccx_nodes(list(tet["nodes"]))
+        lines.append("%d, %s" % (tet["tag"], ", ".join(str(n) for n in ccx_nodes)))
+    lines.append("*MATERIAL, NAME=MAT1")
+    lines.append("*CONDUCTIVITY")
+    lines.append("%.6f, 0" % float(conductivity))
+    lines.append("*SOLID SECTION, ELSET=EALL, MATERIAL=MAT1")
+    lines.extend(_fem_format_nset("COLD", cold_set))
+    lines.extend(_fem_format_nset("HOT", hot_set))
+    lines.append("*STEP")
+    lines.append("*HEAT TRANSFER, STEADY STATE")
+    lines.append("*BOUNDARY")
+    lines.append("COLD, 11, 11, %.6f" % float(cold_temperature))
+    lines.append("HOT, 11, 11, %.6f" % float(hot_temperature))
+    lines.append("*NODE FILE")
+    lines.append("NT")
+    lines.append("*EL FILE")
+    lines.append("HFL")
+    lines.append("*END STEP")
+    return "\n".join(lines) + "\n"
 
 
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
