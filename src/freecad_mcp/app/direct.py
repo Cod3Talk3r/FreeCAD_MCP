@@ -1021,10 +1021,27 @@ def validate_direct_request(op: str, params: Any) -> None:
         if not str(params.get("document_id", "")).strip():
             raise ValueError("document_id must not be empty.")
     elif op == "piping_calculate":
-        import math
         keys = ("pipe_length", "internal_diameter", "absolute_roughness", "fluid_density",
                 "dynamic_viscosity", "volumetric_flow_rate")
         for k in keys:
+            try:
+                v = float(params.get(k))
+            except (TypeError, ValueError):
+                raise ValueError("%s must be a finite number." % k)
+            if not math.isfinite(v) or v <= 0:
+                raise ValueError("%s must be a positive finite number." % k)
+    elif op == "thermal_prepare":
+        if not str(params.get("document_id", "")).strip():
+            raise ValueError("document_id must not be empty.")
+        if not str(params.get("object_name", "")).strip():
+            raise ValueError("object_name must not be empty.")
+        if not str(params.get("cold_face", "")).strip():
+            raise ValueError("cold_face must not be empty.")
+        if not str(params.get("hot_face", "")).strip():
+            raise ValueError("hot_face must not be empty.")
+        if str(params.get("cold_face", "")).strip() == str(params.get("hot_face", "")).strip():
+            raise ValueError("cold_face and hot_face must be distinct.")
+        for k in ("cold_temperature", "hot_temperature", "conductivity", "mesh_size"):
             try:
                 v = float(params.get(k))
             except (TypeError, ValueError):

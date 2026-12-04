@@ -13866,3 +13866,177 @@ def test_piping_imports_without_freecad_or_scipy(tmp_path):
     assert hasattr(mod, "piping_calculate")
     r = mod.piping_calculate(_piping_base())
     assert r["ok"] is True
+
+
+# =====================================================================
+# thermal_prepare adapter (real FreeCAD; disposable documents only)
+# =====================================================================
+
+def _thermal_base() -> dict:
+    return {
+        "cold_face": "Face1",
+        "cold_temperature": 300.0,
+        "hot_face": "Face6",
+        "hot_temperature": 400.0,
+        "conductivity": 50.0,
+        "mesh_size": 2.0,
+    }
+
+
+@requires_freecad
+def test_real_freecad_thermal_prepare_generation_and_history(tmp_path):
+    """Two successful prepares: generation increments, per-gen BREPs retained, canonical points to latest."""
+    import json
+    from pathlib import Path
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    r1 = bridge.run("thermal_prepare", dict(_thermal_base(), document_id="doc", object_name="B", workspace=workspace))
+    assert r1.get("success") is True
+    assert r1.get("generation") == 1
+    assert r1.get("status") == "geometry_valid"
+    assert r1.get("usable") is False
+
+    r2 = bridge.run("thermal_prepare", dict(_thermal_base(), document_id="doc", object_name="B", workspace=workspace))
+    assert r2.get("success") is True
+    assert r2.get("generation") == 2
+
+    fem_dir = Path(workspace) / "fem" / "doc"
+    # Each generation-specific BREP remains available.
+    assert (fem_dir / "brep.r1.brep").is_file()
+    assert (fem_dir / "brep.r2.brep").is_file()
+    # Canonical record.json points to the latest successful generation.
+    record = json.loads((fem_dir / "record.json").read_text(encoding="utf-8"))
+    assert record["generation"] == 2
+    assert record["status"] == "geometry_valid"
+    assert record["usable"] is False
+    assert record["analysis_type"] == "thermal"
+    assert record["brep_path"].endswith("brep.r2.brep")
+    assert record["record_path"].endswith("record.json")
+    assert record["last_successful_prepare"]["generation"] == 2
+    # Thermal-only properties present; structural-only fields dropped.
+    assert record["cold_face"]["surface"] == "Part::GeomPlane"
+    assert record["hot_face"]["surface"] == "Part::GeomPlane"
+    assert record["cold_temperature"] == 300.0
+    assert record["hot_temperature"] == 400.0
+    assert record["conductivity"] == 50.0
+    for k in ("fixed_face", "load_face", "face", "face_subname", "material", "load"):
+        assert k not in record
+
+
+@requires_freecad
+def test_real_freecad_thermal_prepare_failed_preserves_record_and_brep(tmp_path):
+    """A deterministic failure preserves the previous canonical record and BREP; latest_attempt follows FEM convention."""
+    import json
+    from pathlib import Path
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    r1 = bridge.run("thermal_prepare", dict(_thermal_base(), document_id="doc", object_name="B", workspace=workspace))
+    assert r1.get("success") is True
+    assert r1.get("generation") == 1
+
+    fem_dir = Path(workspace) / "fem" / "doc"
+    record_path = fem_dir / "record.json"
+    record_before = json.loads(record_path.read_text(encoding="utf-8"))
+    brep_r1 = fem_dir / "brep.r1.brep"
+    assert brep_r1.is_file()
+    brep_size = brep_r1.stat().st_size
+
+    # Deterministic failure: non-existent cold face.
+    try:
+        bridge.run("thermal_prepare", dict(_thermal_base(), document_id="doc", object_name="B",
+                                           cold_face="Face99", workspace=workspace))
+        assert False, "Should have raised"
+    except Exception:
+        pass
+
+    # Previous successful canonical state intact.
+    record_after = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record_after["generation"] == 1
+    assert record_after["status"] == "geometry_valid"
+    assert record_after["usable"] is False
+    assert record_after["analysis_state"]["mesh_generation"] is None
+    assert record_after["analysis_state"]["solve_generation"] is None
+    assert record_after["last_successful_prepare"] == record_before["last_successful_prepare"]
+    # latest_attempt reports the failed attempt (FEM preparation convention).
+    assert record_after["latest_attempt"]["status"] != "ok"
+    assert record_after["latest_attempt"]["op"] == "thermal_prepare"
+    # Previous generation BREP artifact unchanged.
+    assert brep_r1.is_file()
+    assert brep_r1.stat().st_size == brep_size
+
+
+@requires_freecad
+def test_real_freecad_thermal_prepare_valid_planar_faces(tmp_path):
+    """Valid planar cold/hot faces on a box prepare successfully."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 10, "width": 8, "height": 6})
+
+    r = bridge.run("thermal_prepare", dict(_thermal_base(), document_id="doc", object_name="B", workspace=workspace))
+    assert r.get("success") is True
+    cold = r.get("cold_face") or {}
+    hot = r.get("hot_face") or {}
+    assert cold.get("surface") == "Part::GeomPlane"
+    assert hot.get("surface") == "Part::GeomPlane"
+    assert cold.get("area") is not None and cold.get("area") > 0
+    assert hot.get("area") is not None and hot.get("area") > 0
+
+
+@requires_freecad
+def test_real_freecad_thermal_prepare_identical_faces_rejected(tmp_path):
+    """Identical cold/hot face selections are rejected."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 5, "width": 5, "height": 5})
+    try:
+        bridge.run("thermal_prepare", dict(_thermal_base(), document_id="doc", object_name="B",
+                                           cold_face="Face1", hot_face="Face1", workspace=workspace))
+        assert False, "Identical faces should raise"
+    except Exception as exc:
+        assert "distinct" in str(exc).lower(), str(exc)
+
+
+@requires_freecad
+def test_real_freecad_thermal_prepare_missing_face_rejected(tmp_path):
+    """A missing face name is rejected with invalid_face."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_box", {"document_id": "doc", "workspace": workspace, "object_name": "B", "length": 5, "width": 5, "height": 5})
+    try:
+        bridge.run("thermal_prepare", dict(_thermal_base(), document_id="doc", object_name="B",
+                                           cold_face="Face99", workspace=workspace))
+        assert False, "Missing face should raise"
+    except Exception as exc:
+        assert "invalid_face" in str(exc), str(exc)
+
+
+@requires_freecad
+def test_real_freecad_thermal_prepare_non_planar_rejected(tmp_path):
+    """A non-planar face (cylinder side) is rejected with non_planar_face."""
+    workspace = str(tmp_path)
+    bridge = FreeCadBridge.from_settings(_settings())
+    bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
+    bridge.run("create_cylinder", {"document_id": "doc", "workspace": workspace, "object_name": "C", "radius": 4, "height": 10})
+
+    non_planar_found = False
+    # Validate each candidate as the cold face (validated first) with a distinct hot face.
+    for cold in ("Face1", "Face2", "Face3"):
+        hot = "Face2" if cold != "Face2" else "Face3"
+        try:
+            bridge.run("thermal_prepare", dict(_thermal_base(), document_id="doc", object_name="C",
+                                               cold_face=cold, hot_face=hot, workspace=workspace))
+        except Exception as exc:
+            if "non_planar_face" in str(exc):
+                non_planar_found = True
+    assert non_planar_found, "Expected a non_planar_face error from the cylinder side face"

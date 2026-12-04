@@ -79,6 +79,7 @@ OP_SKETCH_INSPECT_PROFILES = "inspect_sketch_profiles"
 OP_SKETCH_SELECT_PROFILE = "select_sketch_profile"
 OP_SKETCH_DELETE_GEOMETRY = "sketch_delete_geometry"
 OP_FEM_PREPARE = "fem_prepare"
+OP_THERMAL_PREPARE = "thermal_prepare"
 OP_FEM_MESH = "fem_mesh"
 OP_FEM_SOLVE = "fem_solve"
 OP_FEM_INSPECT = "fem_inspect"
@@ -19019,7 +19020,7 @@ def _write_meta_shim(
         raise
 
 
-def _record_failed_attempt(canonical_path: Path, error_message: str) -> None:
+def _record_failed_attempt(canonical_path: Path, error_message: str, op: str = "fem_prepare") -> None:
     """Update only ``latest_attempt`` on the canonical record after a failed prepare.
 
     Generation, status, usable, and all previous successful state are preserved.
@@ -19027,7 +19028,7 @@ def _record_failed_attempt(canonical_path: Path, error_message: str) -> None:
     """
     record = _read_canonical_record(canonical_path)
     record["latest_attempt"] = {
-        "op": "fem_prepare",
+        "op": op,
         "status": "error",
         "error": error_message,
         "at": datetime.utcnow().isoformat() + "Z",
@@ -19590,6 +19591,241 @@ def _op_fem_prepare(params: dict[str, Any]) -> dict[str, Any]:
     finally:
         try: ws_mod.release_lock(lock_path, pid)
         except Exception: pass
+
+
+def _op_thermal_prepare(params: dict[str, Any]) -> dict[str, Any]:
+    """Prepare a referenced face for FEM analysis.
+
+    Validates that the face exists, is planar (Part::GeomPlane surface), and has
+    a boundary composed entirely of straight line segments (Part::GeomLine curves).
+    On success writes a BREP export and a JSON record under
+    ``<workspace>/fem/<document_id>/`` at the next generation, updates the FEM meta
+    sidecar (generation incremented, status geometry_valid, usable false), and does
+    not increment the document revision.
+
+    Error codes: ``invalid_face``, ``non_planar_face``, ``curved_boundary_unsupported``.
+    """
+    import datetime, json
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+
+    document_id = params.get("document_id") or ""
+    object_name = params.get("object_name") or ""
+    cold_face_name = params.get("cold_face") or ""
+    hot_face_name = params.get("hot_face") or ""
+    workspace_str = params.get("workspace") or ""
+
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "op": "thermal_prepare", "error": str(exc)}
+
+    if not object_name.strip():
+        return {"ok": False, "op": "thermal_prepare", "error": "object_name must not be empty."}
+    if not cold_face_name.strip():
+        return {"ok": False, "op": "thermal_prepare", "error": "cold_face must not be empty."}
+    if not hot_face_name.strip():
+        return {"ok": False, "op": "thermal_prepare", "error": "hot_face must not be empty."}
+    if cold_face_name.strip() == hot_face_name.strip():
+        return {"ok": False, "op": "thermal_prepare", "error": "cold_face and hot_face must be distinct."}
+
+    mesh_size_raw = params.get("mesh_size", 1.0)
+    if mesh_size_raw is None:
+        mesh_size_raw = 1.0
+    try:
+        mesh_size_val = float(mesh_size_raw)
+    except (TypeError, ValueError):
+        return {"ok": False, "op": "thermal_prepare", "error": "mesh_size must be a finite number."}
+    if not math.isfinite(mesh_size_val) or mesh_size_val <= 0:
+        return {"ok": False, "op": "thermal_prepare", "error": "mesh_size must be a positive finite number."}
+
+    def _pos_float(key, label):
+        raw = params.get(key)
+        if raw is None:
+            return None
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            return ("err", "%s must be a finite number." % label)
+        if not math.isfinite(v) or v <= 0:
+            return ("err", "%s must be a positive finite number." % label)
+        return v
+
+    cold_temp_raw = params.get("cold_temperature")
+    hot_temp_raw = params.get("hot_temperature")
+    conductivity_raw = params.get("conductivity")
+    try:
+        cold_temp_val = float(cold_temp_raw)
+        hot_temp_val = float(hot_temp_raw)
+        conductivity_val = float(conductivity_raw)
+    except (TypeError, ValueError):
+        return {"ok": False, "op": "thermal_prepare", "error": "cold_temperature, hot_temperature, and conductivity must be finite numbers."}
+    for label, v in (("cold_temperature", cold_temp_val), ("hot_temperature", hot_temp_val), ("conductivity", conductivity_val)):
+        if not math.isfinite(v) or v <= 0:
+            return {"ok": False, "op": "thermal_prepare", "error": "%s must be a positive finite number." % label}
+
+    try:
+        wks = (
+            ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+        )
+    except Exception as exc:
+        return {"ok": False, "op": "thermal_prepare", "error": "workspace error: %s" % exc}
+
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired", "reacquired"):
+        return {"ok": False, "op": "thermal_prepare", "error": ls.get("error", "lock failed")}
+
+    fdir = ws_mod.fem_dir(wks, normalized)
+    canonical_path = fdir / "record.json"
+    meta_path = ws_mod.fem_meta_path(wks, normalized)
+
+    try:
+        import FreeCAD as _FC  # noqa: PLC0415 - imported lazily inside FreeCAD runtime
+        import Part as _Part  # noqa: PLC0415 - Part module needed for face/brep handling
+        doc = _open_existing_document(_FC, wks, normalized)
+        obj = doc.getObject(object_name)
+        if obj is None:
+            return {"ok": False, "op": "thermal_prepare", "error": "object not found: %s" % object_name}
+        shape = getattr(obj, "Shape", None)
+        if shape is None or shape.isNull():
+            return {"ok": False, "op": "thermal_prepare", "error": "object has no valid shape: %s" % object_name}
+
+        # Characteristic geometric scale for tolerance selection.
+        try:
+            scale = float(shape.BoundBox.DiagonalLength)
+        except Exception:
+            scale = 0.0
+        if scale <= 0.0:
+            scale = 1.0
+
+        # Resolve and independently validate both referenced faces.
+        try:
+            geom_cold = _fem_validate_face(shape, cold_face_name, scale)
+        except ValueError as exc:
+            _record_failed_attempt(canonical_path, str(exc), op="thermal_prepare")
+            return {"ok": False, "op": "thermal_prepare", "error": str(exc)}
+        try:
+            geom_hot = _fem_validate_face(shape, hot_face_name, scale)
+        except ValueError as exc:
+            _record_failed_attempt(canonical_path, str(exc), op="thermal_prepare")
+            return {"ok": False, "op": "thermal_prepare", "error": str(exc)}
+
+        # Bounding box of the source solid (kept for record compatibility).
+        bb = None
+        try:
+            shape_bb = shape.BoundBox
+            bb = {
+                "xmin": shape_bb.XMin, "xmax": shape_bb.XMax,
+                "ymin": shape_bb.YMin, "ymax": shape_bb.YMax,
+                "zmin": shape_bb.ZMin, "zmax": shape_bb.ZMax,
+            }
+        except Exception:
+            pass
+
+        # Read the previous canonical record (idle default if absent).
+        prev_record = _read_canonical_record(canonical_path)
+        current_generation = int(prev_record.get("generation", 0) or 0)
+        new_generation = current_generation + 1
+
+        brep_path = ws_mod.fem_brep_path(wks, normalized, new_generation)
+
+        fdir.mkdir(parents=True, exist_ok=True)
+
+        # Export the solid shape to BREP for volume meshing.
+        try:
+            shape.exportBrep(str(brep_path))
+        except Exception as exc:
+            _record_failed_attempt(canonical_path, "brep export failed: %s" % exc, op="thermal_prepare")
+            return {"ok": False, "op": "thermal_prepare", "error": "brep export failed: %s" % exc}
+
+        if not brep_path.is_file() or brep_path.stat().st_size == 0:
+            _record_failed_attempt(canonical_path, "brep export produced empty file", op="thermal_prepare")
+            return {"ok": False, "op": "thermal_prepare", "error": "brep export produced empty file"}
+
+        brep_checksum = _fem_mesh_file_checksum(brep_path)
+
+        prepared_at = datetime.datetime.utcnow().isoformat() + "Z"
+
+        # Build the new canonical record (generation incremented, status geometry_valid,
+        # usable false, mesh/solve generations cleared). Never references previous
+        # artifacts as current; historical files on disk are preserved untouched.
+        record = dict(prev_record)
+        record.update({
+            "document_id": normalized,
+            "object_name": obj.Name,
+            "generation": new_generation,
+            "status": "geometry_valid",
+            "usable": False,
+            "prepared_at": prepared_at,
+            "brep_path": str(brep_path),
+            "record_path": str(canonical_path),
+            "analysis_type": "thermal",
+            "cold_face": geom_cold,
+            "hot_face": geom_hot,
+            "cold_temperature": cold_temp_val,
+            "hot_temperature": hot_temp_val,
+            "conductivity": conductivity_val,
+            "bounding_box": bb,
+            "mesh_size": mesh_size_val,
+            "brep_checksum": brep_checksum,
+            "analysis_state": {
+                "generation": new_generation,
+                "status": "geometry_valid",
+                "usable": False,
+                "mesh_generation": None,
+                "solve_generation": None,
+                "mesh_size": mesh_size_val,
+            },
+            "latest_attempt": {
+                "op": "thermal_prepare",
+                "status": "ok",
+                "at": prepared_at,
+                "generation": new_generation,
+            },
+            "last_successful_prepare": {
+                "generation": new_generation,
+                "at": prepared_at,
+                "brep_path": str(brep_path),
+                "record_path": str(canonical_path),
+            },
+        })
+
+        # Drop structural-only fields so thermal records carry only thermal properties.
+        for _k in ("fixed_face", "load_face", "face", "face_subname", "material", "load"):
+            record.pop(_k, None)
+
+        # Write the canonical record last, atomically (all prior writes go to
+        # generation-specific paths that are not yet referenced by the record).
+        _write_canonical_record(canonical_path, record)
+
+        # Write meta.json as a derived compatibility shim from the canonical record.
+        # A failure here does not invalidate the committed canonical preparation.
+        try:
+            _write_meta_shim(meta_path, record, cold_face_name, hot_face_name)
+        except Exception:
+            pass
+
+        return {"ok": True, "op": "thermal_prepare", "result": {
+            "document_id": normalized,
+            "fem_dir": str(fdir),
+            "brep_path": str(brep_path),
+            "record_path": str(canonical_path),
+            "generation": new_generation,
+            "status": "geometry_valid",
+            "usable": False,
+            "cold_face": record["cold_face"],
+            "hot_face": record["hot_face"],
+            "bounding_box": bb,
+            "success": True,
+        }}
+    except Exception as exc:
+        _record_failed_attempt(canonical_path, str(exc), op="thermal_prepare")
+        return {"ok": False, "op": "thermal_prepare", "error": str(exc)}
+    finally:
+        try: ws_mod.release_lock(lock_path, pid)
+        except Exception: pass
+
 
 
 def _op_fem_mesh(params: dict[str, Any]) -> dict[str, Any]:
@@ -20571,6 +20807,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_MANUFACTURING_EXPORT_STEP: _op_manufacturing_export_step,
     OP_MANUFACTURING_EXPORT_STL: _op_manufacturing_export_stl,
     OP_FEM_PREPARE: _op_fem_prepare,
+    OP_THERMAL_PREPARE: _op_thermal_prepare,
     OP_FEM_MESH: _op_fem_mesh,
     OP_FEM_SOLVE: _op_fem_solve,
     OP_FEM_INSPECT: _op_fem_inspect,

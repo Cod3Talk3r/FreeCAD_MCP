@@ -7317,6 +7317,39 @@ def _register_tools(server: Any, settings: Settings) -> None:
             return result  # type: ignore[return-value]
         return PipingCalculateResult(**result)
 
+    # thermal_prepare
+    @server.tool(name="thermal_prepare", description="Prepare a referenced solid for thermal analysis: validate cold/hot planar faces, export generation-specific BREP, write canonical thermal record.", structured_output=True)
+    def thermal_prepare_tool(params: ThermalPrepareParams) -> ThermalPrepareResult:
+        validate_direct_request("thermal_prepare", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {
+            "document_id": params.document_id,
+            "object_name": params.object_name,
+            "cold_face": params.cold_face,
+            "cold_temperature": params.cold_temperature,
+            "hot_face": params.hot_face,
+            "hot_temperature": params.hot_temperature,
+            "conductivity": params.conductivity,
+            "mesh_size": params.mesh_size,
+            "workspace": params.workspace or "",
+        }
+        result = _run_bridge_op(bridge, "thermal_prepare", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        return ThermalPrepareResult(
+            document_id=r.get("document_id", params.document_id),
+            fem_dir=r.get("fem_dir", ""),
+            brep_path=r.get("brep_path", ""),
+            record_path=r.get("record_path", ""),
+            generation=r.get("generation", 0),
+            status=r.get("status", ""),
+            usable=r.get("usable", False),
+            cold_face=r.get("cold_face"),
+            hot_face=r.get("hot_face"),
+            success=r.get("success", False),
+        )
+
     # manufacturing_import_stl
     @server.tool(name="manufacturing_import_stl", description="Import STL into a document as a mesh with provenance manifest.", structured_output=True)
     def manufacturing_import_stl_tool(params: ManufacturingImportStlParams) -> ManufacturingImportStlResult:
@@ -7748,3 +7781,28 @@ class PipingCalculateResult(BaseModel):
     result: Optional[dict[str, Any]] = None
     error_code: Optional[str] = None
     error: Optional[str] = None
+
+
+class ThermalPrepareParams(BaseModel):
+    document_id: str = Field(description="Document id.")
+    object_name: str = Field(description="Object name.")
+    cold_face: str = Field(description="Cold face subelement name.")
+    cold_temperature: float = Field(description="Cold face temperature (K), positive finite.")
+    hot_face: str = Field(description="Hot face subelement name.")
+    hot_temperature: float = Field(description="Hot face temperature (K), positive finite.")
+    conductivity: float = Field(description="Thermal conductivity (W/m/K), positive finite.")
+    mesh_size: float = Field(description="Mesh size (m), positive finite.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class ThermalPrepareResult(BaseModel):
+    document_id: str
+    fem_dir: str
+    brep_path: str
+    record_path: str
+    generation: int
+    status: str
+    usable: bool
+    cold_face: Optional[dict[str, Any]] = None
+    hot_face: Optional[dict[str, Any]] = None
+    success: bool
