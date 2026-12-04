@@ -21113,6 +21113,134 @@ def _thermal_assemble_solve_input(record, workspace_str):
     }
 
 
+import subprocess as _subprocess_thermal
+
+
+def _thermal_execute_solver(deck_content, workspace_dir, generation):
+    import os, hashlib, tempfile
+    from pathlib import Path
+
+    gen = int(generation)
+    if gen <= 0:
+        raise ValueError("invalid generation")
+    if not isinstance(deck_content, str) or not deck_content.strip():
+        raise ValueError("empty deck content")
+
+    ccx = _fem_find_ccx()
+    if not ccx:
+        raise ValueError("calculix executable not found")
+
+    work_dir = Path(workspace_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    # Collision-safe, generation-specific attempt stem. A previous attempt's
+    # artifacts for this generation (possibly a successful result) are never
+    # overwritten or truncated: each attempt atomically reserves a fresh,
+    # deterministic stem (base for the first attempt, ``.a<k>`` thereafter).
+    base = "deck.r%d" % gen
+    attempt = 1
+    while True:
+        stem_name = base if attempt == 1 else "%s.a%d" % (base, attempt)
+        deck_path = work_dir / (stem_name + ".inp")
+        frd_path = work_dir / (stem_name + ".frd")
+        dat_path = work_dir / (stem_name + ".dat")
+        try:
+            reserve_fd = os.open(str(deck_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(reserve_fd)
+            break
+        except FileExistsError:
+            attempt += 1
+
+    # Atomic write: write to temp then replace the reserved placeholder.
+    fd, tmp = tempfile.mkstemp(prefix=".tmp_deck_", suffix=".inp", dir=str(work_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(deck_content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, deck_path)
+    except Exception:
+        for _p in (tmp, deck_path):
+            try:
+                os.remove(_p)
+            except OSError:
+                pass
+        raise
+
+    deck_checksum = _fem_mesh_file_checksum(deck_path)
+
+    # ccx expects the input stem (without extension).
+    stem = deck_path.stem
+    cmd = [ccx, stem]
+    try:
+        proc = _subprocess_thermal.run(
+            cmd, cwd=str(work_dir), capture_output=True, text=True, timeout=300
+        )
+    except _subprocess_thermal.TimeoutExpired as exc:
+        return {
+            "ok": False, "error_code": "solver_timeout",
+            "error": "CalculiX timed out after 300s",
+            "return_code": None,
+            "stdout": (exc.stdout or "")[:4000],
+            "stderr": (exc.stderr or "")[:4000],
+            "deck_path": str(deck_path),
+            "deck_checksum": deck_checksum,
+            "generation": gen,
+        }
+
+    if proc.returncode != 0:
+        return {
+            "ok": False, "error_code": "solver_failed",
+            "error": "CalculiX exited with code %d" % proc.returncode,
+            "return_code": proc.returncode,
+            "stdout": (proc.stdout or "")[:4000],
+            "stderr": (proc.stderr or "")[:4000],
+            "deck_path": str(deck_path),
+            "deck_checksum": deck_checksum,
+            "generation": gen,
+        }
+    if not frd_path.is_file() or frd_path.stat().st_size == 0:
+        return {
+            "ok": False, "error_code": "missing_frd",
+            "error": "CalculiX did not produce a non-empty .frd file",
+            "return_code": proc.returncode,
+            "stdout": (proc.stdout or "")[:4000],
+            "stderr": (proc.stderr or "")[:4000],
+            "deck_path": str(deck_path),
+            "deck_checksum": deck_checksum,
+            "generation": gen,
+        }
+
+    def _size(p):
+        try:
+            return p.stat().st_size
+        except OSError:
+            return 0
+
+    def _cksum(p):
+        try:
+            return _fem_mesh_file_checksum(p)
+        except Exception:
+            return None
+
+    return {
+        "ok": True,
+        "generation": gen,
+        "solver": "calculix",
+        "solver_return_code": proc.returncode,
+        "deck_path": str(deck_path),
+        "deck_checksum": deck_checksum,
+        "frd_path": str(frd_path),
+        "frd_size": _size(frd_path),
+        "frd_checksum": _cksum(frd_path),
+        "dat_path": str(dat_path) if dat_path.is_file() else None,
+        "dat_size": _size(dat_path) if dat_path.is_file() else 0,
+        "dat_checksum": _cksum(dat_path) if dat_path.is_file() else None,
+        "stdout": (proc.stdout or "")[:4000],
+        "stderr": (proc.stderr or "")[:4000],
+    }
+
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
