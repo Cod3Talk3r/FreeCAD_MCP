@@ -20853,6 +20853,120 @@ def _thermal_generate_deck(mesh, cold_nodes, hot_nodes, conductivity, cold_tempe
     return "\n".join(lines) + "\n"
 
 
+def _thermal_recover_face_nodes(shape, face_subname, nodes, scale):
+    if not isinstance(face_subname, str) or not face_subname.strip():
+        raise ValueError("empty face selector")
+    selector = face_subname.strip()
+    face = getattr(shape, selector, None)
+    if face is None or not hasattr(face, "Surface") or not hasattr(face, "Wires"):
+        raise ValueError("invalid_face")
+    surface = getattr(face, "Surface", None)
+    if getattr(surface, "TypeId", "") != "Part::GeomPlane":
+        raise ValueError("non_planar_face")
+    tol = 1e-6 * max(1.0, float(scale) if scale else 1.0)
+    import Part as _Part
+    result = []
+    for tag, coords in (nodes or {}).items():
+        try:
+            x, y, z = coords
+            d = float(face.distToShape(_Part.Vertex(float(x), float(y), float(z)))[0])
+            on_face = d <= tol
+        except Exception as exc:
+            raise ValueError(f"face_node_distance_failed: node {tag!r}") from exc
+        if on_face:
+            result.append(tag)
+    if not result:
+        raise ValueError("empty_face_node_set")
+    return sorted(result)
+
+
+def _thermal_recover_boundary_sets(shape, cold_face_geom, hot_face_geom, nodes, scale):
+    import math as _math
+
+    def _validate(stored, selector):
+        if not isinstance(stored, dict):
+            raise ValueError("face_identity_mismatch")
+        face = getattr(shape, str(selector).strip(), None) if isinstance(selector, str) else None
+        if face is None or not hasattr(face, "Surface"):
+            raise ValueError("invalid_face")
+        surface = getattr(face, "Surface", None)
+        if getattr(surface, "TypeId", "") != "Part::GeomPlane":
+            raise ValueError("non_planar_face")
+        # area
+        stored_area = stored.get("area")
+        if stored_area is not None:
+            try:
+                if abs(float(face.Area) - float(stored_area)) > (1e-6 * max(1.0, float(scale) ** 2) + 1e-9):
+                    raise ValueError("face_identity_mismatch")
+            except (TypeError, ValueError):
+                raise ValueError("face_identity_mismatch")
+        # center of mass
+        stored_center = stored.get("center")
+        if isinstance(stored_center, dict):
+            try:
+                c = face.CenterOfMass
+                dx = float(c.x) - float(stored_center["x"])
+                dy = float(c.y) - float(stored_center["y"])
+                dz = float(c.z) - float(stored_center["z"])
+                if _math.sqrt(dx * dx + dy * dy + dz * dz) > (1e-6 * max(1.0, float(scale)) + 1e-9):
+                    raise ValueError("face_identity_mismatch")
+            except (TypeError, ValueError, AttributeError, KeyError):
+                raise ValueError("face_identity_mismatch")
+        # normal agreement (orientation-independent)
+        stored_normal = stored.get("normal") or stored.get("normal_vec")
+        if isinstance(stored_normal, dict):
+            try:
+                axis = getattr(surface, "Axis", None)
+                n = (float(axis.x), float(axis.y), float(axis.z)) if axis is not None else None
+                if n is None:
+                    raise ValueError("face_identity_mismatch")
+                ln = _math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+                if ln == 0:
+                    raise ValueError("face_identity_mismatch")
+                n = (n[0] / ln, n[1] / ln, n[2] / ln)
+                sn = (float(stored_normal["x"]), float(stored_normal["y"]), float(stored_normal["z"]))
+                ls = _math.sqrt(sn[0] ** 2 + sn[1] ** 2 + sn[2] ** 2)
+                if ls == 0:
+                    raise ValueError("face_identity_mismatch")
+                sn = (sn[0] / ls, sn[1] / ls, sn[2] / ls)
+                dot = abs(n[0] * sn[0] + n[1] * sn[1] + n[2] * sn[2])
+                if dot < 1.0 - 1e-6:
+                    raise ValueError("face_identity_mismatch")
+            except (TypeError, ValueError, AttributeError, KeyError):
+                raise ValueError("face_identity_mismatch")
+        # plane position agreement
+        stored_plane = stored.get("plane")
+        if isinstance(stored_plane, dict):
+            try:
+                a = float(stored_plane["a"]); b = float(stored_plane["b"]); c = float(stored_plane["c"]); d = float(stored_plane["d"])
+                ln = _math.sqrt(a * a + b * b + c * c)
+                if ln == 0:
+                    raise ValueError("face_identity_mismatch")
+                a, b, c, d = a / ln, b / ln, c / ln, d / ln
+                origin_p = getattr(surface, "Location", None)
+                if origin_p is None:
+                    origin_p = getattr(surface, "Center", None)
+                if origin_p is None:
+                    origin_p = getattr(face, "CenterOfMass", None)
+                ox, oy, oz = float(origin_p.x), float(origin_p.y), float(origin_p.z)
+                if abs(a * ox + b * oy + c * oz + d) > (1e-6 * max(1.0, float(scale)) + 1e-9):
+                    raise ValueError("face_identity_mismatch")
+            except (TypeError, ValueError, AttributeError, KeyError):
+                raise ValueError("face_identity_mismatch")
+        return face
+
+    cold_selector = cold_face_geom.get("face_subname") if isinstance(cold_face_geom, dict) else None
+    hot_selector = hot_face_geom.get("face_subname") if isinstance(hot_face_geom, dict) else None
+    _validate(cold_face_geom, cold_selector)
+    _validate(hot_face_geom, hot_selector)
+
+    cold_ids = _thermal_recover_face_nodes(shape, cold_selector, nodes, scale)
+    hot_ids = _thermal_recover_face_nodes(shape, hot_selector, nodes, scale)
+    if set(cold_ids) & set(hot_ids):
+        raise ValueError("overlapping_cold_hot_node_sets")
+    return sorted(cold_ids), sorted(hot_ids)
+
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
