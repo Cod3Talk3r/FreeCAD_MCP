@@ -21241,6 +21241,94 @@ def _thermal_execute_solver(deck_content, workspace_dir, generation):
     }
 
 
+def _thermal_parse_frd(frd_path, expected_node_ids):
+    from pathlib import Path
+    import math as _math
+
+    path = Path(frd_path)
+    text = path.read_text(encoding="utf-8", errors="replace")
+    expected = set(expected_node_ids or [])
+    if not expected:
+        raise ValueError("expected_node_ids must be non-empty")
+
+    def _to_float(tok):
+        t = tok.strip().replace("D", "E").replace("d", "e")
+        if not t:
+            raise ValueError("empty numeric field")
+        v = float(t)
+        if not _math.isfinite(v):
+            raise ValueError("non-finite value")
+        return v
+
+    temps = {}
+    flux = {}
+    block = None
+    for raw in text.splitlines():
+        if not raw.strip():
+            continue
+        code = raw[:5].strip()
+        if code == "-4":
+            upper = raw.upper()
+            if "NDTEMP" in upper or "TEMP" in upper:
+                block = "temp"
+            elif "FLUX" in upper:
+                block = "flux"
+            else:
+                block = None
+            continue
+        if code == "-5":
+            continue
+        if code != "-1":
+            continue
+        body = raw[3:]
+        id_field = body[:10]
+        try:
+            nid = int(id_field.strip())
+        except ValueError:
+            continue
+        rest = body[10:]
+        fields = [rest[i:i + 12] for i in range(0, len(rest), 12)]
+        fields = [f for f in fields if f.strip()]
+        if block == "temp":
+            if len(fields) < 1:
+                raise ValueError("truncated temperature record")
+            val = _to_float(fields[0])
+            if nid in temps:
+                raise ValueError("duplicate node id in NDTEMP: %d" % nid)
+            temps[nid] = val
+        elif block == "flux":
+            if len(fields) < 3:
+                raise ValueError("truncated flux record")
+            vals = [_to_float(f) for f in fields[:3]]
+            if nid in flux:
+                raise ValueError("duplicate node id in FLUX: %d" % nid)
+            flux[nid] = {"F1": vals[0], "F2": vals[1], "F3": vals[2]}
+
+    if not temps:
+        raise ValueError("missing NDTEMP block")
+    if not flux:
+        raise ValueError("missing FLUX block")
+
+    temp_ids = set(temps.keys())
+    flux_ids = set(flux.keys())
+    if temp_ids != expected:
+        missing = expected - temp_ids
+        extra = temp_ids - expected
+        if missing:
+            raise ValueError("missing node ids in NDTEMP: %s" % sorted(missing))
+        if extra:
+            raise ValueError("unexpected node ids in NDTEMP: %s" % sorted(extra))
+    if flux_ids != expected:
+        missing = expected - flux_ids
+        extra = flux_ids - expected
+        if missing:
+            raise ValueError("missing node ids in FLUX: %s" % sorted(missing))
+        if extra:
+            raise ValueError("unexpected node ids in FLUX: %s" % sorted(extra))
+
+    return {"temperatures": temps, "flux": flux}
+
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,

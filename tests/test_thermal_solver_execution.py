@@ -272,3 +272,33 @@ def test_real_calculix_success(tmp_path):
         capture_output=True, text=True, timeout=300, check=False,
     )
     assert proc.returncode == 0 and _MARKER in proc.stdout, (proc.stdout + proc.stderr)
+
+
+@requires_freecad
+def test_real_calculix_frd_parsed(tmp_path):
+    # Generate a real CalculiX 2.2 FRD in tmp_path and parse it in the same
+    # child before cleanup. No machine-specific artifact is used.
+    workspace = _build_record(tmp_path)
+    body = (
+        "asm = _thermal_assemble_solve_input(record, workspace)\n"
+        "sol = _thermal_execute_solver(asm['deck'], str(fem), asm['generation'])\n"
+        "assert sol['ok'] is True, sol\n"
+        "from freecad_mcp.freecad_bridge.runner import _thermal_parse_frd\n"
+        "expected = sorted(asm['mesh']['nodes'].keys())\n"
+        "res = _thermal_parse_frd(sol['frd_path'], expected)\n"
+        "res2 = _thermal_parse_frd(sol['frd_path'], expected)\n"
+        "assert res == res2\n"
+        "assert set(res['temperatures']) == set(expected)\n"
+        "assert set(res['flux']) == set(expected)\n"
+        "assert len(res['temperatures']) == len(expected) == asm['mesh']['node_count']\n"
+        "assert all(isinstance(v, float) and v == v and abs(v) != float('inf')\n"
+        "           for v in res['temperatures'].values())\n"
+        "assert all(set(fv.keys()) == {'F1', 'F2', 'F3'} for fv in res['flux'].values())\n"
+        f"print('{_MARKER}')\n"
+    )
+    code = _PRELUDE.format(_src=_SRC, _ws=workspace) + body
+    proc = subprocess.run(
+        [str(_DISCOVERED), "-c", code],
+        capture_output=True, text=True, timeout=300, check=False,
+    )
+    assert proc.returncode == 0 and _MARKER in proc.stdout, (proc.stdout + proc.stderr)
