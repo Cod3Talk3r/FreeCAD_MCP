@@ -20863,7 +20863,7 @@ def _thermal_recover_face_nodes(shape, face_subname, nodes, scale):
     surface = getattr(face, "Surface", None)
     if getattr(surface, "TypeId", "") != "Part::GeomPlane":
         raise ValueError("non_planar_face")
-    tol = 1e-6 * max(1.0, float(scale) if scale else 1.0)
+    tol = 1e-3 * max(1.0, float(scale) if scale else 1.0)
     import Part as _Part
     result = []
     for tag, coords in (nodes or {}).items():
@@ -21327,6 +21327,309 @@ def _thermal_parse_frd(frd_path, expected_node_ids):
             raise ValueError("unexpected node ids in FLUX: %s" % sorted(extra))
 
     return {"temperatures": temps, "flux": flux}
+
+
+
+def _thermal_brep_face_outward_normal(face):
+    import math as _math
+    if face is None or not hasattr(face, "normalAt"):
+        raise ValueError("invalid_face")
+    # Generate candidate UV points and validate each against the actual trimmed
+    # face before calling normalAt(). The parameter-range midpoint alone is not
+    # guaranteed to lie inside a trimmed face.
+    uv_candidates = []
+    try:
+        r = face.ParameterRange
+        umin, umax = float(r[0]), float(r[1])
+        vmin, vmax = float(r[2]), float(r[3])
+        # midpoint first
+        uv_candidates.append(((umin + umax) / 2.0, (vmin + vmax) / 2.0))
+        # grid fallback
+        n = 11
+        for i in range(n):
+            for j in range(n):
+                u = umin + (umax - umin) * (i / (n - 1)) if n > 1 else umin
+                v = vmin + (vmax - vmin) * (j / (n - 1)) if n > 1 else vmin
+                uv_candidates.append((u, v))
+    except Exception:
+        uv_candidates.append((0.5, 0.5))
+        uv_candidates.append((0.0, 0.0))
+
+    normal = None
+    last_exc = None
+    for u, v in uv_candidates:
+        try:
+            pt = face.valueAt(u, v)
+            if not face.isInside(pt, 1e-6, True):
+                continue
+            normal = face.normalAt(u, v)
+            break
+        except Exception as exc:
+            last_exc = exc
+            normal = None
+    if normal is None:
+        # last resort try provided candidates
+        for u, v in [(0.5, 0.5), (0.0, 0.0)]:
+            try:
+                normal = face.normalAt(u, v)
+                break
+            except Exception as exc:
+                last_exc = exc
+    if normal is None:
+        raise ValueError("face_normal_failed") from last_exc
+    try:
+        x, y, z = (float(normal.x), float(normal.y), float(normal.z))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError("invalid_normal") from exc
+    length = _math.sqrt(x*x+y*y+z*z)
+    if not _math.isfinite(length) or length == 0.0:
+        raise ValueError("invalid_normal")
+    nx, ny, nz = x/length, y/length, z/length
+    if not all(_math.isfinite(v) for v in (nx, ny, nz)):
+        raise ValueError("invalid_normal")
+    if abs(nx*nx+ny*ny+nz*nz-1.0) > 1e-9:
+        raise ValueError("non_unit_normal")
+    return (nx, ny, nz)
+
+
+def _thermal_compute_boundary_heat_rates(flux, cold_nodes, hot_nodes, cold_area, hot_area, cold_normal, hot_normal):
+    import math as _math
+    if not isinstance(flux, dict):
+        raise ValueError("invalid_flux")
+    cold_list = list(cold_nodes) if cold_nodes is not None else []
+    hot_list = list(hot_nodes) if hot_nodes is not None else []
+    if not cold_list:
+        raise ValueError("empty_cold_node_set")
+    if not hot_list:
+        raise ValueError("empty_hot_node_set")
+    if set(cold_list) & set(hot_list):
+        raise ValueError("overlapping_cold_hot_node_sets")
+
+    def _validate_area(value):
+        try:
+            v = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid_area") from exc
+        if not _math.isfinite(v) or v <= 0.0:
+            raise ValueError("invalid_area")
+        return v
+
+    cold_area_v = _validate_area(cold_area)
+    hot_area_v = _validate_area(hot_area)
+
+    def _validate_normal(value):
+        try:
+            x, y, z = (float(value[0]), float(value[1]), float(value[2]))
+        except (TypeError, ValueError, IndexError, KeyError) as exc:
+            raise ValueError("invalid_normal") from exc
+        if not all(_math.isfinite(v) for v in (x, y, z)):
+            raise ValueError("invalid_normal")
+        length = _math.sqrt(x*x+y*y+z*z)
+        if length == 0.0 or abs(length-1.0) > 1e-9:
+            raise ValueError("non_unit_normal")
+        return (x, y, z)
+
+    cold_normal_v = _validate_normal(cold_normal)
+    hot_normal_v = _validate_normal(hot_normal)
+
+    def _node_flux(nid):
+        if nid not in flux:
+            raise ValueError("missing_flux_node: %r" % (nid,))
+        entry = flux[nid]
+        if not isinstance(entry, dict):
+            raise ValueError("invalid_flux_entry")
+        try:
+            f1 = float(entry["F1"]); f2 = float(entry["F2"]); f3 = float(entry["F3"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("missing_flux_component") from exc
+        if not all(_math.isfinite(v) for v in (f1, f2, f3)):
+            raise ValueError("non_finite_flux_component")
+        return (f1, f2, f3)
+
+    def _mean_dot(nodes, normal):
+        total = 0.0
+        for nid in nodes:
+            q = _node_flux(nid)
+            total += q[0]*normal[0] + q[1]*normal[1] + q[2]*normal[2]
+        return total / len(nodes)
+
+    cold_mean = _mean_dot(cold_list, cold_normal_v)
+    hot_mean = _mean_dot(hot_list, hot_normal_v)
+
+    q_cold = -cold_area_v * cold_mean
+    q_hot = -hot_area_v * hot_mean
+
+    if q_cold == 0.0 and q_hot == 0.0:
+        imbalance = 0.0
+    else:
+        denom = max(abs(q_cold), abs(q_hot), 1e-12)
+        imbalance = abs(q_cold + q_hot) / denom
+
+    return {
+        "cold_heat_rate": q_cold,
+        "hot_heat_rate": q_hot,
+        "cold_heat_rate_magnitude": abs(q_cold),
+        "hot_heat_rate_magnitude": abs(q_hot),
+        "energy_imbalance": imbalance,
+        "cold_face_area": cold_area_v,
+        "hot_face_area": hot_area_v,
+        "cold_node_count": len(cold_list),
+        "hot_node_count": len(hot_list),
+    }
+
+
+def _thermal_parse_msh_surface_topology(msh_path):
+    """Parse a Gmsh v2.2 ASCII mesh file and extract type-9 (six-node triangle)
+    surface element topology grouped by (physical_tag, elementary_entity_tag).
+
+    Returns a dict mapping (physical_tag, elementary_tag) -> sorted list of unique node IDs.
+
+    Raises ValueError on malformed, incomplete, or inconsistent input.
+    """
+    from pathlib import Path
+    import math as _math
+
+    path = Path(msh_path)
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    pos = 0
+    n = len(lines)
+
+    def _next_token():
+        nonlocal pos
+        while pos < n:
+            line = lines[pos].strip()
+            pos += 1
+            if line:
+                return line
+        raise ValueError("unexpected end of mesh file")
+
+    def _expect_section(name):
+        token = _next_token()
+        if token != "$" + name:
+            raise ValueError("expected $%s section, found %r" % (name, token))
+
+    # $MeshFormat
+    _expect_section("MeshFormat")
+    fmt_line = _next_token()
+    parts = fmt_line.split()
+    if len(parts) < 3:
+        raise ValueError("malformed $MeshFormat line: %r" % fmt_line)
+    version_str = parts[0]
+    if version_str != "2.2":
+        raise ValueError("unsupported mesh format version %r; expected 2.2" % version_str)
+    _expect_section("EndMeshFormat")
+
+    # Scan to $Nodes
+    while pos < n:
+        token = lines[pos].strip()
+        if token == "$Nodes":
+            pos += 1
+            break
+        pos += 1
+    else:
+        raise ValueError("missing $Nodes section in mesh file")
+
+    # $Nodes: count
+    count_line = _next_token()
+    try:
+        node_count = int(count_line.strip())
+    except ValueError:
+        raise ValueError("invalid node count line: %r" % count_line)
+    if node_count <= 0:
+        raise ValueError("mesh has no nodes")
+
+    nodes = {}
+    for _ in range(node_count):
+        parts = _next_token().split()
+        if len(parts) < 4:
+            raise ValueError("malformed node line")
+        tag = int(parts[0])
+        x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
+        if not all(_math.isfinite(v) for v in (x, y, z)):
+            raise ValueError("non-finite node coordinates")
+        if tag in nodes:
+            raise ValueError("duplicate node id: %d" % tag)
+        nodes[tag] = (x, y, z)
+
+    _expect_section("EndNodes")
+
+    # Scan to $Elements
+    while pos < n:
+        token = lines[pos].strip()
+        if token == "$Elements":
+            pos += 1
+            break
+        pos += 1
+    else:
+        raise ValueError("missing $Elements section in mesh file")
+
+    count_line = _next_token()
+    try:
+        elem_count = int(count_line.strip())
+    except ValueError:
+        raise ValueError("invalid element count line: %r" % count_line)
+    if elem_count <= 0:
+        raise ValueError("mesh has no elements")
+
+    # Group type-9 triangles by (physical_tag, elementary_tag)
+    type9_groups = {}
+    seen_elem_ids = set()
+
+    for _ in range(elem_count):
+        parts = _next_token().split()
+        if len(parts) < 5:
+            raise ValueError("malformed element line")
+        elem_tag = int(parts[0])
+        if elem_tag in seen_elem_ids:
+            raise ValueError("duplicate element id: %d" % elem_tag)
+        seen_elem_ids.add(elem_tag)
+        elem_type = int(parts[1])
+        num_tags = int(parts[2])
+
+        if len(parts) < 3 + num_tags:
+            raise ValueError("element line missing tags")
+
+        # Read physical and elementary tags
+        if num_tags < 2:
+            raise ValueError("element has fewer than 2 tags (physical + elementary)")
+        physical_tag = int(parts[3])
+        elementary_tag = int(parts[4])
+
+        base = 3 + num_tags
+        node_refs = [int(p) for p in parts[base:]]
+
+        if elem_type == 9:
+            # Type 9 = 6-node second-order triangle
+            if len(node_refs) != 6:
+                raise ValueError(
+                    "type-9 element %d has %d node references, expected 6"
+                    % (elem_tag, len(node_refs))
+                )
+            # Validate all node references exist
+            missing = [nr for nr in node_refs if nr not in nodes]
+            if missing:
+                raise ValueError(
+                    "element %d references missing nodes: %s" % (elem_tag, missing)
+                )
+
+            key = (physical_tag, elementary_tag)
+            if key not in type9_groups:
+                type9_groups[key] = set()
+            type9_groups[key].update(node_refs)
+        elif elem_type == 8:
+            # Type 8 = 3-node second-order line - ignored for surface topology
+            pass
+        # Other element types ignored
+
+    _expect_section("EndElements")
+
+    # Convert to sorted lists for deterministic output
+    result = {}
+    for key, node_set in type9_groups.items():
+        result[key] = sorted(node_set)
+
+    return result
 
 
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
