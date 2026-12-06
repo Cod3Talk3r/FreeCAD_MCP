@@ -21632,6 +21632,664 @@ def _thermal_parse_msh_surface_topology(msh_path):
     return result
 
 
+def _thermal_read_msh_nodes_and_type9(msh_path):
+    """Read node coordinates and type-9 triangle connectivity from a Gmsh v2.2 ASCII mesh.
+
+    Returns (nodes, type9_by_entity) where:
+      nodes: dict[int, tuple[float, float, float]]  node id -> (x, y, z)
+      type9_by_entity: dict[tuple[int, int], list[tuple[int, list[int]]]]
+        (physical_tag, elementary_tag) -> [(elem_tag, [6 node ids]), ...]
+
+    Raises ValueError on malformed, incomplete, or inconsistent input.
+    """
+    from pathlib import Path
+    import math as _math
+
+    path = Path(msh_path)
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    pos = 0
+    n = len(lines)
+
+    def _next_token():
+        nonlocal pos
+        while pos < n:
+            line = lines[pos].strip()
+            pos += 1
+            if line:
+                return line
+        raise ValueError("unexpected end of mesh file")
+
+    def _expect_section(name):
+        token = _next_token()
+        if token != "$" + name:
+            raise ValueError("expected $%s section, found %r" % (name, token))
+
+    # $MeshFormat
+    _expect_section("MeshFormat")
+    fmt_line = _next_token()
+    parts = fmt_line.split()
+    if len(parts) < 3:
+        raise ValueError("malformed $MeshFormat line: %r" % fmt_line)
+    if parts[0] != "2.2":
+        raise ValueError("unsupported mesh format version %r; expected 2.2" % parts[0])
+    _expect_section("EndMeshFormat")
+
+    # Scan to $Nodes
+    while pos < n:
+        token = lines[pos].strip()
+        if token == "$Nodes":
+            pos += 1
+            break
+        pos += 1
+    else:
+        raise ValueError("missing $Nodes section in mesh file")
+
+    count_line = _next_token()
+    try:
+        node_count = int(count_line.strip())
+    except ValueError:
+        raise ValueError("invalid node count line: %r" % count_line)
+    if node_count <= 0:
+        raise ValueError("mesh has no nodes")
+
+    nodes = {}
+    for _ in range(node_count):
+        parts = _next_token().split()
+        if len(parts) < 4:
+            raise ValueError("malformed node line")
+        tag = int(parts[0])
+        x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
+        if not all(_math.isfinite(v) for v in (x, y, z)):
+            raise ValueError("non-finite node coordinates")
+        if tag in nodes:
+            raise ValueError("duplicate node id: %d" % tag)
+        nodes[tag] = (x, y, z)
+
+    _expect_section("EndNodes")
+
+    # Scan to $Elements
+    while pos < n:
+        token = lines[pos].strip()
+        if token == "$Elements":
+            pos += 1
+            break
+        pos += 1
+    else:
+        raise ValueError("missing $Elements section in mesh file")
+
+    count_line = _next_token()
+    try:
+        elem_count = int(count_line.strip())
+    except ValueError:
+        raise ValueError("invalid element count line: %r" % count_line)
+    if elem_count <= 0:
+        raise ValueError("mesh has no elements")
+
+    type9_by_entity = {}
+    seen_elem_ids = set()
+
+    for _ in range(elem_count):
+        parts = _next_token().split()
+        if len(parts) < 5:
+            raise ValueError("malformed element line")
+        elem_tag = int(parts[0])
+        if elem_tag in seen_elem_ids:
+            raise ValueError("duplicate element id: %d" % elem_tag)
+        seen_elem_ids.add(elem_tag)
+        elem_type = int(parts[1])
+        num_tags = int(parts[2])
+
+        if len(parts) < 3 + num_tags:
+            raise ValueError("element line missing tags")
+
+        if num_tags < 2:
+            raise ValueError("element has fewer than 2 tags (physical + elementary)")
+        physical_tag = int(parts[3])
+        elementary_tag = int(parts[4])
+
+        base = 3 + num_tags
+        node_refs = [int(p) for p in parts[base:]]
+
+        if elem_type == 9:
+            if len(node_refs) != 6:
+                raise ValueError(
+                    "type-9 element %d has %d node references, expected 6"
+                    % (elem_tag, len(node_refs))
+                )
+            missing = [nr for nr in node_refs if nr not in nodes]
+            if missing:
+                raise ValueError(
+                    "element %d references missing nodes: %s" % (elem_tag, missing)
+                )
+            key = (physical_tag, elementary_tag)
+            if key not in type9_by_entity:
+                type9_by_entity[key] = []
+            type9_by_entity[key].append((elem_tag, node_refs))
+        elif elem_type == 8:
+            pass
+        # Other element types ignored
+
+    _expect_section("EndElements")
+
+    return nodes, type9_by_entity
+
+
+def _thermal_edge_key(a, b):
+    """Undirected edge key for a node-id pair."""
+    return (a, b) if a < b else (b, a)
+
+
+def _thermal_point_dist(p, q):
+    import math as _math
+    return _math.sqrt((p[0]-q[0])**2 + (p[1]-q[1])**2 + (p[2]-q[2])**2)
+
+
+def _thermal_segment_point_distance(p, a, b):
+    """Minimum distance from point p to segment ab (3D)."""
+    import math as _math
+    ax, ay, az = a
+    bx, by, bz = b
+    px, py, pz = p
+    abx = bx - ax
+    aby = by - ay
+    abz = bz - az
+    apx = px - ax
+    apy = py - ay
+    apz = pz - az
+    ab_len2 = abx * abx + aby * aby + abz * abz
+    if ab_len2 == 0.0:
+        return _math.sqrt(apx * apx + apy * apy + apz * apz)
+    t = (apx * abx + apy * aby + apz * abz) / ab_len2
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    qx = ax + t * abx
+    qy = ay + t * aby
+    qz = az + t * abz
+    dx = px - qx
+    dy = py - qy
+    dz = pz - qz
+    return _math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
+def _thermal_quadratic_triangle_sub_edges(node_refs):
+    """Return the 6 undirected sub-edges of a 6-node quadratic triangle.
+
+    Gmsh type-9 node order: [corner1, corner2, corner3, mid12, mid23, mid31].
+    """
+    c1, c2, c3, m12, m23, m31 = node_refs
+    return [
+        _thermal_edge_key(c1, m12),
+        _thermal_edge_key(m12, c2),
+        _thermal_edge_key(c2, m23),
+        _thermal_edge_key(m23, c3),
+        _thermal_edge_key(c3, m31),
+        _thermal_edge_key(m31, c1),
+    ]
+
+
+def _thermal_cross2d(u, v):
+    """2D cross product (z-component) of vectors u and v."""
+    return u[0] * v[1] - u[1] * v[0]
+
+
+def _thermal_point_in_triangle_strict_2d(p, a, b, c):
+    """Return True if point p is strictly inside triangle abc (2D).
+
+    Strict means p is not on an edge or vertex.  Uses barycentric coordinates.
+    """
+    v0 = (c[0] - a[0], c[1] - a[1])
+    v1 = (b[0] - a[0], b[1] - a[1])
+    v2 = (p[0] - a[0], p[1] - a[1])
+    den = _thermal_cross2d(v0, v1)
+    if abs(den) < 1e-15:
+        return False  # degenerate triangle
+    u = _thermal_cross2d(v0, v2) / den
+    v = _thermal_cross2d(v2, v1) / den
+    eps = 1e-12
+    return u > eps and v > eps and (u + v) < 1.0 - eps
+
+
+def _thermal_segments_properly_cross_2d(p1, p2, p3, p4):
+    """Return True if segments p1p2 and p3p4 properly cross (interior
+    intersection, not merely touching at endpoints or collinear overlap)."""
+    d1 = (p2[0] - p1[0], p2[1] - p1[1])
+    d2 = (p4[0] - p3[0], p4[1] - p3[1])
+    den = _thermal_cross2d(d1, d2)
+    if abs(den) < 1e-15:
+        return False  # parallel or collinear
+    t = _thermal_cross2d((p3[0] - p1[0], p3[1] - p1[1]), d2) / den
+    u = _thermal_cross2d((p3[0] - p1[0], p3[1] - p1[1]), d1) / den
+    eps = 1e-12
+    return eps < t < 1.0 - eps and eps < u < 1.0 - eps
+
+
+def _thermal_triangles_overlap_2d(tri_a, tri_b):
+    """Return True if two 2D triangles overlap in positive area.
+
+    Triangles are tuples of three (u, v) corner points.  Overlap means their
+    interiors intersect, not merely shared edges or vertices.
+    """
+    (a1, a2, a3) = tri_a
+    (b1, b2, b3) = tri_b
+    # Any corner of A strictly inside B
+    for p in (a1, a2, a3):
+        if _thermal_point_in_triangle_strict_2d(p, b1, b2, b3):
+            return True
+    # Any corner of B strictly inside A
+    for p in (b1, b2, b3):
+        if _thermal_point_in_triangle_strict_2d(p, a1, a2, a3):
+            return True
+    # Any edge of A properly crosses any edge of B
+    for (pa, pb) in ((a1, a2), (a2, a3), (a3, a1)):
+        for (pc, pd) in ((b1, b2), (b2, b3), (b3, b1)):
+            if _thermal_segments_properly_cross_2d(pa, pb, pc, pd):
+                return True
+    return False
+
+
+def _thermal_boundary_matches_wires(boundary_edges, coords_dict, face, point_tol):
+    """Validate mesh boundary edges cover and match BREP face wires (outer+inner).
+
+    Uses segment containment rather than point sampling: every mesh boundary
+    edge must lie on a BREP wire edge segment, and every BREP wire edge must
+    be completely covered by mesh boundary edges from endpoint to endpoint
+    (including intermediate portions).  Curved BREP wire edges are explicitly
+    rejected; only straight line edges are supported.
+
+    Does not rely on sparse vertex sampling as proof of coverage.
+    """
+    import Part as _Part
+
+    # Collect BREP wire edges with their actual geometry.
+    # Reject any curved edge: only straight line edges are supported.
+    wire_edges = []
+    try:
+        wires = tuple(getattr(face, "Wires", None) or [])
+    except Exception:
+        wires = ()
+    for wire in wires:
+        try:
+            for edge in wire.Edges:
+                # Reject curved edges: only straight line edges supported.
+                curve = getattr(edge, "Curve", None)
+                if curve is not None:
+                    type_id = getattr(curve, "TypeId", "")
+                    if type_id != "Part::GeomLine":
+                        return False  # curved wire edge not supported
+                try:
+                    vs = list(edge.Vertexes)
+                    if len(vs) >= 2:
+                        a = (float(vs[0].Point.x), float(vs[0].Point.y), float(vs[0].Point.z))
+                        b = (float(vs[-1].Point.x), float(vs[-1].Point.y), float(vs[-1].Point.z))
+                        wire_edges.append((a, b))
+                except Exception:
+                    continue
+        except Exception:
+            continue
+    if not wire_edges:
+        return False
+
+    # 1. Every mesh boundary sub-edge must lie on a BREP wire edge segment.
+    for (na, nb) in boundary_edges:
+        pa = coords_dict[na]
+        pb = coords_dict[nb]
+        on_wire = False
+        for (wa, wb) in wire_edges:
+            if (_thermal_segment_point_distance(pa, wa, wb) <= point_tol and
+                    _thermal_segment_point_distance(pb, wa, wb) <= point_tol):
+                on_wire = True
+                break
+        if not on_wire:
+            return False
+
+    # 2. Complete coverage of each BREP wire edge by the mesh boundary.
+    #    Parameterize each wire edge from t=0 (wa) to t=1 (wb).  For every
+    #    mesh boundary sub-edge that lies on this wire edge, compute its
+    #    t-interval.  Merge intervals and verify [0, 1] is fully covered --
+    #    this catches missing middle segments even when both endpoints are
+    #    represented by mesh boundary nodes.
+    for (wa, wb) in wire_edges:
+        wx = wb[0] - wa[0]
+        wy = wb[1] - wa[1]
+        wz = wb[2] - wa[2]
+        len2 = wx * wx + wy * wy + wz * wz
+        if len2 == 0.0:
+            continue
+        edge_len = len2 ** 0.5
+        t_tol = point_tol / max(edge_len, 1e-12)
+
+        def _t_of(p):
+            return ((p[0] - wa[0]) * wx + (p[1] - wa[1]) * wy + (p[2] - wa[2]) * wz) / len2
+
+        intervals = []
+        for (na, nb) in boundary_edges:
+            pa = coords_dict[na]
+            pb = coords_dict[nb]
+            if (_thermal_segment_point_distance(pa, wa, wb) <= point_tol and
+                    _thermal_segment_point_distance(pb, wa, wb) <= point_tol):
+                ta = _t_of(pa)
+                tb = _t_of(pb)
+                intervals.append((min(ta, tb), max(ta, tb)))
+
+        if not intervals:
+            return False  # wire edge has no boundary coverage at all
+
+        intervals.sort(key=lambda iv: iv[0])
+        if intervals[0][0] > t_tol:
+            return False  # does not start at t=0
+        covered_up_to = intervals[0][1]
+        for (lo, hi) in intervals[1:]:
+            if lo > covered_up_to + t_tol:
+                return False  # gap in wire coverage
+            covered_up_to = max(covered_up_to, hi)
+        if covered_up_to < 1.0 - t_tol:
+            return False  # does not reach t=1
+
+    # 3. Every BREP wire edge endpoint must be captured by a mesh boundary node
+    #    (corners are part of the boundary chain).
+    mesh_boundary_nodes = set()
+    for (na, nb) in boundary_edges:
+        mesh_boundary_nodes.add(na)
+        mesh_boundary_nodes.add(nb)
+    for (wa, wb) in wire_edges:
+        cap_a = any(_thermal_point_dist(wa, coords_dict[n]) <= point_tol for n in mesh_boundary_nodes)
+        cap_b = any(_thermal_point_dist(wb, coords_dict[n]) <= point_tol for n in mesh_boundary_nodes)
+        if not (cap_a and cap_b):
+            return False
+    return True
+
+
+def _thermal_map_msh_to_brep_faces(msh_path, brep_path, face_selectors):
+    """Map type-9 MSH surface entities to actual BREP faces geometrically.
+
+    Reuses _thermal_parse_msh_surface_topology for entity grouping and reads
+    node coordinates + triangle connectivity independently for validation.
+
+    Never assumes elementary entity tag N means FaceN. Never relies on global
+    coordinate planes. Uses actual BREP face geometry and trimmed-face boundaries.
+
+    Parameters
+    ----------
+    msh_path : str or Path
+        Path to Gmsh v2.2 ASCII mesh file.
+    brep_path : str or Path
+        Path to BREP file containing the solid.
+    face_selectors : list[str]
+        BREP face subelement names, e.g. ["Face1", "Face2"].
+
+    Returns
+    -------
+    dict[str, dict]
+        Mapping from face selector to entity/mesh/area metrics.
+
+    Raises ValueError if any requested face lacks a unique complete entity mapping.
+    """
+    import math as _math
+    import Part as _Part
+    import FreeCAD as _App
+
+    # Reuse existing parser for entity grouping
+    groups = _thermal_parse_msh_surface_topology(msh_path)
+    if not groups:
+        raise ValueError("no_type9_surface_entities")
+
+    # Read node coordinates and type-9 triangle connectivity for validation
+    nodes, type9_by_entity = _thermal_read_msh_nodes_and_type9(msh_path)
+
+    # Load BREP shape
+    shape = _Part.read(str(brep_path))
+    if shape is None or shape.isNull():
+        raise ValueError("invalid_brep_shape")
+
+    # Validate face selectors and get BREP faces
+    brep_faces = {}
+    for selector in face_selectors:
+        if not isinstance(selector, str) or not selector.strip():
+            raise ValueError("empty face selector")
+        sel = selector.strip()
+        face = getattr(shape, sel, None)
+        if face is None or not hasattr(face, "Surface") or not hasattr(face, "Wires"):
+            raise ValueError("invalid_brep_face: %s" % sel)
+        surface = getattr(face, "Surface", None)
+        if getattr(surface, "TypeId", "") != "Part::GeomPlane":
+            raise ValueError("non_planar_brep_face: %s" % sel)
+        brep_faces[sel] = face
+
+    scale = shape.BoundBox.DiagonalLength
+    if scale <= 0.0:
+        scale = 1.0
+    point_tol = 1e-7 * max(1.0, scale)
+
+    def _point_on_face(coords, face):
+        x, y, z = coords
+        try:
+            d = float(face.distToShape(_Part.Vertex(float(x), float(y), float(z)))[0])
+        except Exception:
+            return False
+        return d <= point_tol
+
+    def _point_inside_face(coords, face):
+        x, y, z = coords
+        try:
+            pt = _App.Vector(float(x), float(y), float(z))
+            return bool(face.isInside(pt, point_tol, True))
+        except Exception:
+            return False
+
+    def _triangle_area(p1, p2, p3):
+        v1 = (p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2])
+        v2 = (p3[0] - p1[0], p3[1] - p1[1], p3[2] - p1[2])
+        cx = v1[1] * v2[2] - v1[2] * v2[1]
+        cy = v1[2] * v2[0] - v1[0] * v2[2]
+        cz = v1[0] * v2[1] - v1[1] * v2[0]
+        return 0.5 * _math.sqrt(cx * cx + cy * cy + cz * cz)
+
+    def _validate_entity_on_face(key, triangles, coords_dict, face, brep_area):
+        """Return a score dict if the entity exactly covers one trimmed face, else None."""
+        tri_count = len(triangles)
+        node_ids = sorted(set(nr for _, nrefs in triangles for nr in nrefs))
+
+        mesh_area = 0.0
+        nodes_on_face = 0
+        total_node_refs = tri_count * 6
+        centroids_inside = 0
+        all_finite = True
+
+        seen_corners = set()
+        edge_counts = {}
+        tri_corners_2d: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]] | None = []
+
+        # Project face surface to 2D for triangle overlap detection.
+        # Part::GeomPlane has .Axis (normal) but not .Location/.XDirection/.YDirection.
+        # Use face.CenterOfMass as origin and derive two in-plane axes from .Axis.
+        _uv_available = False
+        _uv_ox = _uv_oy = _uv_oz = 0.0
+        _uv_ux = _uv_uy = _uv_uz = 0.0
+        _uv_vx = _uv_vy = _uv_vz = 0.0
+        try:
+            _surf = getattr(face, "Surface", None)
+            _com = getattr(face, "CenterOfMass", None)
+            if _surf is not None and _com is not None:
+                n = _surf.Axis
+                nx, ny, nz = float(n.x), float(n.y), float(n.z)
+                # Pick a vector not parallel to N, then build orthonormal (U, V) in plane.
+                ref = (1.0, 0.0, 0.0) if abs(nx) < 0.9 else (0.0, 1.0, 0.0)
+                ux = ref[0] - nx * (ref[0] * nx + ref[1] * ny + ref[2] * nz)
+                uy = ref[1] - ny * (ref[0] * nx + ref[1] * ny + ref[2] * nz)
+                uz = ref[2] - nz * (ref[0] * nx + ref[1] * ny + ref[2] * nz)
+                nrm = (ux * ux + uy * uy + uz * uz) ** 0.5
+                if nrm > 1e-12:
+                    ux, uy, uz = ux / nrm, uy / nrm, uz / nrm
+                    vx = ny * uz - nz * uy
+                    vy = nz * ux - nx * uz
+                    vz = nx * uy - ny * ux
+                    _uv_ox, _uv_oy, _uv_oz = float(_com.x), float(_com.y), float(_com.z)
+                    _uv_ux, _uv_uy, _uv_uz = ux, uy, uz
+                    _uv_vx, _uv_vy, _uv_vz = vx, vy, vz
+                    _uv_available = True
+        except Exception:
+            pass
+
+        def _to_uv(p):
+            u = (p[0] - _uv_ox) * _uv_ux + (p[1] - _uv_oy) * _uv_uy + (p[2] - _uv_oz) * _uv_uz
+            v = (p[0] - _uv_ox) * _uv_vx + (p[1] - _uv_oy) * _uv_vy + (p[2] - _uv_oz) * _uv_vz
+            return (u, v)
+
+        for _, nrefs in triangles:
+            p1 = coords_dict[nrefs[0]]
+            p2 = coords_dict[nrefs[1]]
+            p3 = coords_dict[nrefs[2]]
+            mesh_area += _triangle_area(p1, p2, p3)
+
+            for nr in nrefs:
+                c = coords_dict[nr]
+                if not all(_math.isfinite(v) for v in c):
+                    all_finite = False
+                if _point_on_face(c, face):
+                    nodes_on_face += 1
+
+            centroid = ((p1[0] + p2[0] + p3[0]) / 3.0,
+                        (p1[1] + p2[1] + p3[1]) / 3.0,
+                        (p1[2] + p2[2] + p3[2]) / 3.0)
+            if _point_inside_face(centroid, face):
+                centroids_inside += 1
+
+            corners = tuple(sorted(nrefs[:3]))
+            if corners in seen_corners:
+                return None  # exact overlapping duplicate triangle
+            seen_corners.add(corners)
+
+            # Project corners to 2D on the face plane for overlap detection.
+            if tri_corners_2d is not None and _uv_available:
+                try:
+                    tri_corners_2d.append(
+                        (_to_uv(p1), _to_uv(p2), _to_uv(p3))
+                    )
+                except Exception:
+                    tri_corners_2d = None
+
+            for ek in _thermal_quadratic_triangle_sub_edges(nrefs):
+                edge_counts[ek] = edge_counts.get(ek, 0) + 1
+
+        # Non-manifold edge incidence: any sub-edge shared by more than 2 triangles.
+        for cnt in edge_counts.values():
+            if cnt > 2:
+                return None
+
+        # Boundary edges (count == 1) must form closed loops: degree exactly 2.
+        boundary_edges = [ek for ek, cnt in edge_counts.items() if cnt == 1]
+        degree = {}
+        for (a, b) in boundary_edges:
+            degree[a] = degree.get(a, 0) + 1
+            degree[b] = degree.get(b, 0) + 1
+        for deg in degree.values():
+            if deg != 2:
+                return None
+
+        nodes_on_face_frac = nodes_on_face / total_node_refs if total_node_refs else 0.0
+        centroid_inside_frac = centroids_inside / tri_count if tri_count else 0.0
+        area_ratio = mesh_area / brep_area if brep_area > 0 else 0.0
+
+        # Hard requirements. nodes_on_face_frac is now a qualifying criterion,
+        # not an unused diagnostic: every triangle node must lie on the face.
+        if nodes_on_face_frac < 1.0:
+            return None
+        if not all_finite:
+            return None
+        if centroid_inside_frac < 0.99:
+            return None
+        if area_ratio < 0.95 or area_ratio > 1.05:
+            return None
+
+        # Partial triangle overlap detection: reject pairs of distinct
+        # triangles whose interiors overlap in the face plane.  Area ratio
+        # and centroid tests cannot establish non-overlap; this geometric
+        # check catches partial overlaps that sum to an acceptable ratio.
+        if tri_corners_2d is not None and len(tri_corners_2d) > 1:
+            for i in range(len(tri_corners_2d)):
+                for j in range(i + 1, len(tri_corners_2d)):
+                    if _thermal_triangles_overlap_2d(tri_corners_2d[i], tri_corners_2d[j]):
+                        return None  # partial overlap between distinct triangles
+
+        # Mesh boundary must match BREP face wires (outer + inner).
+        if not _thermal_boundary_matches_wires(boundary_edges, coords_dict, face, point_tol):
+            return None
+
+        return {
+            "triangle_count": tri_count,
+            "node_count": len(node_ids),
+            "nodes_on_face": nodes_on_face,
+            "nodes_on_face_frac": nodes_on_face_frac,
+            "centroids_inside": centroids_inside,
+            "centroid_inside_frac": centroid_inside_frac,
+            "mesh_area": mesh_area,
+            "brep_area": brep_area,
+            "area_ratio": area_ratio,
+            "all_nodes_finite": all_finite,
+            "boundary_edges": boundary_edges,
+        }
+
+    # Score each entity against each face
+    entity_scores = {}
+    for key, triangles in type9_by_entity.items():
+        node_ids = sorted(set(nr for _, nrefs in triangles for nr in nrefs))
+        coords_dict = {nid: nodes[nid] for nid in node_ids}
+
+        face_scores = {}
+        for sel, face in brep_faces.items():
+            brep_area = float(face.Area)
+            fs = _validate_entity_on_face(key, triangles, coords_dict, face, brep_area)
+            face_scores[sel] = fs
+
+        entity_scores[key] = face_scores
+
+    # Select best unique mapping for each face.
+    result = {}
+    used_entities = set()
+
+    for sel in brep_faces:
+        qualifying = []
+        for key, face_scores in entity_scores.items():
+            if key in used_entities:
+                continue
+            fs = face_scores.get(sel)
+            if fs is None:
+                continue
+            qualifying.append((key, fs, abs(fs["area_ratio"] - 1.0)))
+
+        if len(qualifying) == 0:
+            raise ValueError(
+                "no_unique_entity_for_face: %s" % sel
+            )
+        if len(qualifying) > 1:
+            keys = ", ".join("(%d,%d)" % k for k, _, _ in qualifying)
+            raise ValueError(
+                "ambiguous_entity_for_face: %s candidates=%s" % (sel, keys)
+            )
+
+        best_key, best_score, _ = qualifying[0]
+        used_entities.add(best_key)
+        node_ids = sorted(set(nr for _, nrefs in type9_by_entity[best_key] for nr in nrefs))
+        result[sel] = {
+            "entity_key": best_key,
+            "nodes": node_ids,
+            "triangle_count": best_score["triangle_count"],
+            "node_count": best_score["node_count"],
+            "mesh_area": best_score["mesh_area"],
+            "brep_area": best_score["brep_area"],
+            "area_ratio": best_score["area_ratio"],
+            "centroid_on_face": best_score["centroid_inside_frac"],
+            "nodes_on_face": best_score["nodes_on_face_frac"],
+        }
+
+    return result
+
+
+
+
 OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_PING: _op_ping,
     OP_GET_VERSION: _op_get_version,
