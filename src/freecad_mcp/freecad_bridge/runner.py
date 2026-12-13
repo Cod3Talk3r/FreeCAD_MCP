@@ -21392,6 +21392,788 @@ def _thermal_brep_face_outward_normal(face):
     return (nx, ny, nz)
 
 
+
+
+def _thermal_midside_residual_within_tolerance(residual, tolerance):
+    """Return True when a midside-temperature residual is within tolerance.
+
+    The comparison is ``abs(residual) <= tolerance`` with one narrow
+    floating-point allowance: a residual that ``math.isclose`` to the
+    tolerance (rel_tol=1e-9, abs_tol=1e-12 K) counts as at-threshold.
+    The allowance absorbs binary representation/arithmetic error of a
+    few ulps at ~10^2 K (observed excess over tolerance on a real
+    CalculiX linear-field solve: 9.5e-15 K at a 2e-3 K tolerance) when a
+    residual lands exactly on the threshold. It is ~1e-6 of the
+    engineering tolerance ``max(1e-4, 1e-3 * temp_range)``, which is
+    unchanged, and does not materially widen it.
+    """
+    residual = abs(float(residual))
+    tolerance = float(tolerance)
+    if residual <= tolerance:
+        return True
+    return math.isclose(residual, tolerance, rel_tol=1e-9, abs_tol=1e-12)
+
+
+def _tetra_linear_gradient(corners, corner_temps):
+    """Compute temperature gradient using linear shape functions (4 corners).
+
+    Exact for linear temperature fields. Computes gradient by solving
+    the linear system for a*x + b*y + c*z + d = T at the 4 corners.
+
+    Parameters
+    ----------
+    corners : list[tuple[float, float, float]]
+        4 corner coordinates [(x1,y1,z1), (x2,y2,z2), (x3,y3,z3), (x4,y4,z4)].
+    corner_temps : list[float]
+        4 corner temperatures [T1, T2, T3, T4].
+
+    Returns
+    -------
+    tuple[float, float, float]
+        Gradient components (dT/dx, dT/dy, dT/dz).
+    """
+    import math as _math
+    (x1, y1, z1), (x2, y2, z2), (x3, y3, z3), (x4, y4, z4) = corners
+    T1, T2, T3, T4 = corner_temps
+
+    # Solve for gradient using the linear shape functions.
+    # The gradient is constant for a linear field.
+    # We use the formula: grad_T = inv(J)^T * grad_T_nat
+    # where J is the Jacobian from natural to physical coordinates.
+    # For linear shape functions: N1 = 1-xi-eta-zeta, N2 = xi, N3 = eta, N4 = zeta
+    # grad_T_nat = [T2-T1, T3-T1, T4-T1]
+    # J = [[x2-x1, x3-x1, x4-x1], [y2-y1, y3-y1, y4-y1], [z2-z1, z3-z1, z4-z1]]
+    # grad_T = inv(J)^T * [T2-T1, T3-T1, T4-T1]
+
+    # Jacobian matrix (3x3)
+    J11 = x2 - x1; J12 = x3 - x1; J13 = x4 - x1
+    J21 = y2 - y1; J22 = y3 - y1; J23 = y4 - y1
+    J31 = z2 - z1; J32 = z3 - z1; J33 = z4 - z1
+
+    # Determinant
+    detJ = (J11 * (J22 * J33 - J23 * J32)
+            - J12 * (J21 * J33 - J23 * J31)
+            + J13 * (J21 * J32 - J22 * J31))
+
+    if abs(detJ) < 1e-15:
+        raise ValueError("degenerate tetrahedron (zero Jacobian)")
+
+    # Inverse transpose of J
+    invJ = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    invJ[0][0] = (J22 * J33 - J23 * J32) / detJ
+    invJ[0][1] = (J13 * J32 - J12 * J33) / detJ
+    invJ[0][2] = (J12 * J23 - J13 * J22) / detJ
+    invJ[1][0] = (J23 * J31 - J21 * J33) / detJ
+    invJ[1][1] = (J11 * J33 - J13 * J31) / detJ
+    invJ[1][2] = (J13 * J21 - J11 * J23) / detJ
+    invJ[2][0] = (J21 * J32 - J22 * J31) / detJ
+    invJ[2][1] = (J12 * J31 - J11 * J32) / detJ
+    invJ[2][2] = (J11 * J22 - J12 * J21) / detJ
+
+    # Natural gradient (dT/dxi, dT/deta, dT/dzeta)
+    dT_dxi = T2 - T1
+    dT_deta = T3 - T1
+    dT_dzeta = T4 - T1
+
+    # Physical gradient = inv(J)^T * grad_natural
+    grad_T_x = invJ[0][0] * dT_dxi + invJ[1][0] * dT_deta + invJ[2][0] * dT_dzeta
+    grad_T_y = invJ[0][1] * dT_dxi + invJ[1][1] * dT_deta + invJ[2][1] * dT_dzeta
+    grad_T_z = invJ[0][2] * dT_dxi + invJ[1][2] * dT_deta + invJ[2][2] * dT_dzeta
+
+    return grad_T_x, grad_T_y, grad_T_z
+
+
+def _thermal_dc3d10_shape_functions_and_grads(xi, eta, zeta):
+    """DC3D10 quadratic shape functions and natural-coordinate derivatives.
+
+    Natural coordinates (xi, eta, zeta) with xi, eta, zeta >= 0 and
+    xi + eta + zeta <= 1. Node order is the CalculiX DC3D10 order:
+    c1 (0,0,0), c2 (1,0,0), c3 (0,1,0), c4 (0,0,1), then midside nodes
+    m12, m23, m31, m14, m24, m34. With barycentric coordinates
+    L1 = 1 - xi - eta - zeta, L2 = xi, L3 = eta, L4 = zeta:
+
+        N1 = L1*(2*L1-1)   N2 = L2*(2*L2-1)   N3 = L3*(2*L3-1)   N4 = L4*(2*L4-1)
+        N5 = 4*L1*L2       N6 = 4*L2*L3       N7 = 4*L3*L1
+        N8 = 4*L1*L4       N9 = 4*L2*L4       N10 = 4*L3*L4
+
+    Returns (N, dN_dxi, dN_deta, dN_dzeta), each a list of 10 floats.
+    """
+    x = float(xi)
+    y = float(eta)
+    z = float(zeta)
+    w = 1.0 - x - y - z
+
+    N = [
+        w * (1.0 - 2.0 * x - 2.0 * y - 2.0 * z),  # N1 = L1*(2L1-1)  c1
+        x * (2.0 * x - 1.0),                       # N2 = L2*(2L2-1)  c2
+        y * (2.0 * y - 1.0),                       # N3 = L3*(2L3-1)  c3
+        z * (2.0 * z - 1.0),                       # N4 = L4*(2L4-1)  c4
+        4.0 * x * w,                               # N5 = 4*L1*L2     m12
+        4.0 * x * y,                               # N6 = 4*L2*L3     m23
+        4.0 * y * w,                               # N7 = 4*L3*L1     m31
+        4.0 * w * z,                               # N8 = 4*L1*L4     m14
+        4.0 * x * z,                               # N9 = 4*L2*L4     m24
+        4.0 * y * z,                               # N10 = 4*L3*L4    m34
+    ]
+
+    # Derivatives wrt xi (x)
+    dN_dxi = [
+        1.0 - 4.0 * w,      # dN1/dxi  c1
+        4.0 * x - 1.0,      # dN2/dxi  c2
+        0.0,                # dN3/dxi  c3
+        0.0,                # dN4/dxi  c4
+        4.0 * (w - x),      # dN5/dxi  m12
+        4.0 * y,            # dN6/dxi  m23
+        -4.0 * y,           # dN7/dxi  m31
+        -4.0 * z,           # dN8/dxi  m14
+        4.0 * z,            # dN9/dxi  m24
+        0.0,                # dN10/dxi m34
+    ]
+
+    # Derivatives wrt eta (y)
+    dN_deta = [
+        1.0 - 4.0 * w,      # dN1/deta  c1
+        0.0,                # dN2/deta  c2
+        4.0 * y - 1.0,      # dN3/deta  c3
+        0.0,                # dN4/deta  c4
+        -4.0 * x,           # dN5/deta  m12
+        4.0 * x,            # dN6/deta  m23
+        4.0 * (w - y),      # dN7/deta  m31
+        -4.0 * z,           # dN8/deta  m14
+        0.0,                # dN9/deta  m24
+        4.0 * z,            # dN10/deta m34
+    ]
+
+    # Derivatives wrt zeta (z)
+    dN_dzeta = [
+        1.0 - 4.0 * w,      # dN1/dzeta  c1
+        0.0,                # dN2/dzeta  c2
+        0.0,                # dN3/dzeta  c3
+        4.0 * z - 1.0,      # dN4/dzeta  c4
+        -4.0 * x,           # dN5/dzeta  m12
+        0.0,                # dN6/dzeta  m23
+        -4.0 * y,           # dN7/dzeta  m31
+        4.0 * (w - z),      # dN8/dzeta  m14
+        4.0 * x,            # dN9/dzeta  m24
+        4.0 * y,            # dN10/dzeta m34
+    ]
+
+    return N, dN_dxi, dN_deta, dN_dzeta
+
+
+def _thermal_dc3d10_physical_to_natural(phys_pt, tet_coords_ccx, max_iter=20, tol=1e-12):
+    """Map a physical point to DC3D10 natural coordinates (xi, eta, zeta).
+
+    tet_coords_ccx: 10 node coordinates in CalculiX DC3D10 order.
+    Jacobian convention: J[i][j] = dx_j/dxi_i, i.e. rows are the natural
+    directions (xi, eta, zeta) and columns the physical directions
+    (x, y, z). The Newton correction solves J^T * delta = f for the
+    physical residual f, i.e. delta = J^{-T} * f. This is the transpose
+    solve relative to the physical-gradient system g_x = J^{-1} * g_xi
+    used by the cross-section gradient, because the two systems are
+    transposes of each other.
+
+    Raises ValueError on non-finite input, a degenerate element, a
+    singular Newton Jacobian, or non-convergence within max_iter
+    iterations. Never returns an unconverged estimate silently.
+    """
+    if len(tet_coords_ccx) != 10:
+        raise ValueError("tet_coords_ccx must contain exactly 10 nodes")
+    try:
+        x_target = float(phys_pt[0]); y_target = float(phys_pt[1]); z_target = float(phys_pt[2])
+        coords = [(float(c[0]), float(c[1]), float(c[2])) for c in tet_coords_ccx]
+    except (TypeError, ValueError, IndexError) as exc:
+        raise ValueError("invalid point or tetrahedron coordinates") from exc
+    if not (math.isfinite(x_target) and math.isfinite(y_target) and math.isfinite(z_target)):
+        raise ValueError("phys_pt must be finite")
+    for idx, c in enumerate(coords):
+        if not (math.isfinite(c[0]) and math.isfinite(c[1]) and math.isfinite(c[2])):
+            raise ValueError("tetrahedron node %d has non-finite coordinates" % idx)
+
+    corners = coords[:4]
+    (x1, y1, z1), (x2, y2, z2), (x3, y3, z3), (x4, y4, z4) = corners
+
+    # Initial guess from the linear corner map.
+    J11 = x2 - x1; J12 = x3 - x1; J13 = x4 - x1
+    J21 = y2 - y1; J22 = y3 - y1; J23 = y4 - y1
+    J31 = z2 - z1; J32 = z3 - z1; J33 = z4 - z1
+    detJ_lin = (J11 * (J22 * J33 - J23 * J32)
+                - J12 * (J21 * J33 - J23 * J31)
+                + J13 * (J21 * J32 - J22 * J31))
+    if abs(detJ_lin) < 1e-15:
+        raise ValueError("degenerate_tetrahedron: corner Jacobian is singular")
+    xi = ((J22 * J33 - J23 * J32) * (x_target - x1)
+          + (J13 * J32 - J12 * J33) * (y_target - y1)
+          + (J12 * J23 - J13 * J22) * (z_target - z1)) / detJ_lin
+    eta = ((J23 * J31 - J21 * J33) * (x_target - x1)
+           + (J11 * J33 - J13 * J31) * (y_target - y1)
+           + (J13 * J21 - J11 * J23) * (z_target - z1)) / detJ_lin
+    zeta = ((J21 * J32 - J22 * J31) * (x_target - x1)
+            + (J12 * J31 - J11 * J32) * (y_target - y1)
+            + (J11 * J22 - J12 * J21) * (z_target - z1)) / detJ_lin
+
+    # Clamp to valid range
+    xi = max(0.0, min(1.0, xi))
+    eta = max(0.0, min(1.0 - xi, eta))
+    zeta = max(0.0, min(1.0 - xi - eta, zeta))
+
+    # Straight-sided element (midside nodes at exact midpoints): the
+    # linear corner map is exact, so no iteration is needed.
+    is_linear = True
+    for ((i, j), mid_idx) in [
+        ((0, 1), 4), ((1, 2), 5), ((2, 0), 6),
+        ((0, 3), 7), ((1, 3), 8), ((2, 3), 9)
+    ]:
+        pi = corners[i]; pj = corners[j]
+        mid_expected = ((pi[0] + pj[0]) * 0.5, (pi[1] + pj[1]) * 0.5, (pi[2] + pj[2]) * 0.5)
+        mid_actual = coords[mid_idx]
+        if math.sqrt((mid_expected[0] - mid_actual[0]) ** 2
+                     + (mid_expected[1] - mid_actual[1]) ** 2
+                     + (mid_expected[2] - mid_actual[2]) ** 2) > 1e-9:
+            is_linear = False
+            break
+    if is_linear:
+        return xi, eta, zeta
+
+    def _residual(xi_, eta_, zeta_):
+        N, dN_dxi, dN_deta, dN_dzeta = _thermal_dc3d10_shape_functions_and_grads(xi_, eta_, zeta_)
+        x = sum(N[a] * coords[a][0] for a in range(10))
+        y = sum(N[a] * coords[a][1] for a in range(10))
+        z = sum(N[a] * coords[a][2] for a in range(10))
+        return (x - x_target, y - y_target, z - z_target), (dN_dxi, dN_deta, dN_dzeta)
+
+    # Newton-Raphson iteration
+    for _ in range(max_iter):
+        (fx, fy, fz), (dN_dxi, dN_deta, dN_dzeta) = _residual(xi, eta, zeta)
+        if math.sqrt(fx * fx + fy * fy + fz * fz) < tol:
+            return xi, eta, zeta
+
+        # Jacobian with J[i][j] = dx_j/dxi_i: row i holds the physical
+        # position derivatives w.r.t. the i-th natural coordinate.
+        J = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        for a in range(10):
+            xa, ya, za = coords[a]
+            J[0][0] += dN_dxi[a] * xa
+            J[0][1] += dN_dxi[a] * ya
+            J[0][2] += dN_dxi[a] * za
+            J[1][0] += dN_deta[a] * xa
+            J[1][1] += dN_deta[a] * ya
+            J[1][2] += dN_deta[a] * za
+            J[2][0] += dN_dzeta[a] * xa
+            J[2][1] += dN_dzeta[a] * ya
+            J[2][2] += dN_dzeta[a] * za
+
+        detJ = (J[0][0] * (J[1][1] * J[2][2] - J[1][2] * J[2][1])
+                - J[0][1] * (J[1][0] * J[2][2] - J[1][2] * J[2][0])
+                + J[0][2] * (J[1][0] * J[2][1] - J[1][1] * J[2][0]))
+        if abs(detJ) < 1e-15:
+            raise ValueError(
+                "degenerate_jacobian: Newton Jacobian is singular (|detJ| = %.3e)" % abs(detJ))
+
+        invJ = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        invJ[0][0] = (J[1][1] * J[2][2] - J[1][2] * J[2][1]) / detJ
+        invJ[0][1] = (J[0][2] * J[2][1] - J[0][1] * J[2][2]) / detJ
+        invJ[0][2] = (J[0][1] * J[1][2] - J[0][2] * J[1][1]) / detJ
+        invJ[1][0] = (J[1][2] * J[2][0] - J[1][0] * J[2][2]) / detJ
+        invJ[1][1] = (J[0][0] * J[2][2] - J[0][2] * J[2][0]) / detJ
+        invJ[1][2] = (J[0][2] * J[1][0] - J[0][0] * J[1][2]) / detJ
+        invJ[2][0] = (J[1][0] * J[2][1] - J[1][1] * J[2][0]) / detJ
+        invJ[2][1] = (J[0][1] * J[2][0] - J[0][0] * J[2][1]) / detJ
+        invJ[2][2] = (J[0][0] * J[1][1] - J[0][1] * J[1][0]) / detJ
+
+        # Newton correction solves J^T * delta = f, i.e. delta = J^{-T} * f.
+        dxi = invJ[0][0] * fx + invJ[1][0] * fy + invJ[2][0] * fz
+        deta = invJ[0][1] * fx + invJ[1][1] * fy + invJ[2][1] * fz
+        dzeta = invJ[0][2] * fx + invJ[1][2] * fy + invJ[2][2] * fz
+
+        xi -= dxi
+        eta -= deta
+        zeta -= dzeta
+
+        # Clamp to valid domain
+        xi = max(0.0, min(1.0, xi))
+        eta = max(0.0, min(1.0 - xi, eta))
+        zeta = max(0.0, min(1.0 - xi - eta, zeta))
+
+    # Fail closed: verify the final iterate before returning it.
+    (fx, fy, fz), _ = _residual(xi, eta, zeta)
+    residual = math.sqrt(fx * fx + fy * fy + fz * fz)
+    if residual < tol:
+        return xi, eta, zeta
+    raise ValueError(
+        "physical_to_natural_nonconverged: residual %.3e mm after %d iterations (tol %.3e)"
+        % (residual, max_iter, tol))
+
+
+def _thermal_cross_section_heat_rate(nodes, tetrahedra, temperatures, conductivity, plane_origin, plane_normal):
+    """Compute heat rate through a planar cross-section of a DC3D10 thermal mesh.
+
+    Uses full quadratic DC3D10 temperature interpolation with all ten nodes per
+    element. Gmsh type-11 MSH output: [c1, c2, c3, c4, m12, m23, m31, m14, m34, m24]
+    CCX DC3D10 expects standard:    [c1, c2, c3, c4, m12, m23, m31, m14, m24, m34]
+    Permutation (0,1,2,3,4,5,6,7,9,8) applied via _GMSH_TO_CCX_DC3D10.
+
+    Parameters
+    ----------
+    nodes : dict[int, tuple[float, float, float]]
+        Mesh node coordinates keyed by node tag (Gmsh/CalculiX node IDs).
+    tetrahedra : list[dict]
+        Tetrahedra from _fem_parse_gmsh_msh, each with "nodes" (list of 10 node
+        tags in Gmsh order) and "tag" (element tag).
+    temperatures : dict[int, float]
+        Nodal temperatures keyed by node tag (from FRD NDTEMP block).
+    conductivity : float
+        Isotropic thermal conductivity (W/(mm·K)), positive finite.
+    plane_origin : tuple[float, float, float]
+        A point on the cross-section plane (mm).
+    plane_normal : tuple[float, float, float]
+        Unit normal vector of the cross-section plane.
+
+    Returns
+    -------
+    dict
+        {"heat_rate": float, "section_area": float, "intersected_elements": int,
+         "intersection_triangles": int}
+        Heat rate follows Fourier's law: q = -k * grad(T), signed as Q = ∫ q·n dA
+        where n is plane_normal. Positive Q means heat flows in the direction of
+        plane_normal.
+
+    Raises
+    ------
+    ValueError
+        On invalid or non-finite inputs, degenerate/singular Jacobians,
+        failed physical-to-natural conversion, unsupported section
+        topology, degenerate section triangles, or curved
+        (projected-midside) elements, which are rejected rather than
+        approximated. Tangent/no-intersection elements contribute nothing
+        and are not errors.
+    """
+    import math as _math
+
+    # Validate inputs
+    if not isinstance(nodes, dict) or not nodes:
+        raise ValueError("nodes must be a non-empty dict")
+    if not isinstance(tetrahedra, (list, tuple)) or not tetrahedra:
+        raise ValueError("tetrahedra must be a non-empty list")
+    if not isinstance(temperatures, dict) or not temperatures:
+        raise ValueError("temperatures must be a non-empty dict")
+    try:
+        k = float(conductivity)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("conductivity must be a finite number") from exc
+    if not _math.isfinite(k) or k <= 0.0:
+        raise ValueError("conductivity must be a positive finite number")
+
+    try:
+        px, py, pz = float(plane_origin[0]), float(plane_origin[1]), float(plane_origin[2])
+        nx, ny, nz = float(plane_normal[0]), float(plane_normal[1]), float(plane_normal[2])
+    except (TypeError, ValueError, IndexError) as exc:
+        raise ValueError("plane_origin and plane_normal must be 3-element sequences") from exc
+
+    if not (_math.isfinite(px) and _math.isfinite(py) and _math.isfinite(pz)):
+        raise ValueError("plane_origin must be finite")
+    if not (_math.isfinite(nx) and _math.isfinite(ny) and _math.isfinite(nz)):
+        raise ValueError("plane_normal must be finite")
+
+    nlen = _math.sqrt(nx * nx + ny * ny + nz * nz)
+    if nlen == 0.0 or abs(nlen - 1.0) > 1e-9:
+        raise ValueError("plane_normal must be a unit vector")
+
+    # Verify all tetrahedra have 10 nodes and all nodes exist
+    node_ids_set = set(nodes.keys())
+    temp_ids_set = set(temperatures.keys())
+    for tet in tetrahedra:
+        tet_nodes = tet.get("nodes", [])
+        if len(tet_nodes) != 10:
+            raise ValueError("tetrahedron %s must have exactly 10 nodes" % tet.get("tag"))
+        missing = [nid for nid in tet_nodes if nid not in node_ids_set]
+        if missing:
+            raise ValueError("tetrahedron %s references missing nodes: %s" % (tet.get("tag"), missing))
+        missing_temp = [nid for nid in tet_nodes if nid not in temp_ids_set]
+        if missing_temp:
+            raise ValueError("missing temperatures for nodes: %s" % missing_temp)
+        for nid in tet_nodes:
+            try:
+                cx, cy, cz = nodes[nid]
+                finite_coords = (_math.isfinite(float(cx)) and _math.isfinite(float(cy))
+                                 and _math.isfinite(float(cz)))
+                finite_temp = _math.isfinite(float(temperatures[nid]))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("node %s has invalid coordinate/temperature data" % nid) from exc
+            if not finite_coords:
+                raise ValueError("node %s has non-finite coordinates" % nid)
+            if not finite_temp:
+                raise ValueError("node %s has non-finite temperature" % nid)
+
+    # Gmsh type-11 node order: [c1, c2, c3, c4, m12, m23, m31, m14, m34, m24]
+    # CCX DC3D10 standard order: [c1, c2, c3, c4, m12, m23, m31, m14, m24, m34]
+    # Permutation swaps the last two midside nodes (m34<->m24).
+    # Module-level _GMSH_TO_CCX_DC3D10 = (0,1,2,3,4,5,6,7,9,8) is the verified mapping.
+
+    # DC3D10 quadratic shape functions and their derivatives in natural coordinates (xi, eta, zeta)
+    # Natural coordinates: xi, eta, zeta in [0,1], xi+eta+zeta <= 1
+    # Node order (CalculiX DC3D10 standard, after _GMSH_TO_CCX_DC3D10 permutation):
+    # 1: c1 (0,0,0), 2: c2 (1,0,0), 3: c3 (0,1,0), 4: c4 (0,0,1)
+    # 5: m12 (edge 1-2), 6: m23 (edge 2-3), 7: m31 (edge 3-1)
+    # 8: m14 (edge 1-4), 9: m24 (edge 2-4), 10: m34 (edge 3-4)
+    #
+    # Shape functions (L1=1-xi-eta-zeta, L2=xi, L3=eta, L4=zeta):
+    # N1 = L1*(2L1-1)                    # c1
+    # N2 = L2*(2L2-1)                    # c2
+    # N3 = L3*(2L3-1)                    # c3
+    # N4 = L4*(2L4-1)                    # c4
+    # N5 = 4*L1*L2                       # m12
+    # N6 = 4*L2*L3                       # m23
+    # N7 = 4*L3*L1                       # m31
+    # N8 = 4*L1*L4                       # m14
+    # N9 = 4*L2*L4                       # m24
+    # N10 = 4*L3*L4                      # m34
+
+    def _tetra_jacobian_and_grad(xi, eta, zeta, tet_coords_ccx, tet_temps_ccx):
+        """Compute physical gradient of temperature at (xi, eta, zeta).
+
+        tet_coords_ccx: list of 10 (x,y,z) tuples in CalculiX DC3D10 order.
+        tet_temps_ccx: list of 10 temperature values in CalculiX DC3D10 order.
+        Returns (grad_T_x, grad_T_y, grad_T_z, detJ).
+        """
+        N, dN_dxi, dN_deta, dN_dzeta = _thermal_dc3d10_shape_functions_and_grads(xi, eta, zeta)
+
+        J = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        for a in range(10):
+            xa, ya, za = tet_coords_ccx[a]
+            J[0][0] += dN_dxi[a] * xa
+            J[0][1] += dN_dxi[a] * ya
+            J[0][2] += dN_dxi[a] * za
+            J[1][0] += dN_deta[a] * xa
+            J[1][1] += dN_deta[a] * ya
+            J[1][2] += dN_deta[a] * za
+            J[2][0] += dN_dzeta[a] * xa
+            J[2][1] += dN_dzeta[a] * ya
+            J[2][2] += dN_dzeta[a] * za
+
+        detJ = (J[0][0] * (J[1][1] * J[2][2] - J[1][2] * J[2][1])
+                - J[0][1] * (J[1][0] * J[2][2] - J[1][2] * J[2][0])
+                + J[0][2] * (J[1][0] * J[2][1] - J[1][1] * J[2][0]))
+
+        if abs(detJ) < 1e-15:
+            raise ValueError(
+                "degenerate_jacobian: element Jacobian is singular (|detJ| = %.3e)" % abs(detJ))
+
+        invJ = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        invJ[0][0] = (J[1][1] * J[2][2] - J[1][2] * J[2][1]) / detJ
+        invJ[0][1] = (J[0][2] * J[2][1] - J[0][1] * J[2][2]) / detJ
+        invJ[0][2] = (J[0][1] * J[1][2] - J[0][2] * J[1][1]) / detJ
+        invJ[1][0] = (J[1][2] * J[2][0] - J[1][0] * J[2][2]) / detJ
+        invJ[1][1] = (J[0][0] * J[2][2] - J[0][2] * J[2][0]) / detJ
+        invJ[1][2] = (J[0][2] * J[1][0] - J[0][0] * J[1][2]) / detJ
+        invJ[2][0] = (J[1][0] * J[2][1] - J[1][1] * J[2][0]) / detJ
+        invJ[2][1] = (J[0][1] * J[2][0] - J[0][0] * J[2][1]) / detJ
+        invJ[2][2] = (J[0][0] * J[1][1] - J[0][1] * J[1][0]) / detJ
+
+        dT_dxi = dT_deta = dT_dzeta = 0.0
+        for a in range(10):
+            T = tet_temps_ccx[a]
+            dT_dxi += dN_dxi[a] * T
+            dT_deta += dN_deta[a] * T
+            dT_dzeta += dN_dzeta[a] * T
+
+        # J[i][j] = dx_j/dxi_i (rows = natural directions), so
+        # g_nat = J * g_x and therefore g_x = J^{-1} * g_nat (no transpose).
+        grad_T_x = invJ[0][0] * dT_dxi + invJ[0][1] * dT_deta + invJ[0][2] * dT_dzeta
+        grad_T_y = invJ[1][0] * dT_dxi + invJ[1][1] * dT_deta + invJ[1][2] * dT_dzeta
+        grad_T_z = invJ[2][0] * dT_dxi + invJ[2][1] * dT_deta + invJ[2][2] * dT_dzeta
+
+        return grad_T_x, grad_T_y, grad_T_z, detJ
+
+    # Plane intersection helpers
+    def _plane_distance(p):
+        """Signed distance from point p to plane."""
+        return (p[0] - px) * nx + (p[1] - py) * ny + (p[2] - pz) * nz
+
+    # Tetrahedron edges in CalculiX DC3D10 node order (corner indices 0-3)
+    # Corners: 0,1,2,3. Edges: 0-1, 1-2, 2-0, 0-3, 1-3, 2-3
+    _TET_EDGES = [(0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)]
+
+    # Quadrature points for triangle integration (4-point rule, exact for degree 2)
+    # Barycentric coordinates (u, v, w) with u+v+w=1
+    _TRI_QUAD_BARY = [
+        (1.0/3.0, 1.0/3.0, 1.0/3.0),  # centroid
+        (0.6, 0.2, 0.2),              # Dunavant degree-2 points
+        (0.2, 0.6, 0.2),
+        (0.2, 0.2, 0.6),
+    ]
+    _TRI_QUAD_WEIGHTS = [-27.0/48.0, 25.0/48.0, 25.0/48.0, 25.0/48.0]
+
+    total_heat_rate = 0.0
+    total_section_area = 0.0
+    intersected_count = 0
+    triangle_count = 0
+
+    for tet in tetrahedra:
+        tet_nodes_gmsh = tet["nodes"]
+        tet_node_tags_ccx = [tet_nodes_gmsh[i] for i in _GMSH_TO_CCX_DC3D10]
+        tet_coords_ccx = [nodes[nid] for nid in tet_node_tags_ccx]
+        tet_temps_ccx = [temperatures[nid] for nid in tet_node_tags_ccx]
+        corners = tet_coords_ccx[:4]
+
+        dists = [_plane_distance(c) for c in corners]
+
+        pos = sum(1 for d in dists if d > 1e-12)
+        neg = sum(1 for d in dists if d < -1e-12)
+        if pos == 4 or neg == 4:
+            continue
+
+        # Natural coords of corners in CalculiX DC3D10 convention:
+        # Vertex 1: (0,0,0), Vertex 2: (1,0,0), Vertex 3: (0,1,0), Vertex 4: (0,0,1)
+        corner_nat = [
+            (0.0, 0.0, 0.0),  # c1
+            (1.0, 0.0, 0.0),  # c2
+            (0.0, 1.0, 0.0),  # c3
+            (0.0, 0.0, 1.0),  # c4
+        ]
+
+        edge_nat_points = {}
+        has_crossing = False
+        for (i, j) in _TET_EDGES:
+            pi = corners[i]
+            pj = corners[j]
+            di = dists[i]
+            dj = dists[j]
+            if di * dj < 0.0:
+                # Proper crossing: plane passes through edge interior
+                has_crossing = True
+                t = di / (di - dj)
+                pt = (pi[0] + t * (pj[0] - pi[0]),
+                      pi[1] + t * (pj[1] - pi[1]),
+                      pi[2] + t * (pj[2] - pi[2]))
+                nat = (corner_nat[i][0] + t * (corner_nat[j][0] - corner_nat[i][0]),
+                       corner_nat[i][1] + t * (corner_nat[j][1] - corner_nat[i][1]),
+                       corner_nat[i][2] + t * (corner_nat[j][2] - corner_nat[i][2]))
+                edge_nat_points[(i, j)] = [(pt, nat)]
+            elif di == 0.0 and dj == 0.0:
+                # Edge lies in plane - include both endpoints
+                edge_nat_points[(i, j)] = [(pi, corner_nat[i]), (pj, corner_nat[j])]
+
+        # If no proper crossing edges, this is a tangent intersection: the
+        # plane touches the element at a vertex/edge/face without cutting
+        # it, so the element contributes no section area. This valid case
+        # is explicitly ignored, unlike the unsupported/invalid
+        # intersections that raise below.
+        if not has_crossing:
+            continue
+
+        # Curved (projected-midside) elements are rejected rather than
+        # approximated by their straight corner-edge polygon: section
+        # topology for curved edges is not implemented.
+        for ((i, j), mid_idx) in [
+            ((0, 1), 4), ((1, 2), 5), ((2, 0), 6),
+            ((0, 3), 7), ((1, 3), 8), ((2, 3), 9)
+        ]:
+            pi = corners[i]; pj = corners[j]
+            mid_expected = ((pi[0] + pj[0]) * 0.5, (pi[1] + pj[1]) * 0.5, (pi[2] + pj[2]) * 0.5)
+            mid_actual = tet_coords_ccx[mid_idx]
+            deviation = _math.sqrt((mid_expected[0] - mid_actual[0]) ** 2
+                                   + (mid_expected[1] - mid_actual[1]) ** 2
+                                   + (mid_expected[2] - mid_actual[2]) ** 2)
+            if deviation > 1e-9:
+                raise ValueError(
+                    "curved_tetrahedron_unsupported: element %s midside node %s "
+                    "deviates from the edge midpoint by %.3e mm"
+                    % (tet.get("tag"), tet_node_tags_ccx[mid_idx], deviation))
+
+        # Also include vertices that lie exactly on the plane (they are polygon vertices)
+        for i in range(4):
+            if abs(dists[i]) <= 1e-12:
+                # Check if this vertex is between crossing edges
+                # (i.e., connected to at least two crossing edges)
+                crossing_count = 0
+                for (ei, ej) in _TET_EDGES:
+                    if ei == i or ej == i:
+                        di = dists[ei]
+                        dj = dists[ej]
+                        if di * dj < 0.0:
+                            crossing_count += 1
+                if crossing_count >= 2:
+                    edge_nat_points[('vertex', i)] = [(corners[i], corner_nat[i])]
+
+        all_pts = []
+        for pts in edge_nat_points.values():
+            for pt, nat in pts:
+                found = False
+                for existing_pt, existing_nat in all_pts:
+                    if _math.sqrt((pt[0]-existing_pt[0])**2 + (pt[1]-existing_pt[1])**2 + (pt[2]-existing_pt[2])**2) < 1e-9:
+                        found = True
+                        break
+                if not found:
+                    all_pts.append((pt, nat))
+
+        if len(all_pts) < 3:
+            raise ValueError(
+                "unsupported_section_topology: element %s has %d distinct "
+                "section points (expected at least 3)"
+                % (tet.get("tag"), len(all_pts)))
+
+        # Build orthonormal basis (u, v) in the plane
+        if abs(nx) > 0.9:
+            ux, uy, uz = 0.0, 1.0, 0.0
+        else:
+            ux, uy, uz = 1.0, 0.0, 0.0
+        dot = ux * nx + uy * ny + uz * nz
+        ux -= dot * nx
+        uy -= dot * ny
+        uz -= dot * nz
+        ulen = _math.sqrt(ux * ux + uy * uy + uz * uz)
+        if ulen < 1e-12:
+            ux, uy, uz = 0.0, 0.0, 1.0
+            dot = ux * nx + uy * ny + uz * nz
+            ux -= dot * nx
+            uy -= dot * ny
+            uz -= dot * nz
+            ulen = _math.sqrt(ux * ux + uy * uy + uz * uz)
+        ux, uy, uz = ux / ulen, uy / ulen, uz / ulen
+        vx = ny * uz - nz * uy
+        vy = nz * ux - nx * uz
+        vz = nx * uy - ny * ux
+
+        def _to_uv(pt):
+            dx = pt[0] - px
+            dy = pt[1] - py
+            dz = pt[2] - pz
+            return (dx * ux + dy * uy + dz * uz, dx * vx + dy * vy + dz * vz)
+
+        all_pts_uv = [(_to_uv(pt), pt, nat) for pt, nat in all_pts]
+
+        cx_uv = sum(u for u, v in [uv for uv, pt, nat in all_pts_uv]) / len(all_pts_uv)
+        cy_uv = sum(v for u, v in [uv for uv, pt, nat in all_pts_uv]) / len(all_pts_uv)
+        all_pts_with_angle = []
+        for uv, pt, nat in all_pts_uv:
+            angle = _math.atan2(uv[1] - cy_uv, uv[0] - cx_uv)
+            all_pts_with_angle.append((angle, uv, pt, nat))
+        all_pts_with_angle.sort(key=lambda x: x[0])
+
+        ordered = [(pt, nat) for angle, uv, pt, nat in all_pts_with_angle]
+
+        if len(ordered) == 3:
+            tris = [ordered]
+        elif len(ordered) == 4:
+            tris = [
+                [ordered[0], ordered[1], ordered[2]],
+                [ordered[0], ordered[2], ordered[3]],
+            ]
+        else:
+            raise ValueError(
+                "unsupported_section_topology: element %s section has %d points "
+                "(expected a triangle or quadrilateral)"
+                % (tet.get("tag"), len(ordered)))
+
+        element_contributed = False
+        for tri in tris:
+            (p1, nat1), (p2, nat2), (p3, nat3) = tri
+
+            v1 = (p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2])
+            v2 = (p3[0] - p1[0], p3[1] - p1[1], p3[2] - p1[2])
+            cx_ = v1[1] * v2[2] - v1[2] * v2[1]
+            cy_ = v1[2] * v2[0] - v1[0] * v2[2]
+            cz_ = v1[0] * v2[1] - v1[1] * v2[0]
+            tri_area = 0.5 * _math.sqrt(cx_ * cx_ + cy_ * cy_ + cz_ * cz_)
+
+            if tri_area < 1e-15:
+                raise ValueError(
+                    "degenerate_section_triangle: element %s section triangle "
+                    "area %.3e mm^2 is degenerate" % (tet.get("tag"), tri_area))
+
+            triangle_count += 1
+            element_contributed = True
+            total_section_area += tri_area
+
+            # Quadrature integration over triangle using 4-point rule (exact for degree 2)
+            tri_heat_rate = 0.0
+
+            # Fast path (exact constant linear gradient) additionally
+            # requires a linear temperature field: every midside temperature
+            # must match the linear interpolation of its corner pair within
+            # tolerance. Geometric straightness was already enforced above
+            # (curved elements are rejected), so only the temperature field
+            # is classified here.
+            is_linear_field = True
+
+            if is_linear_field:
+                corner_temps = tet_temps_ccx[:4]
+                T1, T2, T3, T4 = corner_temps
+                temp_range = max(corner_temps) - min(corner_temps)
+                if temp_range < 1e-12:
+                    temp_range = 1.0
+                # Authoritative tolerance for midside-temperature linearity.
+                # Measured against real CalculiX output on linear slab fields:
+                # max absolute residual ~2e-3 K at temp_range=50 K (0.1% of range).
+                # This tolerance provides a >20x margin over observed solver noise
+                # while still rejecting genuinely nonlinear fields.
+                field_tol = max(1e-4, 1e-3 * temp_range)
+
+                midside_checks = [
+                    (4, 0.5 * T1 + 0.5 * T2),
+                    (5, 0.5 * T2 + 0.5 * T3),
+                    (6, 0.5 * T3 + 0.5 * T1),
+                    (7, 0.5 * T1 + 0.5 * T4),
+                    (8, 0.5 * T2 + 0.5 * T4),
+                    (9, 0.5 * T3 + 0.5 * T4),
+                ]
+                for mid_idx, T_linear in midside_checks:
+                    T_actual = tet_temps_ccx[mid_idx]
+                    if not _thermal_midside_residual_within_tolerance(
+                        abs(T_actual - T_linear), field_tol
+                    ):
+                        is_linear_field = False
+                        break
+
+            tri_heat_rate = 0.0
+            for (u, v, w), weight in zip(_TRI_QUAD_BARY, _TRI_QUAD_WEIGHTS):
+                # Physical coordinates of quadrature point
+                qx_phys = u * p1[0] + v * p2[0] + w * p3[0]
+                qy_phys = u * p1[1] + v * p2[1] + w * p3[1]
+                qz_phys = u * p1[2] + v * p2[2] + w * p3[2]
+
+                if is_linear_field:
+                    # Use exact linear gradient (constant over element)
+                    grad_T_x, grad_T_y, grad_T_z = _tetra_linear_gradient(corners, tet_temps_ccx[:4])
+                else:
+                    # Map physical point to tetrahedron natural coordinates using Newton-Raphson
+                    xi, eta, zeta = _thermal_dc3d10_physical_to_natural(
+                        (qx_phys, qy_phys, qz_phys),
+                        tet_coords_ccx,
+                    )
+
+                    # Evaluate quadratic temperature gradient at this natural coordinate
+                    grad_T_x, grad_T_y, grad_T_z, _ = _tetra_jacobian_and_grad(
+                        xi, eta, zeta, tet_coords_ccx, tet_temps_ccx
+                    )
+
+                if not (_math.isfinite(grad_T_x) and _math.isfinite(grad_T_y)
+                        and _math.isfinite(grad_T_z)):
+                    raise ValueError(
+                        "non_finite_temperature_gradient: element %s" % tet.get("tag"))
+
+                # Heat flux and contribution
+                qx = -k * grad_T_x
+                qy = -k * grad_T_y
+                qz = -k * grad_T_z
+                q_dot_n = qx * nx + qy * ny + qz * nz
+                tri_heat_rate += q_dot_n * tri_area * weight
+
+            total_heat_rate += tri_heat_rate
+
+        if element_contributed:
+            intersected_count += 1
+
+    return {
+        "heat_rate": total_heat_rate,
+        "section_area": total_section_area,
+        "intersected_elements": intersected_count,
+        "intersection_triangles": triangle_count,
+    }
+
+
+
 def _thermal_compute_boundary_heat_rates(flux, cold_nodes, hot_nodes, cold_area, hot_area, cold_normal, hot_normal):
     import math as _math
     if not isinstance(flux, dict):
