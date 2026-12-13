@@ -13,7 +13,9 @@ def test_dc3d10_permutation():
     from freecad_mcp.freecad_bridge.runner import _thermal_dc3d10_ccx_nodes
     gmsh = list(range(1, 11))
     out = _thermal_dc3d10_ccx_nodes(gmsh)
-    assert out == [gmsh[i] for i in (0, 1, 2, 3, 4, 6, 7, 5, 8, 9)]
+    # Gmsh: [c1,c2,c3,c4,m12,m23,m31,m14,m34,m24] -> CCX: [c1,c2,c3,c4,m12,m23,m31,m14,m24,m34]
+    # Swap last two (indices 8<->9): m34<->m24
+    assert out == [gmsh[i] for i in (0, 1, 2, 3, 4, 5, 6, 7, 9, 8)]
 
 
 def test_dc3d10_invalid_length():

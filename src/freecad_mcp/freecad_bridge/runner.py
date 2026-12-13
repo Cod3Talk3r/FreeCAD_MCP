@@ -20789,7 +20789,7 @@ def _op_piping_calculate(params: dict[str, Any]) -> dict[str, Any]:
     return piping_calculate(params)
 
 
-_GMSH_TO_CCX_DC3D10 = (0, 1, 2, 3, 4, 6, 7, 5, 8, 9)
+_GMSH_TO_CCX_DC3D10 = (0, 1, 2, 3, 4, 5, 6, 7, 9, 8)
 
 
 def _thermal_dc3d10_ccx_nodes(gmsh_nodes):

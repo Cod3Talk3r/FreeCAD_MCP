@@ -133,7 +133,7 @@ def test_successful_assembly(tmp_path):
         "j = ei + 1\n"
         "while j < len(lines) and not lines[j].startswith('*'):\n"
         " elems.append(lines[j]); j += 1\n"
-        "perm = (0, 1, 2, 3, 4, 6, 7, 5, 8, 9)\n"
+        "perm = (0, 1, 2, 3, 4, 5, 6, 7, 9, 8)\n"
         "tets = dict((t['tag'], list(t['nodes'])) for t in mesh['tetrahedra'])\n"
         "assert len(elems) == len(tets) and elems, (len(elems), len(tets))\n"
         "for line in elems:\n"
