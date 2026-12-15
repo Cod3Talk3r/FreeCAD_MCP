@@ -7,6 +7,7 @@ module must import without FreeCAD installed.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ DEFAULT_SERVER_NAME = "freecad-mcp"
 
 #: Default per-operation timeout for the FreeCAD bridge, in seconds.
 DEFAULT_FREECAD_TIMEOUT_SECONDS = 60.0
+DEFAULT_DOCUMENT_QUEUE_TIMEOUT_SECONDS = 300.0
 
 #: Default controlled workspace directory (relative to the server working
 #: directory) in which all FreeCAD documents are stored.
@@ -88,6 +90,7 @@ class Settings:
     taiga_model: str | None = None
     taiga_device: str = DEFAULT_TAIGA_DEVICE
     taiga_source: str | None = DEFAULT_TAIGA_SOURCE
+    document_queue_timeout_seconds: float = DEFAULT_DOCUMENT_QUEUE_TIMEOUT_SECONDS
 
 
 def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
@@ -125,6 +128,17 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
             raise ValueError(f"{ENV_PREFIX}TIMEOUT_SECONDS must be a number (got {raw_timeout!r})") from exc
         if timeout <= 0:
             raise ValueError(f"{ENV_PREFIX}TIMEOUT_SECONDS must be positive (got {timeout})")
+
+    queue_timeout_name = f"{ENV_PREFIX}DOCUMENT_QUEUE_TIMEOUT_SECONDS"
+    raw_queue_timeout = env.get(queue_timeout_name, "").strip()
+    queue_timeout = DEFAULT_DOCUMENT_QUEUE_TIMEOUT_SECONDS
+    if raw_queue_timeout:
+        try:
+            queue_timeout = float(raw_queue_timeout)
+        except ValueError as exc:
+            raise ValueError(f"{queue_timeout_name} must be a positive finite number") from exc
+        if not math.isfinite(queue_timeout) or queue_timeout <= 0:
+            raise ValueError(f"{queue_timeout_name} must be a positive finite number")
 
     raw_taiga_python = env.get(f"{ENV_PREFIX}TAIGA_PYTHON")
     taiga_python = raw_taiga_python.strip() if raw_taiga_python else None
@@ -195,4 +209,5 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         taiga_build_timeout_seconds=taiga_build_timeout,
         taiga_episode_timeout_seconds=taiga_episode_timeout,
         taiga_source=taiga_source,
+        document_queue_timeout_seconds=queue_timeout,
     )

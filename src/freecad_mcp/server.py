@@ -11,6 +11,7 @@ from mcp.server.mcpserver import MCPServer
 
 from . import __version__
 from .config import Settings, load_settings
+from .document_queue import DocumentQueue
 from .tools import register_all
 
 INSTRUCTIONS = """\
@@ -42,6 +43,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
         version=__version__,
         instructions=INSTRUCTIONS,
         log_level=resolved.log_level,
+        middleware=[DocumentQueue(resolved.document_queue_timeout_seconds)],
     )
     register_all(server, resolved)
     return server

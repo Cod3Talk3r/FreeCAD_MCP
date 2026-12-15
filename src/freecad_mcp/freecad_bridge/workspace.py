@@ -36,7 +36,7 @@ if sys.platform == "win32":
     _KERNEL32 = _ct.windll.kernel32
     _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     _STILL_ACTIVE = 259
-    _ERROR_ACCESS_DENIED = 5
+    _ERROR_INVALID_PARAMETER = 87
 else:
     _KERNEL32 = None  # type: ignore[assignment]
 
@@ -223,9 +223,9 @@ def _is_process_alive_windows(pid: int) -> bool:
             _PROCESS_QUERY_LIMITED_INFORMATION, False, pid
         )
         if h == 0:
-            # GetLastError will be ERROR_ACCESS_DENIED (5) or similar;
-            # treat as "possibly alive" to avoid false reclamation.
-            return True
+            # A vanished PID yields ERROR_INVALID_PARAMETER. Access denied
+            # and all other failures still mean "possibly alive".
+            return _KERNEL32.GetLastError() != _ERROR_INVALID_PARAMETER
         ec = _ct.c_ulong()
         success = _KERNEL32.GetExitCodeProcess(h, _ct.byref(ec))
         _KERNEL32.CloseHandle(h)
@@ -259,6 +259,39 @@ def _is_process_alive(pid: int) -> bool:
     if sys.platform == "win32":
         return _is_process_alive_windows(pid)
     return _is_process_alive_unix(pid)
+
+
+def _reclaim_dead_lock(lock_path: Path, recorded_pid: int, pid: int) -> bool:
+    """Reclaim only the same stale file, with one reclaimer at a time."""
+    try:
+        with lock_path.open("r+", encoding="utf-8") as handle:
+            if sys.platform == "win32":
+                import msvcrt
+
+                # Lock a byte beyond the JSON so ordinary readers can still
+                # inspect ownership. Closing the handle releases the guard.
+                handle.seek(1 << 30)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                handle.seek(0)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            if not os.path.samestat(os.fstat(handle.fileno()), lock_path.stat()):
+                return False
+            data = json.load(handle)
+            if data.get("owner_pid") != recorded_pid or _is_process_alive(recorded_pid):
+                return False
+            data.update(owner_pid=pid, created_at=datetime.now(timezone.utc).isoformat(), reclaimed=True)
+            handle.seek(0)
+            json.dump(data, handle, indent=2)
+            handle.truncate()
+            return True
+    except (OSError, ValueError):
+        # A concurrent reclaimer, a disappeared file, or invalid contents
+        # must never grant ownership to this contender.
+        return False
 
 
 def try_acquire_lock(
@@ -375,16 +408,10 @@ def try_acquire_lock(
         }
 
     # Case 3: owner is dead → reclaim the lock
-    lock_data["owner_pid"] = pid
-    lock_data["created_at"] = datetime.now(timezone.utc).isoformat()
-    lock_data["reclaimed"] = True
-    try:
-        lock_path.write_text(json.dumps(lock_data, indent=2), encoding="utf-8")
-    except OSError as exc:
-        # Failed to write lock file → cannot acquire, report error
+    if not _reclaim_dead_lock(lock_path, int(recorded_pid), pid):
         return {
-            "status": "error",
-            "error": f"could not write lock file: {exc}",
+            "status": "locked",
+            "error": "document lock changed or could not be reclaimed safely",
             "lock_file": str(lock_path),
         }
     return {"status": "acquired", "lock": {"path": str(lock_path), "written": True, "reclaimed": True}}

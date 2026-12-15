@@ -2,6 +2,11 @@
 
 ## Latest verified state
 
+- 2026-12-15: MCP document tools queue by resolved workspace and normalized
+  document ID before starting FreeCAD; FIFO is local to one MCP server, and the
+  child file lock still arbitrates access across processes. `fem_inspect`
+  bypasses the queue and does not provide a transactional snapshot.
+
 - HEAD: `44f994e` — feat(sketch): add geometry deletion (branch `feat/freecad-mcp`).
 - Working tree contains uncommitted sketch geometry tools, the verified
   `sketch_edit_line` fix, and the verified `sketch_edit_ellipse` orientation

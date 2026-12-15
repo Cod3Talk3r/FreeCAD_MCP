@@ -17,6 +17,11 @@
 
 ## Verified results
 
+- 2026-12-15: `tests/test_document_queue.py` covers FIFO, independent keys,
+  cancellation, deadlines, and release on failure. Its real Windows FreeCAD
+  stdio test passed with four concurrent same-document reads, live external
+  lock rejection, and recovery after a subprocess died holding the lock.
+
 - 2026-11-18 (M20 Phase 4B, Windows FreeCAD 1.1.4 `R20260928` + local Taiga-S1
   model, offline): `taiga_benchmark` native episodes -> **B1–B5 all
   `geometry_success`** (5/5). B1, B2, B3, B4 and B5 passed independent analytic

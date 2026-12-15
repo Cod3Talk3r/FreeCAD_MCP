@@ -12,6 +12,7 @@ import sys
 import textwrap
 from pathlib import Path
 
+import sys
 import pytest
 
 from freecad_mcp.config import Settings
@@ -266,6 +267,7 @@ def test_windows_target_translates_default_workspace_when_env_unset(
     assert captured["env"][bridge_module.WORKSPACE_ENV] == "C:\\default\\workspace"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only workspace translation")
 def test_native_target_does_not_translate_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     runner = _write_envelope_runner(tmp_path, '{"ok": true, "result": {}}')
     captured = _capture_run(monkeypatch)

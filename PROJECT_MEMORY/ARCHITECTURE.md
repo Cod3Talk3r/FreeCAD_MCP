@@ -8,6 +8,10 @@ FreeCAD. GUI and in-process execution are not implemented.
 
 - `src/freecad_mcp/server.py` — MCP server construction and stdio entry point;
   never imports FreeCAD.
+- `src/freecad_mcp/document_queue.py` — async MCP admission before worker or
+  child launch; cancellable FIFO tickets reserve all named documents together.
+  The queue wait limit (`FREECAD_MCP_DOCUMENT_QUEUE_TIMEOUT_SECONDS`, default
+  300 s) is independent of bridge execution time. File locks remain authoritative.
 - `src/freecad_mcp/config.py` — environment-based (`FREECAD_MCP_*`) settings with
   safe defaults; fails fast on invalid values.
 - `src/freecad_mcp/tools/` — MCP tool definitions and typed input validation
