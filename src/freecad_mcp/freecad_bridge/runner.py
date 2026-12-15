@@ -19,10 +19,95 @@ import json
 import math
 import os
 import sys
+import subprocess
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+
+# Process tree management for reliable solver process termination on Windows.
+# Imported lazily inside helpers to avoid import-time side effects.
+def _get_process_tree_runner():
+    """Get the process tree runner function, importing lazily."""
+    try:
+        from .process_tree import run_with_job_object, win32_available
+        return run_with_job_object, win32_available
+    except Exception:
+        return None, False
+
+
+# MB-4 bounded solver logging: maximum retained solver-output bytes per
+# stream (stdout and stderr independently). Capture enforces this bound
+# during execution (head+tail retention in process_tree); log publication
+# re-applies the same bound so fakes/legacy paths cannot emit oversized log
+# files. Normal Gmsh/CalculiX output is a few KiB, so 256 KiB is generous.
+_SOLVER_LOG_MAX_BYTES = 256 * 1024
+_SOLVER_LOG_MARKER = (
+    "\n[... solver output truncated: retained first {head} and last {tail} "
+    "of {total} bytes; {omitted} bytes omitted ...]\n"
+)
+
+
+def _solver_log_max_bytes() -> int:
+    try:
+        return max(0, int(globals().get("_SOLVER_LOG_MAX_BYTES", 256 * 1024)))
+    except Exception:
+        return 256 * 1024
+
+
+def _run_solver_with_tree(
+    cmd: list[str],
+    cwd: str,
+    timeout: float,
+    max_output_bytes: int | None = None,
+    cancel_signal_path: Any = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a solver command with process tree management and bounded capture.
+
+    On Windows with pywin32 available, uses Job Objects to ensure the entire
+    process tree is terminated on timeout. Capture is always bounded
+    (``max_output_bytes`` per stream, default ``_SOLVER_LOG_MAX_BYTES``);
+    when the process-tree runner is unavailable this fails closed instead
+    of falling back to unbounded capture. ``cancel_signal_path`` enables
+    cooperative cancellation: when the bridge writes that file, the solver
+    job is terminated, bounded output is drained, and capture metadata
+    reports outcome="cancelled" so the caller can finalize logs/provenance.
+    Capture metadata (incl. raw retained bytes) is attached to the result
+    (or ``TimeoutExpired``) as ``solver_capture``/``solver_capture_bytes``.
+
+    Args:
+        cmd: Command to execute.
+        cwd: Working directory.
+        timeout: Timeout in seconds.
+        max_output_bytes: Per-stream retained-bytes cap during capture.
+        cancel_signal_path: Optional cooperative-cancel signal file path.
+
+    Returns:
+        CompletedProcess with (bounded) stdout, stderr, returncode.
+
+    Raises:
+        subprocess.TimeoutExpired: If the process times out.
+        RuntimeError: If bounded capture is unavailable (fail closed).
+    """
+    if max_output_bytes is None:
+        max_output_bytes = _solver_log_max_bytes()
+    run_with_job_object, win32_avail = _get_process_tree_runner()
+    if run_with_job_object is None:
+        raise RuntimeError(
+            "bounded solver capture unavailable: process_tree runner missing; "
+            "refusing to run solver with unbounded capture"
+        )
+    return run_with_job_object(
+        cmd,
+        cwd=cwd,
+        timeout=timeout,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        max_output_bytes=max_output_bytes,
+        cancel_signal_path=cancel_signal_path,
+    )
 
 
 # When this module is executed as ``__main__`` (e.g. via ``freecadcmd.exe runner.py``),
@@ -80,6 +165,7 @@ OP_SKETCH_SELECT_PROFILE = "select_sketch_profile"
 OP_SKETCH_DELETE_GEOMETRY = "sketch_delete_geometry"
 OP_FEM_PREPARE = "fem_prepare"
 OP_THERMAL_PREPARE = "thermal_prepare"
+OP_THERMAL_SOLVE = "thermal_solve"
 OP_FEM_MESH = "fem_mesh"
 OP_FEM_SOLVE = "fem_solve"
 OP_FEM_INSPECT = "fem_inspect"
@@ -19020,19 +19106,31 @@ def _write_meta_shim(
         raise
 
 
-def _record_failed_attempt(canonical_path: Path, error_message: str, op: str = "fem_prepare") -> None:
+def _record_failed_attempt(
+    canonical_path: Path,
+    error_message: str,
+    op: str = "fem_prepare",
+    extra: dict[str, Any] | None = None,
+) -> None:
     """Update only ``latest_attempt`` on the canonical record after a failed prepare.
 
     Generation, status, usable, and all previous successful state are preserved.
     Only ``latest_attempt`` is replaced with the failure information.
     """
     record = _read_canonical_record(canonical_path)
-    record["latest_attempt"] = {
+    attempt: dict[str, Any] = {
         "op": op,
         "status": "error",
-        "error": error_message,
+        # Bound the stored error text so solver output can never embed a
+        # complete log in record.json (full bounded logs live in log files
+        # referenced from solver_logs provenance instead).
+        "error": error_message[:2000] if isinstance(error_message, str) else error_message,
         "at": datetime.utcnow().isoformat() + "Z",
     }
+    if extra:
+        for _k, _v in extra.items():
+            attempt[_k] = _v
+    record["latest_attempt"] = attempt
     _write_canonical_record(canonical_path, record)
 
 
@@ -19048,6 +19146,327 @@ def _fem_mesh_file_checksum(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# MB-4 bounded solver logging (Gmsh / CalculiX stdout+stderr artifacts)
+# ---------------------------------------------------------------------------
+# Policy: each stream is retained to at most _SOLVER_LOG_MAX_BYTES solver
+# bytes (first half + last half) with an explicit truncation marker between
+# them when bytes were omitted. Capture enforces the bound during execution
+# (process_tree._BoundedCapture); publication re-applies it so any caller
+# path (fakes, legacy fallback) still produces bounded files. Logs are
+# published atomically (temp file in the same directory + os.replace) under
+# deterministic names (<stem>.stdout.log / <stem>.stderr.log) in the analysis
+# directory. Complete log text is never embedded in record.json or MCP
+# responses; provenance records only path/size/SHA-256/truncation/outcome.
+
+
+def _solver_capture_of(obj: Any) -> dict[str, Any] | None:
+    cap = getattr(obj, "solver_capture", None)
+    return cap if isinstance(cap, dict) else None
+
+
+def _solver_outcome_of(obj: Any, returncode: Any, default_failed: str = "failed") -> str:
+    cap = _solver_capture_of(obj)
+    if cap is not None and isinstance(cap.get("outcome"), str) and cap.get("outcome"):
+        return str(cap["outcome"])
+    return "success" if returncode == 0 else default_failed
+
+
+def _encode_solver_stream(text: Any) -> bytes:
+    if text is None:
+        return b""
+    if isinstance(text, (bytes, bytearray)):
+        return bytes(text)
+    return str(text).encode("utf-8", errors="replace")
+
+
+def _cancel_signal_path(fdir: Path) -> Path:
+    """Request-scoped cooperative-cancel signal path for this operation.
+
+    The bridge sets ``FREECAD_MCP_REQUEST_ID`` for the child; the filename
+    is scoped to it (via ``process_tree.solver_cancel_signal_name``, the
+    same helper the bridge uses), so a signal file present at operation
+    start with this name can only be a cancel request for *this*
+    operation and must never be deleted as "stale". Signals for other
+    requests use different filenames and are ignored entirely.
+    """
+    rid = ""
+    try:
+        rid = os.environ.get("FREECAD_MCP_REQUEST_ID") or ""
+    except Exception:
+        rid = ""
+    try:
+        from .process_tree import solver_cancel_signal_name
+
+        name = solver_cancel_signal_name(rid)
+    except Exception:
+        name = "cancel.signal"
+    return Path(fdir) / name
+
+
+def _cancel_requested(signal_path: Path) -> bool:
+    try:
+        return Path(signal_path).exists()
+    except Exception:
+        return False
+
+
+def _consume_cancel_signal(signal_path: Path) -> bool:
+    """Record that this operation aborted because of the cancel signal.
+
+    Rewrites the signal content to the ``cancelled`` marker, which the
+    operation's finally-cleanup deliberately preserves and the bridge
+    checks after registry removal to report cancellation truthfully
+    (registry removal alone also follows ordinary successful completion).
+    """
+    try:
+        p = Path(signal_path)
+        if p.exists():
+            p.write_text("cancelled\n", encoding="utf-8")
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _cleanup_cancel_signal(signal_path: Path) -> None:
+    """Remove the cancel signal unless it carries the consumed marker."""
+    try:
+        p = Path(signal_path)
+        if p.is_file():
+            try:
+                if p.read_text(encoding="utf-8", errors="replace").strip() == "cancelled":
+                    return
+            except Exception:
+                pass
+            p.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _solver_stream_bytes(obj: Any, stream: str) -> bytes:
+    """Authoritative retained bytes for one stream of a solver result.
+
+    Prefers the raw bytes attached by bounded capture (``solver_capture_bytes``)
+    so invalid UTF-8 / split multibyte sequences survive publication
+    byte-accurately; falls back to encoding the decoded text form.
+    """
+    raw_map = getattr(obj, "solver_capture_bytes", None)
+    if isinstance(raw_map, dict) and isinstance(raw_map.get(stream), (bytes, bytearray)):
+        return bytes(raw_map[stream])
+    if stream == "stdout":
+        text = getattr(obj, "stdout", None)
+        if text is None:
+            text = getattr(obj, "output", None)
+    else:
+        text = getattr(obj, "stderr", None)
+    return _encode_solver_stream(text)
+
+
+def _bounded_version_probe(executable: str, args: list[str], cwd: str) -> str | None:
+    """Bounded solver version probe: first output line, capped at 256 chars."""
+    try:
+        proc = _run_solver_with_tree(list(args) and [executable, *args] or [executable], cwd=cwd, timeout=30, max_output_bytes=4096)
+    except Exception:
+        return None
+    raw = _solver_stream_bytes(proc, "stdout") or _solver_stream_bytes(proc, "stderr")
+    text = raw.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped[:256]
+    return None
+
+
+def _solver_log_marker_len(total: int) -> int:
+    digits = max(1, len(str(abs(int(total)))))
+    worst = (10 ** digits) - 1
+    return len(
+        _SOLVER_LOG_MARKER.format(head=worst, tail=worst, total=worst, omitted=worst).encode("utf-8")
+    )
+
+
+def _build_bounded_log_content(
+    raw: bytes,
+    meta: Any,
+    max_bytes: int,
+) -> tuple[bytes, dict[str, Any]]:
+    """Return (file_content, info) applying head+tail retention with marker.
+
+    ``meta`` (from process_tree bounded capture) may describe already-retained
+    head+tail bytes: ``raw`` then holds head+tail concatenated,
+    ``meta["head_bytes"]`` is the split point and ``meta["total_bytes"]`` the
+    original stream size. Without usable meta, ``raw`` is truncated here.
+
+    HARD CAP: the final file content (solver bytes + marker) never exceeds
+    ``max_bytes``; the marker length is budgeted before head/tail sizing.
+    """
+    truncated = False
+    total = len(raw)
+    head = raw
+    tail = b""
+    head_len = len(raw)
+    if isinstance(meta, dict) and meta.get("retained_bytes") == len(raw):
+        try:
+            total = int(meta.get("total_bytes", len(raw)))
+            head_len = int(meta.get("head_bytes", len(raw)))
+        except Exception:
+            total, head_len = len(raw), len(raw)
+        head_len = min(max(head_len, 0), len(raw))
+        head, tail = raw[:head_len], raw[head_len:]
+        truncated = bool(meta.get("truncated")) or total > len(raw)
+    elif len(raw) > max_bytes:
+        total = len(raw)
+        truncated = True
+        head, tail = raw, b""
+    if truncated:
+        budget = max(0, max_bytes - _solver_log_marker_len(total))
+        head_budget = budget // 2
+        tail_budget = budget - head_budget
+        if not isinstance(meta, dict) or meta.get("retained_bytes") != len(raw):
+            # Raw untruncated stream: split at the budget midpoint.
+            head = raw[:head_budget]
+            tail = raw[len(raw) - tail_budget:] if tail_budget > 0 else b""
+        else:
+            if len(head) > head_budget:
+                head = head[:head_budget]
+            if len(tail) > tail_budget:
+                tail = tail[len(tail) - tail_budget:] if tail_budget > 0 else b""
+        retained = len(head) + len(tail)
+        omitted = max(total - retained, 0)
+        marker = _SOLVER_LOG_MARKER.format(
+            head=len(head), tail=len(tail), total=total, omitted=omitted
+        ).encode("utf-8")
+        content = head + marker + tail
+        if len(content) > max_bytes:  # degenerate tiny-cap guard
+            content = content[:max_bytes]
+    else:
+        content = head + tail
+        retained = len(content)
+    info = {
+        "truncated": truncated,
+        "total_bytes": total,
+        "retained_bytes": len(head) + len(tail) if truncated else retained,
+        "head_bytes": len(head) if truncated else len(content),
+        "tail_bytes": len(tail) if truncated else 0,
+    }
+    return content, info
+
+
+def _write_solver_log_file(final_path: Path, content: bytes) -> tuple[int, str]:
+    """Atomically publish ``content`` to ``final_path``; return (size, sha256).
+
+    Writes to a temp file in the same directory and ``os.replace``s it into
+    place, fsyncing before the rename. The temp file is removed on every
+    failure path, so no capture temp files are left behind.
+    """
+    import hashlib
+    import tempfile
+
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".solver-log-", suffix=".tmp", dir=str(final_path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, final_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    # Size/checksum describe the exact published content; computing them
+    # from ``content`` (not by re-stat/re-reading after replacement) leaves
+    # no post-publication operation that can fail with the file installed.
+    return len(content), hashlib.sha256(content).hexdigest()
+
+
+def _publish_solver_logs(
+    log_dir: Path,
+    stem: str,
+    stdout_text: Any,
+    stderr_text: Any,
+    capture_meta: Any = None,
+    *,
+    return_code: Any = None,
+    outcome: Any = None,
+    process_outcome: Any = None,
+    max_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Publish bounded stdout/stderr log files and return provenance.
+
+    Files are named ``<stem>.stdout.log`` / ``<stem>.stderr.log`` inside
+    ``log_dir`` (deterministic, inside the analysis workspace). Provenance
+    per stream: path, size, sha256, truncated, total/retained/head/tail byte
+    counts, plus return_code/outcome when supplied. Log *contents* are never
+    included in the returned dict.
+    """
+    if max_bytes is None:
+        max_bytes = _solver_log_max_bytes()
+    cap = capture_meta if isinstance(capture_meta, dict) else {}
+    result: dict[str, Any] = {}
+    written: list[Path] = []
+    try:
+        for stream, text in (("stdout", stdout_text), ("stderr", stderr_text)):
+            raw = _encode_solver_stream(text)
+            content, info = _build_bounded_log_content(raw, cap.get(stream), max_bytes)
+            final_path = Path(log_dir) / ("%s.%s.log" % (stem, stream))
+            # Track the final path BEFORE publishing: any failure after the
+            # file is installed must still clean the partial pair up.
+            written.append(final_path)
+            size, sha256 = _write_solver_log_file(final_path, content)
+            entry: dict[str, Any] = {
+                "path": str(final_path),
+                "size": size,
+                "sha256": sha256,
+                "truncated": info["truncated"],
+                "total_bytes": info["total_bytes"],
+                "retained_bytes": info["retained_bytes"],
+                "head_bytes": info["head_bytes"],
+                "tail_bytes": info["tail_bytes"],
+            }
+            if return_code is not None:
+                entry["return_code"] = return_code
+            if outcome is not None:
+                # "outcome" is the operation-level outcome for this attempt;
+                # "process_outcome" is the solver *process* outcome, derived
+                # from capture metadata when the caller only supplies the
+                # operation outcome (e.g. a zero-exit validation failure is
+                # operation "failed" but process "success").
+                entry["outcome"] = outcome
+                _po = process_outcome or (cap.get("outcome") if isinstance(cap, dict) else None) or outcome
+                entry["process_outcome"] = _po
+            result[stream] = entry
+    except BaseException:
+        # Never leave a partially published log pair behind.
+        for _p in written:
+            try:
+                _p.unlink()
+            except OSError:
+                pass
+        raise
+    return result
+
+
+def _next_attempt_log_stem(log_dir: Path, base: str) -> str:
+    """First deterministic stem whose log files do not exist yet.
+
+    Attempt 1 uses ``base``; retries use ``<base>.a2``, ``<base>.a3`` ... so a
+    failed retry never overwrites the logs referenced by a prior successful
+    result for the same generation.
+    """
+    stem = base
+    attempt = 1
+    while (Path(log_dir) / (stem + ".stdout.log")).exists() or (
+        Path(log_dir) / (stem + ".stderr.log")
+    ).exists():
+        attempt += 1
+        stem = "%s.a%d" % (base, attempt)
+    return stem
 
 
 def _fem_find_gmsh() -> str | None:
@@ -19827,6 +20246,438 @@ def _op_thermal_prepare(params: dict[str, Any]) -> dict[str, Any]:
         except Exception: pass
 
 
+def _op_thermal_solve(params: dict[str, Any]) -> dict[str, Any]:
+    """Solve a prepared, meshed thermal analysis with CalculiX (DC3D10 steady-state).
+
+    Requires a successfully prepared and meshed current generation (status
+    mesh_ready, or solved when retrying the current generation's solve)
+    with its BREP and mesh artifacts present and checksum-verified.  Invokes the
+    CalculiX executable as a subprocess to solve the steady-state heat transfer
+    problem, then parses the FRD for nodal temperatures and computes boundary heat
+    rates via Superconvergent Patch Recovery (SPR) using nodal NTEMP (never FLUX).
+
+    On success: sets solve_generation to current generation, status solved, usable true,
+    updates last_successful_solve with full provenance including cold/hot heat rates,
+    energy imbalance, and SPR diagnostics.
+
+    On failure: preserves previous successful lifecycle state and artifacts; only
+    latest_attempt is updated. A generation must not become successfully solved
+    unless input assembly, solver execution, FRD parsing, and both boundary
+    heat-rate computations all succeed with finite, valid numerical outputs.
+    """
+    import datetime, json, hashlib, subprocess, math
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+    from pathlib import Path
+
+    document_id = params.get("document_id") or ""
+    workspace_str = params.get("workspace") or ""
+
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "op": "thermal_solve", "error": str(exc)}
+
+    try:
+        wks = (
+            ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+        )
+    except Exception as exc:
+        return {"ok": False, "op": "thermal_solve", "error": "workspace error: %s" % exc}
+
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    ls = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if ls.get("status") not in ("acquired", "reacquired"):
+        return {"ok": False, "op": "thermal_solve", "error": ls.get("error", "lock failed")}
+
+    fdir = ws_mod.fem_dir(wks, normalized)
+    canonical_path = fdir / "record.json"
+    meta_path = ws_mod.fem_meta_path(wks, normalized)
+    # Request-scoped cancel signal: never deleted as stale at op start.
+    cancel_signal_path = _cancel_signal_path(fdir)
+
+    # MB-4: solver-log extra merged into latest_attempt on failures after
+    # the solver ran (set once _thermal_execute_solver returns).
+    _solver_log_extra: dict[str, Any] = {}
+
+    def _fail(code: str, message: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        _merged: dict[str, Any] = dict(_solver_log_extra)
+        if extra:
+            _merged.update(extra)
+        _record_failed_attempt(
+            canonical_path, message, op="thermal_solve",
+            extra=_merged or None,
+        )
+        resp: dict[str, Any] = {"ok": False, "op": "thermal_solve", "error": message, "error_code": code}
+        if isinstance(_merged.get("solver_logs"), dict):
+            resp["solver_logs"] = _merged["solver_logs"]
+        if _merged.get("solver_log_publish_error"):
+            resp["solver_log_publish_error"] = _merged["solver_log_publish_error"]
+        return resp
+
+    _staged_paths: list[Path] = []
+
+    def _discard_staged() -> None:
+        for _p in _staged_paths:
+            try:
+                _p.unlink()
+            except OSError:
+                pass
+
+    try:
+        record = _read_canonical_record(canonical_path)
+        status = record.get("status", "idle")
+        generation = int(record.get("generation", 0) or 0)
+        analysis_state = record.get("analysis_state", {}) or {}
+
+        # Precondition: successful current-generation thermal prepare and mesh.
+        # ``solved`` is accepted so a failed retry can preserve (not overwrite)
+        # the previous successful result; generation checks below still gate.
+        if status not in ("mesh_ready", "solved"):
+            return _fail("not_prepared", "thermal_solve requires a successful thermal_prepare and fem_mesh (status mesh_ready or solved), found %s" % status)
+        if record.get("analysis_type") != "thermal":
+            return _fail("not_thermal", "record is not a thermal analysis (analysis_type=%s)" % record.get("analysis_type"))
+
+        mesh_generation = analysis_state.get("mesh_generation")
+        if mesh_generation is None:
+            return _fail("not_meshed", "thermal_solve requires a successful fem_mesh for generation %d" % generation)
+        if int(mesh_generation) != int(analysis_state.get("generation", generation)):
+            return _fail("stale_mesh_generation", "mesh generation %s does not match analysis generation %d" % (mesh_generation, generation))
+        if int(mesh_generation) != generation:
+            return _fail("stale_mesh_generation", "mesh generation %s does not match analysis generation %d" % (mesh_generation, generation))
+
+        # Verify BREP artifact
+        brep_path_str = record.get("brep_path")
+        if not brep_path_str:
+            return _fail("missing_brep", "no BREP artifact referenced by record")
+        brep_path = Path(brep_path_str)
+        if not brep_path.is_file():
+            return _fail("missing_brep", "BREP artifact not found: %s" % brep_path_str)
+        brep_checksum_recorded = record.get("brep_checksum")
+        if brep_checksum_recorded:
+            actual = _fem_mesh_file_checksum(brep_path)
+            if actual != brep_checksum_recorded:
+                return _fail("brep_checksum_mismatch", "BREP checksum mismatch")
+
+        # Verify MSH artifact
+        msh_path_str = record.get("mesh_path")
+        if not msh_path_str:
+            return _fail("missing_msh", "no mesh artifact referenced by record")
+        msh_path = Path(msh_path_str)
+        if not msh_path.is_file():
+            return _fail("missing_msh", "mesh artifact not found: %s" % msh_path_str)
+        mesh_checksum_recorded = record.get("mesh_checksum")
+        if mesh_checksum_recorded:
+            actual = _fem_mesh_file_checksum(msh_path)
+            if actual != mesh_checksum_recorded:
+                return _fail("mesh_checksum_mismatch", "mesh checksum mismatch")
+
+        # 1. Assemble and validate thermal solver input
+        try:
+            asm = _thermal_assemble_solve_input(record, workspace_str)
+        except ValueError as exc:
+            return _fail("input_assembly_failed", str(exc))
+
+        # 2. Execute CalculiX solver
+        sol = _thermal_execute_solver(asm["deck"], str(fdir), asm["generation"])
+        if isinstance(sol.get("solver_logs"), dict):
+            _solver_log_extra["solver_logs"] = sol["solver_logs"]
+        # process_outcome is the solver-process outcome; operation-level
+        # ``outcome`` is set only when the solver itself failed, so a
+        # downstream parse/SPR failure after a successful solver run does
+        # not mislabel the attempt as a successful solve.
+        _proc_outcome = sol.get("process_outcome") or sol.get("outcome")
+        if _proc_outcome is not None:
+            _solver_log_extra["process_outcome"] = _proc_outcome
+            if not sol.get("ok"):
+                # Operation outcome comes from the operation result, never
+                # from the process outcome: a solver that exits 0 whose
+                # mandatory log publication fails is process success but
+                # operation failure.
+                _solver_log_extra["outcome"] = sol.get("outcome") or "failed"
+        if sol.get("log_publish_error"):
+            _solver_log_extra["solver_log_publish_error"] = sol["log_publish_error"]
+        _sol_rc = sol.get("return_code", sol.get("solver_return_code"))
+        if _sol_rc is not None:
+            _solver_log_extra["return_code"] = _sol_rc
+        if not sol.get("ok"):
+            return _fail(sol.get("error_code", "solver_failed"), sol.get("error", "CalculiX solver failed"))
+
+        # 3. Parse FRD for nodal temperatures
+        expected_nodes = sorted(asm["mesh"]["nodes"].keys())
+        try:
+            frd_res = _thermal_parse_frd(sol["frd_path"], expected_nodes)
+        except ValueError as exc:
+            return _fail("frd_parse_failed", str(exc))
+
+        temperatures = frd_res["temperatures"]
+        nodes = asm["mesh"]["nodes"]
+        tetrahedra = asm["mesh"]["tetrahedra"]
+        conductivity = record["conductivity"]
+
+        # 4. Read BREP and compute outward normals/areas
+        import FreeCAD as _FC
+        import Part as _Part
+        shape = _Part.read(str(brep_path))
+        if shape is None or shape.isNull():
+            return _fail("brep_read_failed", "failed to read BREP shape for boundary heat rates")
+
+        cold_selector = record["cold_face"]["face_subname"]
+        hot_selector = record["hot_face"]["face_subname"]
+        cold_face_obj = getattr(shape, cold_selector)
+        hot_face_obj = getattr(shape, hot_selector)
+        cold_normal = _thermal_brep_face_outward_normal(cold_face_obj)
+        hot_normal = _thermal_brep_face_outward_normal(hot_face_obj)
+        cold_area = float(cold_face_obj.Area)
+        hot_area = float(hot_face_obj.Area)
+
+        # 5. Map MSH boundary topology to BREP faces
+        mapping = _thermal_map_msh_to_brep_faces(asm["msh_path"], str(brep_path), [cold_selector, hot_selector])
+        _nodes, type9_by_entity = _thermal_read_msh_nodes_and_type9(asm["msh_path"])
+        cold_key = mapping[cold_selector]["entity_key"]
+        hot_key = mapping[hot_selector]["entity_key"]
+        cold_triangles = type9_by_entity[cold_key]
+        hot_triangles = type9_by_entity[hot_key]
+
+        mesh_nodes = set(asm["mesh"]["nodes"].keys())
+        assert set(n for _, nrefs in cold_triangles for n in nrefs) <= mesh_nodes
+        assert set(n for _, nrefs in hot_triangles for n in nrefs) <= mesh_nodes
+        assert not (set(n for _, r in cold_triangles for n in r[:3]) & set(n for _, r in hot_triangles for n in r[:3])), "cold/hot boundary corner nodes must be disjoint"
+
+        # 6. Compute boundary heat rates via SPR
+        try:
+            hr = _thermal_compute_boundary_heat_rates(
+                nodes, tetrahedra, temperatures, conductivity,
+                cold_triangles, hot_triangles,
+                cold_normal, hot_normal, cold_area, hot_area,
+            )
+        except ValueError as exc:
+            return _fail("spr_failed", str(exc))
+
+        # Validate all required outputs are finite
+        q_cold = hr["cold_heat_rate"]
+        q_hot = hr["hot_heat_rate"]
+        if not (math.isfinite(q_cold) and math.isfinite(q_hot)):
+            return _fail("non_finite_heat_rate", "boundary heat rate is non-finite")
+        if not math.isfinite(hr["energy_imbalance"]):
+            return _fail("non_finite_imbalance", "energy imbalance is non-finite")
+
+        # 7. Commit outputs transactionally.  The solver writes its attempt
+        # outputs (deck.r<gen>[.a<k>].frd/.dat) directly in fdir beside the
+        # retained deck, so only those attempt duplicates are removed; fdir
+        # itself (record, BREP, mesh, deck, retained finals) is never deleted.
+        # New FRD/DAT are first staged beside the finals and checksummed
+        # there; publication backs up any previous finals, renames the staged
+        # files into place, and only then commits the canonical record.  Any
+        # failure before that commit rolls the previous finals back, so a
+        # failed retry preserves the previous successful solve intact.
+        import shutil as _shutil
+        import tempfile as _tempfile
+        final_frd = fdir / ("solve.r%d.frd" % generation)
+        final_dat = fdir / ("solve.r%d.dat" % generation)
+        def _stage(suffix: str) -> Path:
+            _fd, _tmp = _tempfile.mkstemp(
+                prefix=".thermal-stage-", suffix=suffix, dir=str(fdir))
+            os.close(_fd)
+            _staged_paths.append(Path(_tmp))
+            return Path(_tmp)
+
+        staged_frd = _stage(".frd")
+        try:
+            _shutil.copyfile(sol["frd_path"], staged_frd)
+        except OSError as exc:
+            _discard_staged()
+            return _fail("frd_copy_failed", "failed to copy FRD from %s to %s: %s" % (sol["frd_path"], final_frd, exc))
+        has_dat = bool(sol.get("dat_path")) and Path(sol["dat_path"]).is_file()
+        staged_dat = None
+        if has_dat:
+            staged_dat = _stage(".dat")
+            try:
+                _shutil.copyfile(sol["dat_path"], staged_dat)
+            except OSError as exc:
+                _discard_staged()
+                return _fail("dat_copy_failed", "failed to copy DAT from %s to %s: %s" % (sol["dat_path"], final_dat, exc))
+        for _attempt_path in (sol.get("frd_path"), sol.get("dat_path") if has_dat else None):
+            if _attempt_path and Path(_attempt_path) != final_frd and Path(_attempt_path) != final_dat:
+                try:
+                    Path(_attempt_path).unlink()
+                except OSError:
+                    pass
+
+        # Checksums and sizes are measured on the staged artifacts, whose
+        # contents become the retained finals verbatim on publication.
+        frd_checksum = _fem_mesh_file_checksum(staged_frd)
+        frd_size = staged_frd.stat().st_size
+        if has_dat:
+            dat_checksum = _fem_mesh_file_checksum(staged_dat)
+            dat_size = staged_dat.stat().st_size
+            dat_path_str = str(final_dat)
+        else:
+            dat_checksum = None
+            dat_size = 0
+            dat_path_str = None
+        solved_at = datetime.datetime.utcnow().isoformat() + "Z"
+
+        # Probe the executable version explicitly (mirrors fem_solve); the
+        # solve stdout banner is not a version.  An empty/unavailable probe
+        # result is represented as None, never as a verified version string.
+        # The probed/persisted executable is the one that ran the solve.
+        ccx_bin = sol.get("solver_executable") or _fem_find_ccx()
+        solver_version = None
+        if ccx_bin:
+            solver_version = _bounded_version_probe(ccx_bin, ["-v"], cwd=str(fdir))
+
+        provenance = {
+            "generation": generation,
+            "mesh_path": str(msh_path),
+            "mesh_checksum": mesh_checksum_recorded,
+            "brep_path": str(brep_path),
+            "brep_checksum": brep_checksum_recorded,
+            "deck_path": sol.get("deck_path"),
+            "deck_checksum": sol.get("deck_checksum"),
+            "solver_executable": ccx_bin,
+            "solver_version": solver_version,
+            "solver_return_code": sol.get("solver_return_code"),
+            "solver_completion_status": "success",
+            "solver_logs": sol.get("solver_logs"),
+            "frd_path": str(final_frd),
+            "frd_checksum": frd_checksum,
+            "frd_size": frd_size,
+            "dat_path": dat_path_str,
+            "dat_checksum": dat_checksum,
+            "dat_size": dat_size,
+            "cold_heat_rate": q_cold,
+            "cold_heat_rate_magnitude": hr["cold_heat_rate_magnitude"],
+            "hot_heat_rate": q_hot,
+            "hot_heat_rate_magnitude": hr["hot_heat_rate_magnitude"],
+            "energy_imbalance": hr["energy_imbalance"],
+            "cold_face_area": hr["cold_face_area"],
+            "hot_face_area": hr["hot_face_area"],
+            "cold_mesh_area": hr["cold_mesh_area"],
+            "hot_mesh_area": hr["hot_mesh_area"],
+            "cold_integration_points": hr["cold_integration_points"],
+            "hot_integration_points": hr["hot_integration_points"],
+            "cold_triangles": hr["cold_triangles"],
+            "hot_triangles": hr["hot_triangles"],
+            "cold_patch_stats": hr["cold_patch_stats"],
+            "hot_patch_stats": hr["hot_patch_stats"],
+            "heat_rate_method": "SPR_NTEMP",
+            "heat_rate_sign_convention": "Q_entering = -∫ q·n_outward dA, q = -k ∇T",
+            "engineering_reviewed": False,
+        }
+
+        new_record = dict(record)
+        new_record.update({
+            "status": "solved",
+            "usable": True,
+            "solved_at": solved_at,
+            "analysis_state": {
+                "generation": generation,
+                "status": "solved",
+                "usable": True,
+                "mesh_generation": mesh_generation,
+                "solve_generation": generation,
+            },
+            "latest_attempt": {
+                "op": "thermal_solve",
+                "status": "ok",
+                "at": solved_at,
+                "generation": generation,
+                "solver_logs": sol.get("solver_logs"),
+                "outcome": "success",
+                "return_code": sol.get("solver_return_code"),
+            },
+            "last_successful_solve": provenance,
+        })
+
+        # Publish staged finals (backing up previous finals first), then
+        # commit the canonical record.  On any pre-commit failure, restore
+        # the previous finals and discard staged leftovers.
+        _backups: dict[Path, Path | None] = {}
+
+        def _backup(final: Path) -> None:
+            if not final.is_file():
+                _backups[final] = None
+                return
+            _fd, _tmp = _tempfile.mkstemp(
+                prefix=".thermal-backup-", suffix=final.suffix, dir=str(fdir))
+            os.close(_fd)
+            _backup_path = Path(_tmp)
+            try:
+                os.replace(final, _backup_path)
+            except OSError:
+                try:
+                    _backup_path.unlink()
+                except OSError:
+                    pass
+                raise
+            _backups[final] = _backup_path
+
+        def _rollback() -> None:
+            for _final, _bak in _backups.items():
+                try:
+                    if _bak is not None:
+                        os.replace(_bak, _final)
+                    elif _final.is_file():
+                        _final.unlink()
+                except OSError:
+                    pass
+            _discard_staged()
+
+        try:
+            _backup(final_frd)
+            _backup(final_dat)
+            os.replace(staged_frd, final_frd)
+            if has_dat:
+                os.replace(staged_dat, final_dat)
+            _write_canonical_record(canonical_path, new_record)
+        except Exception as exc:
+            _rollback()
+            return _fail("artifact_publish_failed", str(exc))
+        for _bak in _backups.values():
+            if _bak is not None:
+                try:
+                    _bak.unlink()
+                except OSError:
+                    pass
+
+        try:
+            _write_meta_shim(meta_path, new_record, cold_selector, hot_selector)
+        except Exception:
+            pass
+
+        return {"ok": True, "op": "thermal_solve", "result": {
+            "document_id": normalized,
+            "fem_dir": str(fdir),
+            "deck_path": sol.get("deck_path"),
+            "record_path": str(canonical_path),
+            "generation": generation,
+            "status": "solved",
+            "usable": True,
+            "solve_generation": generation,
+            "mesh_generation": mesh_generation,
+            "solver_version": provenance.get("solver_version"),
+            "solver_return_code": provenance.get("solver_return_code"),
+            "cold_heat_rate": q_cold,
+            "cold_heat_rate_magnitude": hr["cold_heat_rate_magnitude"],
+            "hot_heat_rate": q_hot,
+            "hot_heat_rate_magnitude": hr["hot_heat_rate_magnitude"],
+            "energy_imbalance": hr["energy_imbalance"],
+            "provenance": provenance,
+            "success": True,
+        }}
+    except Exception as exc:
+        try:
+            _discard_staged()
+        except Exception:
+            pass
+        _record_failed_attempt(canonical_path, str(exc), op="thermal_solve", extra=_solver_log_extra or None)
+        return {"ok": False, "op": "thermal_solve", "error": str(exc)}
+    finally:
+        _cleanup_cancel_signal(cancel_signal_path)
+        try: ws_mod.release_lock(lock_path, pid)
+        except Exception: pass
+
 
 def _op_fem_mesh(params: dict[str, Any]) -> dict[str, Any]:
     """Generate a 3D volume mesh from a prepared FEM analysis using Gmsh.
@@ -19871,6 +20722,14 @@ def _op_fem_mesh(params: dict[str, Any]) -> dict[str, Any]:
     fdir = ws_mod.fem_dir(wks, normalized)
     canonical_path = fdir / "record.json"
     meta_path = ws_mod.fem_meta_path(wks, normalized)
+    # Cooperative-cancel signal, scoped to this request: a signal bearing
+    # this operation's request id can only be a cancel request for this op
+    # (written before banner/solver start included), so it is never deleted
+    # here as stale.
+    cancel_signal_path = _cancel_signal_path(fdir)
+    mesh_backup_path: Path | None = None
+    mesh_published = False
+    staging_msh_path: Path | None = None
 
     try:
         # Read the canonical record and verify a successful prepare exists.
@@ -19881,16 +20740,17 @@ def _op_fem_mesh(params: dict[str, Any]) -> dict[str, Any]:
             _record_failed_attempt(
                 canonical_path,
                 "fem_mesh requires a successful fem_prepare (status geometry_valid), found %s" % status,
+                op="fem_mesh",
             )
             return {"ok": False, "op": "fem_mesh", "error": "analysis not prepared (status %s)" % status}
 
         brep_path_str = record.get("brep_path")
         if not brep_path_str:
-            _record_failed_attempt(canonical_path, "no BREP artifact referenced by record")
+            _record_failed_attempt(canonical_path, "no BREP artifact referenced by record", op="fem_mesh")
             return {"ok": False, "op": "fem_mesh", "error": "missing BREP artifact"}
         brep_path = Path(brep_path_str)
         if not brep_path.is_file():
-            _record_failed_attempt(canonical_path, "BREP artifact not found: %s" % brep_path_str)
+            _record_failed_attempt(canonical_path, "BREP artifact not found: %s" % brep_path_str, op="fem_mesh")
             return {"ok": False, "op": "fem_mesh", "error": "BREP artifact not found"}
 
         # Verify BREP checksum against the record (if one was stored).
@@ -19898,7 +20758,7 @@ def _op_fem_mesh(params: dict[str, Any]) -> dict[str, Any]:
         if brep_checksum:
             actual_checksum = _fem_mesh_file_checksum(brep_path)
             if actual_checksum != brep_checksum:
-                _record_failed_attempt(canonical_path, "BREP checksum mismatch")
+                _record_failed_attempt(canonical_path, "BREP checksum mismatch", op="fem_mesh")
                 return {"ok": False, "op": "fem_mesh", "error": "BREP checksum mismatch"}
 
         # Determine mesh size: prefer the one stored by fem_prepare.
@@ -19906,13 +20766,13 @@ def _op_fem_mesh(params: dict[str, Any]) -> dict[str, Any]:
         if mesh_size <= 0:
             mesh_size = float(params.get("mesh_size", 0.0) or 0.0)
         if mesh_size <= 0:
-            _record_failed_attempt(canonical_path, "no valid mesh size available")
+            _record_failed_attempt(canonical_path, "no valid mesh size available", op="fem_mesh")
             return {"ok": False, "op": "fem_mesh", "error": "no valid mesh size"}
 
         # Locate Gmsh.
         gmsh_bin = _fem_find_gmsh()
         if not gmsh_bin:
-            _record_failed_attempt(canonical_path, "gmsh executable not found on PATH")
+            _record_failed_attempt(canonical_path, "gmsh executable not found on PATH", op="fem_mesh")
             return {"ok": False, "op": "fem_mesh", "error": "gmsh not available"}
 
         fdir.mkdir(parents=True, exist_ok=True)
@@ -19924,41 +20784,169 @@ def _op_fem_mesh(params: dict[str, Any]) -> dict[str, Any]:
         _fem_generate_geo(brep_path, geo_path, mesh_size)
 
         # Run Gmsh as a subprocess: gmsh input.geo -3 -format msh -o output.msh
-        gmsh_version = None
+        gmsh_version = _bounded_version_probe(gmsh_bin, ["-version"], cwd=str(fdir))
+
+        mesh_size_field = str(mesh_size)
+        # MB-4: attempt-scoped deterministic log stem so a failed retry never
+        # overwrites logs referenced by a prior successful mesh. Gmsh writes
+        # to a fresh staging mesh path (never the canonical mesh), so a
+        # failed/timed-out/cancelled retry cannot truncate or partially
+        # overwrite a prior successful mesh; the canonical mesh is replaced
+        # transactionally only after validation (below).
+        log_stem = _next_attempt_log_stem(fdir, "mesh.r%d" % generation)
+        staging_msh_path = fdir / (log_stem + ".staging.msh")
         try:
-            version_proc = subprocess.run(
-                [gmsh_bin, "-version"],
-                capture_output=True, text=True, timeout=30,
-            )
-            if version_proc.returncode == 0:
-                gmsh_version = version_proc.stdout.strip()
+            staging_msh_path.unlink(missing_ok=True)
         except Exception:
             pass
 
-        mesh_size_field = str(mesh_size)
-        proc = subprocess.run(
-            [gmsh_bin, str(geo_path), "-3", "-format", "msh2", "-o", str(msh_path)],
-            capture_output=True, text=True, timeout=300,
-        )
-        if proc.returncode != 0:
-            err_detail = proc.stderr.strip() or proc.stdout.strip() or "gmsh exited with code %d" % proc.returncode
-            _record_failed_attempt(canonical_path, "gmsh failed: %s" % err_detail)
-            return {"ok": False, "op": "fem_mesh", "error": "gmsh failed: %s" % err_detail}
+        def _publish_logs_with_error(stdout_b, stderr_b, capture, return_code, outcome):
+            try:
+                return _publish_solver_logs(
+                    fdir, log_stem, stdout_b, stderr_b, capture,
+                    return_code=return_code, outcome=outcome,
+                ), None
+            except Exception as exc:
+                return None, str(exc)[:500]
 
-        if not msh_path.is_file() or msh_path.stat().st_size == 0:
-            _record_failed_attempt(canonical_path, "gmsh produced no mesh output")
-            return {"ok": False, "op": "fem_mesh", "error": "gmsh produced no mesh output"}
+        def _mesh_failed_extra(logs, publish_error, outcome, return_code):
+            # Nested log entries carry the operation outcome; a zero-exit
+            # Gmsh run that fails mesh validation must not retain
+            # success-labelled entries (process_outcome stays as captured).
+            if logs:
+                for _entry in logs.values():
+                    if isinstance(_entry, dict):
+                        _entry["outcome"] = outcome
+            extra: dict[str, Any] = {
+                "solver_logs": logs, "outcome": outcome, "return_code": return_code,
+            }
+            if publish_error:
+                extra["solver_log_publish_error"] = publish_error
+            return extra
 
-        # Parse and validate the Gmsh v2.2 ASCII mesh.
         try:
-            mesh = _fem_parse_gmsh_msh(msh_path)
+            proc = _run_solver_with_tree(
+                [gmsh_bin, str(geo_path), "-3", "-format", "msh2", "-o", str(staging_msh_path)],
+                cwd=str(fdir),
+                timeout=300,
+                cancel_signal_path=str(cancel_signal_path),
+            )
+        except subprocess.TimeoutExpired as exc:
+            solver_logs, _log_err = _publish_logs_with_error(
+                _solver_stream_bytes(exc, "stdout"), _solver_stream_bytes(exc, "stderr"),
+                _solver_capture_of(exc), None, "timeout",
+            )
+            _record_failed_attempt(
+                canonical_path, "gmsh timed out after 300s", op="fem_mesh",
+                extra=_mesh_failed_extra(solver_logs, _log_err, "timeout", None),
+            )
+            _resp: dict[str, Any] = {
+                "ok": False,
+                "op": "fem_mesh",
+                "error": "gmsh timed out after 300s",
+                "error_code": "gmsh_timeout",
+                "solver_logs": solver_logs,
+            }
+            if _log_err:
+                _resp["solver_log_publish_error"] = _log_err
+            return _resp
+
+        # MB-4: publish bounded logs for every completed gmsh attempt
+        # (success, nonzero, or downstream validation failure).
+        _outcome = _solver_outcome_of(proc, proc.returncode)
+        if proc.returncode == 0 and _cancel_requested(cancel_signal_path):
+            # Cancel requested while Gmsh ran but capture polling missed the
+            # exit boundary: abort before any mesh publication.
+            _outcome = "cancelled"
+        solver_logs, _log_err = _publish_logs_with_error(
+            _solver_stream_bytes(proc, "stdout"), _solver_stream_bytes(proc, "stderr"),
+            _solver_capture_of(proc), proc.returncode, _outcome,
+        )
+
+        def _mesh_resp(resp):
+            if _log_err:
+                resp["solver_log_publish_error"] = _log_err
+            return resp
+
+        if _outcome == "cancelled":
+            _consume_cancel_signal(cancel_signal_path)
+            _record_failed_attempt(
+                canonical_path,
+                "gmsh cancelled by request",
+                op="fem_mesh",
+                extra=_mesh_failed_extra(solver_logs, _log_err, "cancelled", proc.returncode),
+            )
+            return _mesh_resp({
+                "ok": False,
+                "op": "fem_mesh",
+                "error": "gmsh cancelled by request; see stdout log %s" % (
+                    solver_logs["stdout"]["path"] if solver_logs else "(log unavailable)"),
+                "error_code": "gmsh_cancelled",
+                "solver_logs": solver_logs,
+            })
+
+        if proc.returncode != 0:
+            _record_failed_attempt(
+                canonical_path,
+                "gmsh failed with exit code %d" % proc.returncode,
+                op="fem_mesh",
+                extra=_mesh_failed_extra(solver_logs, _log_err, _outcome, proc.returncode),
+            )
+            _log_ref = solver_logs["stderr"]["path"] if solver_logs else "(log unavailable)"
+            return _mesh_resp({
+                "ok": False,
+                "op": "fem_mesh",
+                "error": "gmsh failed with exit code %d; see stderr log %s" % (
+                    proc.returncode, _log_ref),
+                "error_code": "gmsh_failed",
+                "solver_logs": solver_logs,
+            })
+
+        if not staging_msh_path.is_file() or staging_msh_path.stat().st_size == 0:
+            _record_failed_attempt(
+                canonical_path, "gmsh produced no mesh output", op="fem_mesh",
+                extra=_mesh_failed_extra(solver_logs, _log_err, "failed", proc.returncode),
+            )
+            return _mesh_resp({"ok": False, "op": "fem_mesh", "error": "gmsh produced no mesh output", "solver_logs": solver_logs})
+
+        # Parse and validate the Gmsh v2.2 ASCII mesh (staging copy).
+        try:
+            mesh = _fem_parse_gmsh_msh(staging_msh_path)
             _fem_validate_mesh_structure(mesh)
         except ValueError as exc:
-            _record_failed_attempt(canonical_path, "mesh validation failed: %s" % exc)
-            return {"ok": False, "op": "fem_mesh", "error": "mesh validation failed: %s" % exc}
+            _record_failed_attempt(
+                canonical_path, "mesh validation failed: %s" % exc, op="fem_mesh",
+                extra=_mesh_failed_extra(solver_logs, _log_err, "failed", proc.returncode),
+            )
+            return _mesh_resp({"ok": False, "op": "fem_mesh", "error": "mesh validation failed: %s" % exc, "solver_logs": solver_logs})
 
-        mesh_checksum = _fem_mesh_file_checksum(msh_path)
+        # Mandatory success logs: never commit mesh_ready without them.
+        if solver_logs is None:
+            _record_failed_attempt(
+                canonical_path, "solver log publication failed: %s" % (_log_err or "unknown error"),
+                op="fem_mesh",
+                extra=_mesh_failed_extra(None, _log_err, "failed", proc.returncode),
+            )
+            return {
+                "ok": False, "op": "fem_mesh",
+                "error": "solver log publication failed; mesh not committed",
+                "error_code": "solver_log_publish_failed",
+                "solver_logs": None,
+            }
+
+        mesh_checksum = _fem_mesh_file_checksum(staging_msh_path)
         meshed_at = datetime.datetime.utcnow().isoformat() + "Z"
+
+        # Transactionally publish the validated staging mesh to the canonical
+        # path (backup-and-rollback); the canonical record commits after.
+        import tempfile as _tempfile
+        if msh_path.is_file():
+            _fd, _tmp = _tempfile.mkstemp(prefix=".mesh-backup-", dir=str(fdir))
+            os.close(_fd)
+            os.replace(msh_path, _tmp)
+            mesh_backup_path = Path(_tmp)
+        os.replace(staging_msh_path, msh_path)
+        mesh_published = True
 
         # Build the new canonical record (mesh lifecycle update).
         new_record = dict(record)
@@ -19969,6 +20957,7 @@ def _op_fem_mesh(params: dict[str, Any]) -> dict[str, Any]:
             "mesh_path": str(msh_path),
             "mesh_checksum": mesh_checksum,
             "gmsh_version": gmsh_version,
+            "solver_logs": solver_logs,
             "mesh_size": mesh_size,
             "element_order": "second",
             "element_type": "C3D10",
@@ -19987,12 +20976,16 @@ def _op_fem_mesh(params: dict[str, Any]) -> dict[str, Any]:
                 "status": "ok",
                 "at": meshed_at,
                 "generation": generation,
+                "solver_logs": solver_logs,
+                "outcome": "success",
+                "return_code": proc.returncode,
             },
             "last_successful_mesh": {
                 "generation": generation,
                 "at": meshed_at,
                 "mesh_path": str(msh_path),
                 "mesh_checksum": mesh_checksum,
+                "solver_logs": solver_logs,
                 "node_count": mesh["node_count"],
                 "element_count": mesh["element_count"],
             },
@@ -20008,6 +21001,14 @@ def _op_fem_mesh(params: dict[str, Any]) -> dict[str, Any]:
             _write_meta_shim(meta_path, new_record, record.get("fixed_face", ""), record.get("load_face", ""))
         except Exception:
             pass
+
+        # Record committed: the mesh backup is no longer needed.
+        if mesh_backup_path is not None:
+            try:
+                mesh_backup_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            mesh_backup_path = None
 
         return {"ok": True, "op": "fem_mesh", "result": {
             "document_id": normalized,
@@ -20025,12 +21026,32 @@ def _op_fem_mesh(params: dict[str, Any]) -> dict[str, Any]:
             "mesh_size": mesh_size,
             "element_type": "C3D10",
             "gmsh_version": gmsh_version,
+            "solver_logs": solver_logs,
             "success": True,
         }}
     except Exception as exc:
-        _record_failed_attempt(canonical_path, str(exc))
+        # Roll back a published-but-uncommitted canonical mesh replacement.
+        # The backup may exist even when installation of the staging mesh
+        # itself failed (mesh_published still False): restore it whenever a
+        # backup was taken and the record was not committed.
+        if mesh_backup_path is not None or mesh_published:
+            try:
+                if mesh_backup_path is not None and mesh_backup_path.is_file():
+                    os.replace(mesh_backup_path, msh_path)
+                    mesh_backup_path = None
+                elif msh_path.is_file():
+                    msh_path.unlink()
+            except Exception:
+                pass
+        _record_failed_attempt(canonical_path, str(exc), op="fem_mesh")
         return {"ok": False, "op": "fem_mesh", "error": str(exc)}
     finally:
+        _cleanup_cancel_signal(cancel_signal_path)
+        try:
+            if staging_msh_path is not None:
+                staging_msh_path.unlink(missing_ok=True)
+        except Exception:
+            pass
         try: ws_mod.release_lock(lock_path, pid)
         except Exception: pass
 
@@ -20363,10 +21384,21 @@ def _op_fem_solve(params: dict[str, Any]) -> dict[str, Any]:
     fdir = ws_mod.fem_dir(wks, normalized)
     canonical_path = fdir / "record.json"
     meta_path = ws_mod.fem_meta_path(wks, normalized)
+    # MB-4 remediation: cooperative-cancel signal (bridge writes it, the
+    # solver capture loop polls it). The filename is scoped to this
+    # request, so a signal present at operation start can only be a cancel
+    # request for this operation and is never deleted here as stale.
+    cancel_signal_path = _cancel_signal_path(fdir)
+    run_dir: Path | None = None
 
-    def _fail(code: str, message: str) -> dict[str, Any]:
-        _record_failed_attempt(canonical_path, message)
-        return {"ok": False, "op": "fem_solve", "error": message, "error_code": code}
+    def _fail(code: str, message: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        _record_failed_attempt(canonical_path, message, op="fem_solve", extra=extra)
+        resp: dict[str, Any] = {"ok": False, "op": "fem_solve", "error": message, "error_code": code}
+        if extra and isinstance(extra.get("solver_logs"), dict):
+            resp["solver_logs"] = extra["solver_logs"]
+        if extra and extra.get("solver_log_publish_error"):
+            resp["solver_log_publish_error"] = extra["solver_log_publish_error"]
+        return resp
 
     try:
         record = _read_canonical_record(canonical_path)
@@ -20449,126 +21481,261 @@ def _op_fem_solve(params: dict[str, Any]) -> dict[str, Any]:
             return _fail("deck_generation_failed", str(exc))
 
         fdir.mkdir(parents=True, exist_ok=True)
+        # Canonical deck path is published only on success (transactionally
+        # with frd/dat/logs below); a failed attempt must not replace the
+        # deck referenced by a prior successful solve.
         deck_path = fdir / ("solve.r%d.inp" % generation)
-        tmp_deck = Path(str(deck_path) + ".tmp")
-        tmp_deck.write_text(deck_text, encoding="utf-8")
-        os.replace(tmp_deck, deck_path)
-        deck_checksum = _fem_mesh_file_checksum(deck_path)
 
         # Locate CalculiX.
         ccx_bin = _fem_find_ccx()
         if not ccx_bin:
             return _fail("ccx_not_available", "ccx executable not found")
 
-        ccx_version = None
-        try:
-            ver = subprocess.run([ccx_bin, "-v"], capture_output=True, text=True, timeout=30)
-            # ccx -v prints the version but exits nonzero; capture it anyway.
-            ccx_version = (ver.stdout or ver.stderr).strip() or None
-        except Exception:
-            pass
+        ccx_version = _bounded_version_probe(ccx_bin, ["-v"], cwd=str(fdir))
 
         # Execute ccx in a temporary working directory so its outputs are
         # isolated and never overwrite a previous successful result.
         import tempfile, shutil as _shutil
         run_dir = Path(tempfile.mkdtemp(prefix="fem_solve_", dir=str(fdir)))
         run_deck = run_dir / ("solve.r%d.inp" % generation)
-        _shutil.copyfile(deck_path, run_deck)
+        run_deck.write_text(deck_text, encoding="utf-8")
         ccx_stem = run_deck.stem
         timeout_s = 300
+        # MB-4: deterministic failed-attempt log stem (attempt-suffixed so
+        # consecutive failures keep their evidence; never over the
+        # successful-solve log names).
+        failed_log_stem = _next_attempt_log_stem(fdir, "solve.r%d.failed" % generation)
+
+        def _publish_failed_logs(stdout_text, stderr_text, capture, return_code, outcome):
+            try:
+                return _publish_solver_logs(
+                    fdir, failed_log_stem, stdout_text, stderr_text, capture,
+                    return_code=return_code, outcome=outcome,
+                ), None
+            except Exception as exc:
+                return None, str(exc)[:500]
+
+        def _failed_extra(logs, publish_error, outcome, return_code):
+            extra: dict[str, Any] = {
+                "solver_logs": logs, "outcome": outcome, "return_code": return_code,
+            }
+            if publish_error:
+                extra["solver_log_publish_error"] = publish_error
+            return extra
+
         try:
-            proc = subprocess.run(
+            proc = _run_solver_with_tree(
                 [ccx_bin, "-i", ccx_stem],
-                cwd=str(run_dir), capture_output=True, text=True, timeout=timeout_s,
+                cwd=str(run_dir),
+                timeout=timeout_s,
+                cancel_signal_path=str(cancel_signal_path),
             )
-        except subprocess.TimeoutExpired:
-            _shutil.rmtree(run_dir, ignore_errors=True)
-            return _fail("ccx_timeout", "ccx exceeded timeout of %ds" % timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            _logs, _log_err = _publish_failed_logs(
+                _solver_stream_bytes(exc, "stdout"), _solver_stream_bytes(exc, "stderr"),
+                _solver_capture_of(exc), None, "timeout")
+            return _fail(
+                "ccx_timeout", "ccx exceeded timeout of %ds" % timeout_s,
+                extra=_failed_extra(_logs, _log_err, "timeout", None),
+            )
         except Exception as exc:
-            _shutil.rmtree(run_dir, ignore_errors=True)
-            return _fail("ccx_exec_failed", "ccx execution failed: %s" % exc)
+            _logs, _log_err = _publish_failed_logs(
+                b"", b"", _solver_capture_of(exc), None, "failed")
+            return _fail(
+                "ccx_exec_failed", "ccx execution failed: %s" % exc,
+                extra=_failed_extra(_logs, _log_err, "failed", None),
+            )
+
+        _capture = _solver_capture_of(proc)
+        _outcome = _solver_outcome_of(proc, proc.returncode)
+        _stdout_b = _solver_stream_bytes(proc, "stdout")
+        _stderr_b = _solver_stream_bytes(proc, "stderr")
 
         if proc.returncode != 0:
-            err_detail = (proc.stderr or proc.stdout or "").strip() or "ccx exited with code %d" % proc.returncode
-            _shutil.rmtree(run_dir, ignore_errors=True)
-            return _fail("ccx_failed", "ccx failed: %s" % err_detail[-2000:])
+            if _outcome == "cancelled":
+                _consume_cancel_signal(cancel_signal_path)
+            _logs, _log_err = _publish_failed_logs(_stdout_b, _stderr_b, _capture, proc.returncode, _outcome)
+            _log_ref = _logs["stderr"]["path"] if _logs else "(log unavailable)"
+            return _fail(
+                "ccx_failed",
+                "ccx failed with exit code %d; see stderr log %s" % (proc.returncode, _log_ref),
+                extra=_failed_extra(_logs, _log_err, _outcome, proc.returncode),
+            )
+
+        if _cancel_requested(cancel_signal_path):
+            # Cancel requested while ccx ran (or before it started) but the
+            # capture loop had already exited: abort before any publication
+            # so a successful result is never committed after cancellation.
+            _consume_cancel_signal(cancel_signal_path)
+            _logs, _log_err = _publish_failed_logs(_stdout_b, _stderr_b, _capture, proc.returncode, "cancelled")
+            return _fail(
+                "ccx_cancelled", "ccx cancelled by request",
+                extra=_failed_extra(_logs, _log_err, "cancelled", proc.returncode),
+            )
 
         frd_path = run_dir / (ccx_stem + ".frd")
         dat_path = run_dir / (ccx_stem + ".dat")
         if not frd_path.is_file() or frd_path.stat().st_size == 0:
-            _shutil.rmtree(run_dir, ignore_errors=True)
-            return _fail("ccx_no_output", "ccx produced no FRD output")
+            _logs, _log_err = _publish_failed_logs(_stdout_b, _stderr_b, _capture, proc.returncode, "failed")
+            return _fail(
+                "ccx_no_output", "ccx produced no FRD output",
+                extra=_failed_extra(_logs, _log_err, "failed", proc.returncode),
+            )
 
-        # Verify solver completion status from the .dat / log text, not just
-        # file existence.
-        completion_text = ""
+        # Verify solver completion status from .dat plus streaming capture
+        # flags (retained head+tail alone could hide an ERROR that occurred
+        # in discarded middle bytes; capture tracks tokens during streaming).
+        dat_text = ""
         if dat_path.is_file():
-            completion_text += dat_path.read_text(encoding="utf-8", errors="replace")
-        completion_text += "\n" + (proc.stdout or "") + "\n" + (proc.stderr or "")
-        if "ERROR" in completion_text.upper() and "NO ERROR" not in completion_text.upper():
-            _shutil.rmtree(run_dir, ignore_errors=True)
-            return _fail("ccx_solver_error", "ccx reported an error during the analysis")
+            dat_text = dat_path.read_text(encoding="utf-8", errors="replace")
+        dat_error = "ERROR" in dat_text.upper() and "NO ERROR" not in dat_text.upper()
+        stream_error = False
+        if isinstance(_capture, dict):
+            for _s in ("stdout", "stderr"):
+                _m = _capture.get(_s)
+                if isinstance(_m, dict) and _m.get("error_seen") and not _m.get("no_error_seen"):
+                    stream_error = True
+        else:
+            _combined = _stdout_b.decode("utf-8", errors="replace") + "\n" + _stderr_b.decode("utf-8", errors="replace")
+            stream_error = "ERROR" in _combined.upper() and "NO ERROR" not in _combined.upper()
+        if dat_error or stream_error:
+            _logs, _log_err = _publish_failed_logs(_stdout_b, _stderr_b, _capture, proc.returncode, "failed")
+            return _fail(
+                "ccx_solver_error", "ccx reported an error during the analysis",
+                extra=_failed_extra(_logs, _log_err, "failed", proc.returncode),
+            )
 
         try:
             parsed = _fem_parse_ccx_frd(frd_path)
         except ValueError as exc:
-            _shutil.rmtree(run_dir, ignore_errors=True)
-            return _fail("result_parse_failed", str(exc))
+            _logs, _log_err = _publish_failed_logs(_stdout_b, _stderr_b, _capture, proc.returncode, "failed")
+            return _fail(
+                "result_parse_failed", str(exc),
+                extra=_failed_extra(_logs, _log_err, "failed", proc.returncode),
+            )
 
-        # Commit outputs to generation-specific artifact paths atomically.
+        # Success path: stage logs in run_dir, then publish deck+frd+dat+logs
+        # as one transactional set (backup-and-rollback, mirroring thermal)
+        # and commit the canonical record inside the same boundary. A
+        # failure at any point restores every prior canonical artifact.
         final_frd = fdir / ("solve.r%d.frd" % generation)
         final_dat = fdir / ("solve.r%d.dat" % generation)
-        _shutil.copyfile(frd_path, final_frd)
-        if dat_path.is_file():
-            _shutil.copyfile(dat_path, final_dat)
-        _shutil.rmtree(run_dir, ignore_errors=True)
+        # Attempt-scoped success log stem: a second successful solve in the
+        # same generation keeps its logs under a new stem instead of
+        # overwriting the prior successful attempt's logs.
+        _success_stem = _next_attempt_log_stem(fdir, "solve.r%d" % generation)
+        try:
+            _staged_logs = _publish_solver_logs(
+                run_dir, _success_stem, _stdout_b, _stderr_b, _capture,
+                return_code=proc.returncode, outcome="success",
+            )
+        except Exception as exc:
+            return _fail("solver_log_publish_failed", "failed to publish solver logs: %s" % exc,
+                         extra={"solver_log_publish_error": str(exc)[:500], "outcome": "failed", "return_code": proc.returncode})
 
-        frd_checksum = _fem_mesh_file_checksum(final_frd)
-        dat_checksum = _fem_mesh_file_checksum(final_dat) if final_dat.is_file() else None
-        solved_at = datetime.datetime.utcnow().isoformat() + "Z"
+        _publish_pairs = [
+            (run_deck, deck_path),
+            (frd_path, final_frd),
+            (dat_path if dat_path.is_file() else None, final_dat),
+            (run_dir / (_success_stem + ".stdout.log"), fdir / (_success_stem + ".stdout.log")),
+            (run_dir / (_success_stem + ".stderr.log"), fdir / (_success_stem + ".stderr.log")),
+        ]
+        _backups: dict[Path, Path | None] = {}
+        _committed = False
+        try:
+            for _src, _dst in _publish_pairs:
+                if _dst.is_file():
+                    _fd, _tmp = tempfile.mkstemp(prefix=".fem-solve-backup-", dir=str(fdir))
+                    os.close(_fd)
+                    os.replace(_dst, _tmp)
+                    _backups[_dst] = Path(_tmp)
+                else:
+                    _backups[_dst] = None
+            for _src, _dst in _publish_pairs:
+                if _src is not None:
+                    os.replace(_src, _dst)
+            # Remap staged log provenance to final published paths.
+            solver_logs = {}
+            for _stream in ("stdout", "stderr"):
+                _entry = dict(_staged_logs[_stream])
+                _entry["path"] = str(fdir / (_success_stem + "." + _stream + ".log"))
+                solver_logs[_stream] = _entry
+            frd_checksum = _fem_mesh_file_checksum(final_frd)
+            dat_checksum = _fem_mesh_file_checksum(final_dat) if final_dat.is_file() else None
+            deck_checksum = _fem_mesh_file_checksum(deck_path)
+            solved_at = datetime.datetime.utcnow().isoformat() + "Z"
 
-        provenance = {
-            "generation": generation,
-            "mesh_path": str(mesh_path),
-            "mesh_checksum": mesh_checksum_recorded or _fem_mesh_file_checksum(mesh_path),
-            "deck_path": str(deck_path),
-            "deck_checksum": deck_checksum,
-            "solver_executable": ccx_bin,
-            "solver_version": ccx_version,
-            "solver_return_code": proc.returncode,
-            "solver_completion_status": "success",
-            "frd_path": str(final_frd),
-            "frd_checksum": frd_checksum,
-            "dat_path": str(final_dat) if final_dat.is_file() else None,
-            "dat_checksum": dat_checksum,
-            "fixed_node_count": len(fixed_nodes),
-            "load_node_count": len(load_nodes),
-            "max_abs_displacement": parsed["max_abs_displacement"],
-            "max_abs_stress": parsed["max_abs_stress"],
-            "engineering_reviewed": False,
-        }
-
-        new_record = dict(record)
-        new_record.update({
-            "status": "solved",
-            "usable": True,
-            "solved_at": solved_at,
-            "analysis_state": {
+            provenance = {
                 "generation": generation,
+                "mesh_path": str(mesh_path),
+                "mesh_checksum": mesh_checksum_recorded or _fem_mesh_file_checksum(mesh_path),
+                "deck_path": str(deck_path),
+                "deck_checksum": deck_checksum,
+                "solver_executable": ccx_bin,
+                "solver_version": ccx_version,
+                "solver_return_code": proc.returncode,
+                "solver_completion_status": "success",
+                "solver_logs": solver_logs,
+                "frd_path": str(final_frd),
+                "frd_checksum": frd_checksum,
+                "dat_path": str(final_dat) if final_dat.is_file() else None,
+                "dat_checksum": dat_checksum,
+                "fixed_node_count": len(fixed_nodes),
+                "load_node_count": len(load_nodes),
+                "max_abs_displacement": parsed["max_abs_displacement"],
+                "max_abs_stress": parsed["max_abs_stress"],
+                "engineering_reviewed": False,
+            }
+
+            new_record = dict(record)
+            new_record.update({
                 "status": "solved",
                 "usable": True,
-                "mesh_generation": mesh_generation,
-                "solve_generation": generation,
-            },
-            "latest_attempt": {
-                "op": "fem_solve",
-                "status": "ok",
-                "at": solved_at,
-                "generation": generation,
-            },
-            "last_successful_solve": provenance,
-        })
-        _write_canonical_record(canonical_path, new_record)
+                "solved_at": solved_at,
+                "analysis_state": {
+                    "generation": generation,
+                    "status": "solved",
+                    "usable": True,
+                    "mesh_generation": mesh_generation,
+                    "solve_generation": generation,
+                },
+                "latest_attempt": {
+                    "op": "fem_solve",
+                    "status": "ok",
+                    "at": solved_at,
+                    "generation": generation,
+                    "solver_logs": solver_logs,
+                    "outcome": "success",
+                    "return_code": proc.returncode,
+                },
+                "last_successful_solve": provenance,
+            })
+            _write_canonical_record(canonical_path, new_record)
+            _committed = True
+        except BaseException:
+            # Roll back every canonical artifact replaced above.
+            for _dst, _backup in _backups.items():
+                try:
+                    if _backup is not None and _backup.is_file():
+                        os.replace(_backup, _dst)
+                        _backups[_dst] = None
+                    elif _dst.is_file():
+                        _dst.unlink()
+                except Exception:
+                    pass
+            raise
+        finally:
+            # Discard backups only after a successful commit (or confirmed
+            # restoration, which clears the entry above). An un-restored
+            # backup is the last recoverable copy of a prior artifact and
+            # is deliberately preserved for recovery.
+            if _committed:
+                for _backup in _backups.values():
+                    if _backup is not None:
+                        try:
+                            _backup.unlink(missing_ok=True)
+                        except Exception:
+                            pass
 
         try:
             _write_meta_shim(meta_path, new_record, record.get("fixed_face", ""), record.get("load_face", ""))
@@ -20589,15 +21756,26 @@ def _op_fem_solve(params: dict[str, Any]) -> dict[str, Any]:
             "load_node_count": len(load_nodes),
             "solver_version": ccx_version,
             "solver_return_code": proc.returncode,
+            "solver_logs": solver_logs,
             "max_abs_displacement": parsed["max_abs_displacement"],
             "max_abs_stress": parsed["max_abs_stress"],
             "provenance": provenance,
             "success": True,
         }}
     except Exception as exc:
-        _record_failed_attempt(canonical_path, str(exc))
+        _record_failed_attempt(canonical_path, str(exc), op="fem_solve")
         return {"ok": False, "op": "fem_solve", "error": str(exc)}
     finally:
+        # Guaranteed cleanup on every surviving-process path: temp run dir
+        # and cooperative-cancel signal never outlive the operation (a
+        # consumed "cancelled" marker is preserved for the bridge).
+        try:
+            if run_dir is not None:
+                import shutil as _shutil2
+                _shutil2.rmtree(run_dir, ignore_errors=True)
+        except Exception:
+            pass
+        _cleanup_cancel_signal(cancel_signal_path)
         try: ws_mod.release_lock(lock_path, pid)
         except Exception: pass
 
@@ -20715,6 +21893,25 @@ def _op_fem_inspect(params: dict[str, Any]) -> dict[str, Any]:
     frd_state = _fem_inspect_artifact(last_solve.get("frd_path"), last_solve.get("frd_checksum"))
     dat_state = _fem_inspect_artifact(last_solve.get("dat_path"), last_solve.get("dat_checksum"))
 
+    # MB-4 solver-log artifact states (read-only, same checksum discipline as
+    # other artifacts). Included only when provenance references logs.
+    def _log_states(logs_owner: Any) -> dict[str, Any]:
+        logs = logs_owner.get("solver_logs") if isinstance(logs_owner, dict) else None
+        states: dict[str, Any] = {}
+        if isinstance(logs, dict):
+            for _stream in ("stdout", "stderr"):
+                _entry = logs.get(_stream)
+                if isinstance(_entry, dict) and _entry.get("path"):
+                    states[_stream] = _fem_inspect_artifact(_entry.get("path"), _entry.get("sha256"))
+        return states
+
+    _mesh_logs_owner = record.get("last_successful_mesh") or {}
+    if not (isinstance(_mesh_logs_owner, dict) and _mesh_logs_owner.get("solver_logs")):
+        _mesh_logs_owner = record
+    mesh_log_states = _log_states(_mesh_logs_owner)
+    solve_log_states = _log_states(last_solve)
+    latest_log_states = _log_states(record.get("latest_attempt") or {})
+
     # mesh_current: recorded mesh generation == current generation AND the mesh
     # artifact exists with a matching checksum.
     mesh_current = bool(
@@ -20779,6 +21976,12 @@ def _op_fem_inspect(params: dict[str, Any]) -> dict[str, Any]:
             "deck": deck_state,
             "frd": frd_state,
             "dat": dat_state,
+            **({"mesh_stdout_log": mesh_log_states["stdout"]} if "stdout" in mesh_log_states else {}),
+            **({"mesh_stderr_log": mesh_log_states["stderr"]} if "stderr" in mesh_log_states else {}),
+            **({"solver_stdout_log": solve_log_states["stdout"]} if "stdout" in solve_log_states else {}),
+            **({"solver_stderr_log": solve_log_states["stderr"]} if "stderr" in solve_log_states else {}),
+            **({"latest_attempt_stdout_log": latest_log_states["stdout"]} if "stdout" in latest_log_states else {}),
+            **({"latest_attempt_stderr_log": latest_log_states["stderr"]} if "stderr" in latest_log_states else {}),
         },
         "success": True,
     }}
@@ -20988,7 +22191,7 @@ def _thermal_assemble_solve_input(record, workspace_str):
     if generation <= 0:
         raise ValueError("invalid generation")
     status = record.get("status")
-    if status != "mesh_ready":
+    if status not in ("mesh_ready", "solved"):
         raise ValueError("mesh not ready (status %s)" % status)
     analysis_state = record.get("analysis_state")
     mesh_generation = (
@@ -21113,9 +22316,6 @@ def _thermal_assemble_solve_input(record, workspace_str):
     }
 
 
-import subprocess as _subprocess_thermal
-
-
 def _thermal_execute_solver(deck_content, workspace_dir, generation):
     import os, hashlib, tempfile
     from pathlib import Path
@@ -21171,42 +22371,145 @@ def _thermal_execute_solver(deck_content, workspace_dir, generation):
 
     # ccx expects the input stem (without extension).
     stem = deck_path.stem
-    cmd = [ccx, stem]
+    cancel_signal_path = _cancel_signal_path(work_dir)
+
+    def _cleanup_ccx_side_files():
+        # CalculiX drops per-run side files (<stem>.sta/.cvg/.12d and the
+        # shared spooles.out) beside the deck. They are not referenced by
+        # provenance (the bounded stdout/stderr logs are), and the FEM
+        # solve path already discards them with its temp run dir. Remove
+        # only this attempt's files so prior attempts' and successful
+        # artifacts are preserved.
+        for _name in (stem + ".sta", stem + ".cvg", stem + ".12d", "spooles.out"):
+            try:
+                (work_dir / _name).unlink(missing_ok=True)
+            except OSError:
+                pass
+    _log_publish_errors: list[str] = []
+
+    def _publish_logs(stdout_b, stderr_b, capture, return_code, outcome):
+        # MB-4: attempt-scoped bounded logs beside the attempt deck. The stem
+        # is collision-safe (reserved above), so prior attempts'/successful
+        # results' logs are never overwritten, on any outcome. Publication
+        # errors are recorded (never silently suppressed): success callers
+        # must treat None logs as failure (mandatory success logs). The
+        # cancel signal is deliberately not unlinked here: the operation
+        # finally-cleanup owns it (preserving the consumed marker).
+        try:
+            return _publish_solver_logs(
+                work_dir, stem, stdout_b, stderr_b, capture,
+                return_code=return_code, outcome=outcome,
+            )
+        except Exception as exc:
+            _log_publish_errors.append(str(exc)[:500])
+            return None
+
     try:
-        proc = _subprocess_thermal.run(
-            cmd, cwd=str(work_dir), capture_output=True, text=True, timeout=300
+        proc = _run_solver_with_tree(
+            [ccx, stem],
+            cwd=str(work_dir),
+            timeout=400,
+            cancel_signal_path=str(cancel_signal_path),
         )
-    except _subprocess_thermal.TimeoutExpired as exc:
+    except subprocess.TimeoutExpired as exc:
+        _logs = _publish_logs(
+            _solver_stream_bytes(exc, "stdout"), _solver_stream_bytes(exc, "stderr"),
+            _solver_capture_of(exc), None, "timeout")
+        _cleanup_ccx_side_files()
         return {
             "ok": False, "error_code": "solver_timeout",
-            "error": "CalculiX timed out after 300s",
+            "error": "CalculiX timed out after 400s",
             "return_code": None,
-            "stdout": (exc.stdout or "")[:4000],
-            "stderr": (exc.stderr or "")[:4000],
+            "outcome": "timeout",
+            "solver_logs": _logs,
+            "log_publish_error": _log_publish_errors[-1] if _log_publish_errors else None,
+            "stdout": (_solver_stream_bytes(exc, "stdout").decode("utf-8", errors="replace"))[:4000],
+            "stderr": (_solver_stream_bytes(exc, "stderr").decode("utf-8", errors="replace"))[:4000],
             "deck_path": str(deck_path),
+            "solver_executable": ccx,
+            "deck_checksum": deck_checksum,
+            "generation": gen,
+        }
+    except Exception as exc:
+        _logs = _publish_logs(b"", b"", _solver_capture_of(exc), None, "failed")
+        _cleanup_ccx_side_files()
+        return {
+            "ok": False, "error_code": "solver_exec_failed",
+            "error": "CalculiX execution failed: %s" % exc,
+            "return_code": None,
+            "outcome": "failed",
+            "solver_logs": _logs,
+            "log_publish_error": _log_publish_errors[-1] if _log_publish_errors else None,
+            "stdout": "",
+            "stderr": "",
+            "deck_path": str(deck_path),
+            "solver_executable": ccx,
             "deck_checksum": deck_checksum,
             "generation": gen,
         }
 
+    _capture = _solver_capture_of(proc)
+    _outcome = _solver_outcome_of(proc, proc.returncode)
+    _stdout_b = _solver_stream_bytes(proc, "stdout")
+    _stderr_b = _solver_stream_bytes(proc, "stderr")
+    _stdout_text = _stdout_b.decode("utf-8", errors="replace")
+    _stderr_text = _stderr_b.decode("utf-8", errors="replace")
+
     if proc.returncode != 0:
+        if _outcome == "cancelled":
+            _consume_cancel_signal(cancel_signal_path)
+        _logs = _publish_logs(_stdout_b, _stderr_b, _capture, proc.returncode, _outcome)
+        _cleanup_ccx_side_files()
         return {
             "ok": False, "error_code": "solver_failed",
             "error": "CalculiX exited with code %d" % proc.returncode,
             "return_code": proc.returncode,
-            "stdout": (proc.stdout or "")[:4000],
-            "stderr": (proc.stderr or "")[:4000],
+            "outcome": _outcome,
+            "solver_logs": _logs,
+            "log_publish_error": _log_publish_errors[-1] if _log_publish_errors else None,
+            "stdout": _stdout_text[:4000],
+            "stderr": _stderr_text[:4000],
             "deck_path": str(deck_path),
+            "solver_executable": ccx,
             "deck_checksum": deck_checksum,
             "generation": gen,
         }
     if not frd_path.is_file() or frd_path.stat().st_size == 0:
+        _logs = _publish_logs(_stdout_b, _stderr_b, _capture, proc.returncode, "failed")
+        _cleanup_ccx_side_files()
         return {
             "ok": False, "error_code": "missing_frd",
             "error": "CalculiX did not produce a non-empty .frd file",
             "return_code": proc.returncode,
-            "stdout": (proc.stdout or "")[:4000],
-            "stderr": (proc.stderr or "")[:4000],
+            "outcome": "failed",
+            "solver_logs": _logs,
+            "log_publish_error": _log_publish_errors[-1] if _log_publish_errors else None,
+            "stdout": _stdout_text[:4000],
+            "stderr": _stderr_text[:4000],
             "deck_path": str(deck_path),
+            "solver_executable": ccx,
+            "deck_checksum": deck_checksum,
+            "generation": gen,
+        }
+
+    if _cancel_requested(cancel_signal_path):
+        # Cancel requested while ccx ran (or before it started) but capture
+        # polling missed the exit boundary: abort before success return so
+        # no successful result is committed after cancellation.
+        _consume_cancel_signal(cancel_signal_path)
+        _logs = _publish_logs(_stdout_b, _stderr_b, _capture, proc.returncode, "cancelled")
+        _cleanup_ccx_side_files()
+        return {
+            "ok": False, "error_code": "solver_cancelled",
+            "error": "CalculiX cancelled by request",
+            "return_code": proc.returncode,
+            "outcome": "cancelled",
+            "solver_logs": _logs,
+            "log_publish_error": _log_publish_errors[-1] if _log_publish_errors else None,
+            "stdout": _stdout_text[:4000],
+            "stderr": _stderr_text[:4000],
+            "deck_path": str(deck_path),
+            "solver_executable": ccx,
             "deck_checksum": deck_checksum,
             "generation": gen,
         }
@@ -21223,11 +22526,38 @@ def _thermal_execute_solver(deck_content, workspace_dir, generation):
         except Exception:
             return None
 
+    _success_logs = _publish_logs(_stdout_b, _stderr_b, _capture, proc.returncode, "success")
+    if _success_logs is None:
+        # Mandatory success logs: a successful solver run whose bounded logs
+        # could not be published must not be reported (or committed) as a
+        # successful solve. Partial log files were cleaned by the publisher.
+        _cleanup_ccx_side_files()
+        return {
+            "ok": False,
+            "error_code": "solver_log_publish_failed",
+            "error": "CalculiX completed but bounded solver logs could not be published: %s" % (_log_publish_errors[-1] if _log_publish_errors else "unknown error"),
+            "return_code": proc.returncode,
+            "outcome": "failed",
+            "process_outcome": "success",
+            "solver_logs": None,
+            "log_publish_error": _log_publish_errors[-1] if _log_publish_errors else None,
+            "stdout": _stdout_text[:4000],
+            "stderr": _stderr_text[:4000],
+            "deck_path": str(deck_path),
+            "solver_executable": ccx,
+            "deck_checksum": deck_checksum,
+            "generation": gen,
+        }
+    _cleanup_ccx_side_files()
     return {
         "ok": True,
         "generation": gen,
         "solver": "calculix",
+        "outcome": "success",
+        "process_outcome": "success",
+        "solver_logs": _success_logs,
         "solver_return_code": proc.returncode,
+        "solver_executable": ccx,
         "deck_path": str(deck_path),
         "deck_checksum": deck_checksum,
         "frd_path": str(frd_path),
@@ -21236,8 +22566,8 @@ def _thermal_execute_solver(deck_content, workspace_dir, generation):
         "dat_path": str(dat_path) if dat_path.is_file() else None,
         "dat_size": _size(dat_path) if dat_path.is_file() else 0,
         "dat_checksum": _cksum(dat_path) if dat_path.is_file() else None,
-        "stdout": (proc.stdout or "")[:4000],
-        "stderr": (proc.stderr or "")[:4000],
+        "stdout": _stdout_text[:4000],
+        "stderr": _stderr_text[:4000],
     }
 
 
@@ -22174,72 +23504,1431 @@ def _thermal_cross_section_heat_rate(nodes, tetrahedra, temperatures, conductivi
 
 
 
-def _thermal_compute_boundary_heat_rates(flux, cold_nodes, hot_nodes, cold_area, hot_area, cold_normal, hot_normal):
+#: Triangle quadrature rule (4-point), exact for integrands of total degree
+#: <= 2 on a triangle.  Barycentric (u, v, w), u+v+w=1; weights sum to 1.
+_THERMAL_TRI_QUAD_BARY = [
+    (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+    (0.6, 0.2, 0.2),
+    (0.2, 0.6, 0.2),
+    (0.2, 0.2, 0.6),
+]
+_THERMAL_TRI_QUAD_WEIGHTS = [-27.0 / 48.0, 25.0 / 48.0, 25.0 / 48.0, 25.0 / 48.0]
+
+#: SPR least-squares polynomial degrees attempted, in preference order.
+_THERMAL_SPR_DEGREES = (2, 1)
+
+#: Minimum number of patch nodes required to support each degree (>= number of
+#: polynomial terms so the fit is at least determined; conditioning decides).
+_THERMAL_SPR_MIN_NODES = {1: 4, 2: 10}
+
+#: Initial patch radius as a multiple of the local mesh characteristic length.
+_THERMAL_SPR_INITIAL_RADIUS_FACTOR = 2.0
+#: Maximum patch radius as a multiple of the local mesh characteristic length.
+_THERMAL_SPR_MAX_RADIUS_FACTOR = 8.0
+#: Radius expansion multiplier per failed patch attempt.
+_THERMAL_SPR_RADIUS_EXPANSION = 1.5
+#: Condition-number threshold beyond which a fit is treated as rank-deficient
+#: / poorly conditioned and rejected (normal-equations based estimate).
+_THERMAL_SPR_CONDITION_LIMIT = 1e12
+
+#: Local (layer-based) patch limits for the redesigned SPR recovery.  These
+#: bound the deterministic layer-patch builder only; they do not yet affect
+#: the existing radius-based recovery path.
+_THERMAL_SPR_LOCAL_MAX_LAYER = 6
+_THERMAL_SPR_LOCAL_MAX_NODES = 256
+_THERMAL_SPR_LOCAL_MAX_RADIUS_FACTOR = 4.0
+_THERMAL_SPR_LOCAL_MIN_SUPPORT_NODES = 20
+
+#: Diagonal-ratio conditioning limit for the QR least-squares helper
+#: (Step 2).  Estimates above this ratio are rejected explicitly.
+_THERMAL_SPR_QR_CONDITION_LIMIT = 1e3
+
+#: Minimum patch nodes for a linear fit in the active SPR recovery path.
+_THERMAL_SPR_LINEAR_MIN_NODES = 8
+#: Residual acceptance limits (normalized by patch temperature range).
+_THERMAL_SPR_RMS_OVER_RANGE_LIMIT = 0.01
+_THERMAL_SPR_MAX_OVER_RANGE_LIMIT = 0.05
+#: Successive-layer gradient stability tolerance (relative).
+_THERMAL_SPR_GRADIENT_STABILITY_TOLERANCE = 0.10
+
+
+def _thermal_vec_sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _thermal_vec_dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _thermal_vec_cross(a, b):
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _thermal_vec_norm(a):
+    return math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+
+
+def _thermal_lu_solve(A, b):
+    """Solve the square system ``A x = b`` by Gaussian elimination with partial
+    pivoting.
+
+    Returns ``(x, condition_estimate)`` where the condition estimate is the
+    ratio of the largest to the smallest nonzero pivot magnitude (a
+    defensible, implementation-free proxy for conditioning).  Raises
+    ``ValueError`` on a singular or numerically singular matrix.
+    """
+    n = len(A)
+    if any(len(row) != n for row in A):
+        raise ValueError("non_square_matrix")
+    M = [list(A[i]) + [float(b[i])] for i in range(n)]
+    max_pivot = 0.0
+    min_pivot = None
+    for col in range(n):
+        piv_row = max(range(col, n), key=lambda r: abs(M[r][col]))
+        piv = M[piv_row][col]
+        if abs(piv) < 1e-300:
+            raise ValueError("singular_matrix")
+        max_pivot = max(max_pivot, abs(piv))
+        min_pivot = abs(piv) if (min_pivot is None or abs(piv) < min_pivot) else min_pivot
+        if piv_row != col:
+            M[col], M[piv_row] = M[piv_row], M[col]
+        for r in range(col + 1, n):
+            factor = M[r][col] / piv
+            if factor == 0.0:
+                continue
+            for c in range(col, n + 1):
+                M[r][c] -= factor * M[col][c]
+    x = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        acc = M[i][n]
+        for j in range(i + 1, n):
+            acc -= M[i][j] * x[j]
+        x[i] = acc / M[i][i]
+    cond = (max_pivot / min_pivot) if min_pivot else float("inf")
+    return x, cond
+
+
+def _thermal_least_squares(rows, b):
+    """Least-squares solve ``min ||A c - b||`` via the normal equations.
+
+    ``rows`` is a list of design rows (each a list of term values); ``b`` is the
+    list of observations.  Returns ``(coeffs, condition_estimate)``.
+    """
+    n_terms = len(rows[0])
+    AtA = [[0.0] * n_terms for _ in range(n_terms)]
+    Atb = [0.0] * n_terms
+    for k in range(len(rows)):
+        row = rows[k]
+        bk = b[k]
+        for i in range(n_terms):
+            ri = row[i]
+            Atb[i] += ri * bk
+            for j in range(n_terms):
+                AtA[i][j] += ri * row[j]
+    return _thermal_lu_solve(AtA, Atb)
+
+
+def _thermal_poly_terms(xp, yp, zp, degree):
+    """Design-row terms for a local polynomial in normalized coordinates."""
+    if degree == 1:
+        return [1.0, xp, yp, zp]
+    return [
+        1.0,
+        xp,
+        yp,
+        zp,
+        xp * xp,
+        yp * yp,
+        zp * zp,
+        xp * yp,
+        yp * zp,
+        zp * xp,
+    ]
+
+
+def _thermal_poly_gradient(coeffs, xp, yp, zp, degree):
+    """Gradient of the fitted polynomial at normalized point (xp, yp, zp)."""
+    if degree == 1:
+        return (coeffs[1], coeffs[2], coeffs[3])
+    cx, cy, cz = coeffs[1], coeffs[2], coeffs[3]
+    cx2, cy2, cz2 = coeffs[4], coeffs[5], coeffs[6]
+    cxy, cyz, czx = coeffs[7], coeffs[8], coeffs[9]
+    ddx = cx + 2.0 * cx2 * xp + cxy * yp + czx * zp
+    ddy = cy + 2.0 * cy2 * yp + cxy * xp + cyz * zp
+    ddz = cz + 2.0 * cz2 * zp + cyz * yp + czx * xp
+    return (ddx, ddy, ddz)
+
+
+def _thermal_all_finite_coords(coords_dict):
+    for nid, c in coords_dict.items():
+        try:
+            x, y, z = float(c[0]), float(c[1]), float(c[2])
+        except (TypeError, ValueError, IndexError) as exc:
+            raise ValueError("non_finite_coordinates: node %r" % (nid,)) from exc
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            raise ValueError("non_finite_coordinates: node %r" % (nid,))
+
+
+def _thermal_spr_patch_nodes(point, nodes, tets_by_tag, radius):
+    """Collect the patch of mesh nodes around ``point``.
+
+    A tetrahedron is seeded into the patch when any of its corner nodes lies
+    within ``radius`` of ``point``; every node of each seeded tetrahedron joins
+    the patch.  This builds the patch from actual tetrahedral connectivity
+    (not a bare coordinate filter) while using a mesh-scaled radius.
+    """
+    px, py, pz = point
+    node_ids = set()
+    for tet in tets_by_tag.values():
+        seeded = False
+        for nid in tet["nodes"][:4]:
+            c = nodes.get(nid)
+            if c is None:
+                continue
+            if (c[0] - px) ** 2 + (c[1] - py) ** 2 + (c[2] - pz) ** 2 <= radius * radius:
+                seeded = True
+                break
+        if seeded:
+            for nid in tet["nodes"]:
+                if nid in nodes:
+                    node_ids.add(nid)
+    return sorted(node_ids)
+
+
+def _thermal_spr_mesh_char(triangles, nodes):
+    """Characteristic local mesh scale: mean corner edge length of the boundary
+    triangles.  Falls back to 1.0 when no edge can be measured."""
+    total = 0.0
+    count = 0
+    for (_tag, nrefs) in triangles:
+        pts = []
+        ok = True
+        for nid in nrefs[:3]:
+            c = nodes.get(nid)
+            if c is None:
+                ok = False
+                break
+            pts.append(c)
+        if not ok or len(pts) < 3:
+            continue
+        for i in range(3):
+            for j in range(i + 1, 3):
+                total += _thermal_point_dist(pts[i], pts[j])
+                count += 1
+    if count <= 0:
+        return 1.0
+    return total / count
+
+
+def _thermal_tet_corner_map(tetrahedra):
+    """Validate tetrahedral connectivity and map tag -> its 4 corner node IDs.
+
+    ``tetrahedra`` is an iterable of dicts with ``"tag"`` and ``"nodes"``
+    (the first four entries of ``"nodes"`` are the corner nodes; any further
+    entries are midside nodes and are ignored here).  Returns a dict mapping
+    each tetrahedron tag to its corner 4-tuple, in input order.  Raises
+    ``ValueError`` on malformed entries, duplicate tags, fewer than four
+    node IDs, or repeated corner IDs within one tetrahedron.  Empty input
+    returns an empty dict.
+    """
+    corner_map = {}
+    for tet in tetrahedra:
+        if not isinstance(tet, dict) or "tag" not in tet or "nodes" not in tet:
+            raise ValueError("invalid_tetrahedron")
+        tag = tet["tag"]
+        if tag in corner_map:
+            raise ValueError("duplicate_tetrahedron_tag: %r" % (tag,))
+        tet_nodes = tet["nodes"]
+        if not isinstance(tet_nodes, (list, tuple)) or len(tet_nodes) < 4:
+            raise ValueError("invalid_tetrahedron_nodes: %r" % (tag,))
+        corners = tuple(tet_nodes[:4])
+        if len(set(corners)) != 4:
+            raise ValueError("degenerate_tetrahedron_corners: %r" % (tag,))
+        corner_map[tag] = corners
+    return corner_map
+
+
+def _thermal_sorted_tags(tags):
+    try:
+        return sorted(tags)
+    except TypeError as exc:
+        raise ValueError("invalid_tetrahedron_tag") from exc
+
+
+def _thermal_tet_face_adjacency(tetrahedra):
+    """Face adjacency between tetrahedra, keyed by tetrahedron tag.
+
+    Two tetrahedra are face-adjacent when they share exactly three corner
+    node IDs (one triangular face).  Built in one pass with a
+    face-to-tetrahedra index -- no all-pairs comparison -- using corner
+    nodes only (midside nodes never define face adjacency).  Faces with a
+    single incident tetrahedron are boundary faces and contribute no
+    adjacency.  A face with more than two incident tetrahedra is
+    non-manifold and raises ``ValueError``.  Returns a dict mapping every
+    tetrahedron tag to its sorted list of face-adjacent tags (lists may be
+    empty for isolated/boundary-only tetrahedra).
+    """
+    corner_map = _thermal_tet_corner_map(tetrahedra)
+    face_to_tags = {}
+    for tag in _thermal_sorted_tags(corner_map):
+        c = corner_map[tag]
+        for face in ((c[0], c[1], c[2]), (c[0], c[1], c[3]),
+                     (c[0], c[2], c[3]), (c[1], c[2], c[3])):
+            face_to_tags.setdefault(tuple(sorted(face)), []).append(tag)
+    adjacency = {tag: set() for tag in corner_map}
+    for face in sorted(face_to_tags):
+        tags = face_to_tags[face]
+        if len(tags) > 2:
+            raise ValueError(
+                "non_manifold_face: %r incident tetrahedra %r" % (face, tags))
+        if len(tags) == 2:
+            adjacency[tags[0]].add(tags[1])
+            adjacency[tags[1]].add(tags[0])
+    return {tag: _thermal_sorted_tags(adjacency[tag]) for tag in adjacency}
+
+
+def _thermal_tet_node_adjacency(tetrahedra):
+    """Node adjacency between tetrahedra, keyed by tetrahedron tag.
+
+    Two tetrahedra are node-adjacent when they share at least one corner
+    node ID.  Built with a single corner node-to-tetrahedra inverted index
+    (no all-pairs tetrahedron comparison); midside nodes are ignored.
+    Returns a dict mapping every tetrahedron tag to its sorted list of
+    node-adjacent tags.  This map is only for the explicit fallback in
+    ``_thermal_spr_local_patch``; it is not a substitute for face adjacency.
+    """
+    corner_map = _thermal_tet_corner_map(tetrahedra)
+    node_to_tags = {}
+    for tag in _thermal_sorted_tags(corner_map):
+        for nid in corner_map[tag]:
+            node_to_tags.setdefault(nid, []).append(tag)
+    adjacency = {tag: set() for tag in corner_map}
+    for nid in _thermal_sorted_tags(node_to_tags):
+        for tag in node_to_tags[nid]:
+            adjacency[tag].update(node_to_tags[nid])
+    for tag in adjacency:
+        adjacency[tag].discard(tag)
+    return {tag: _thermal_sorted_tags(adjacency[tag]) for tag in adjacency}
+
+
+def _thermal_tet_quality(corner_coords):
+    """Scale-independent tetrahedron quality measure.
+
+    Returns the ratio of the minimum altitude to the maximum edge length.
+    For a regular tetrahedron this is ~0.816; for a sliver it approaches 0.
+    A value below 0.01 indicates a pathological sliver unsuitable as a seed.
+
+    ``corner_coords`` is a sequence of four (x, y, z) tuples.
+    """
     import math as _math
-    if not isinstance(flux, dict):
-        raise ValueError("invalid_flux")
-    cold_list = list(cold_nodes) if cold_nodes is not None else []
-    hot_list = list(hot_nodes) if hot_nodes is not None else []
-    if not cold_list:
-        raise ValueError("empty_cold_node_set")
-    if not hot_list:
-        raise ValueError("empty_hot_node_set")
-    if set(cold_list) & set(hot_list):
+    # Compute the 6 edge vectors and lengths
+    edges = []
+    for i in range(4):
+        for j in range(i + 1, 4):
+            dx = corner_coords[i][0] - corner_coords[j][0]
+            dy = corner_coords[i][1] - corner_coords[j][1]
+            dz = corner_coords[i][2] - corner_coords[j][2]
+            edges.append(_math.sqrt(dx * dx + dy * dy + dz * dz))
+    max_edge = max(edges)
+    if max_edge <= 0.0:
+        return 0.0
+
+    # Volume via scalar triple product: V = |(a-b)·((c-b)×(d-b))| / 6
+    b = corner_coords[0]
+    a = corner_coords[1]
+    c = corner_coords[2]
+    d = corner_coords[3]
+    ab = (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+    cb = (c[0] - b[0], c[1] - b[1], c[2] - b[2])
+    db = (d[0] - b[0], d[1] - b[1], d[2] - b[2])
+    cross = _thermal_vec_cross(cb, db)
+    vol = abs(_thermal_vec_dot(ab, cross)) / 6.0
+    if vol <= 0.0:
+        return 0.0
+
+    # Face areas (4 faces)
+    face_areas = []
+    face_vertices = ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3))
+    for fv in face_vertices:
+        p1 = corner_coords[fv[0]]
+        p2 = corner_coords[fv[1]]
+        p3 = corner_coords[fv[2]]
+        v1 = _thermal_vec_sub(p2, p1)
+        v2 = _thermal_vec_sub(p3, p1)
+        cr = _thermal_vec_cross(v1, v2)
+        face_areas.append(0.5 * _thermal_vec_norm(cr))
+    max_face_area = max(face_areas)
+    if max_face_area <= 0.0:
+        return 0.0
+
+    # Minimum altitude = 3V / max_face_area
+    min_altitude = 3.0 * vol / max_face_area
+    return min_altitude / max_edge
+
+
+def _thermal_spr_seed_h_local(tetrahedra, nodes, seed_tags, corner_map=None):
+    """Local characteristic length of seed tetrahedra.
+
+    Returns the median of the six corner-edge lengths of every *suitable* seed
+    tetrahedron.  Seeds with a quality measure (min_altitude / max_edge) below
+    0.01 are treated as slivers and excluded from the h_local estimate *if
+    there are other suitable seeds available*.  If all provided seeds are
+    slivers, the function falls back to using all seeds (original behavior)
+    to avoid failing on meshes where the only available seeds have low quality
+    but reasonable edge lengths.  For an even number of edges the median is
+    the mean of the two middle values.  Raises ``ValueError`` for
+    empty/unknown seeds, missing or non-finite node coordinates, or any
+    non-positive/non-finite edge length (degenerate seed geometry).  Units
+    follow the mesh coordinates.
+    """
+    import math as _math
+
+    if corner_map is None:
+        corner_map = _thermal_tet_corner_map(tetrahedra)
+    seeds = _thermal_sorted_tags(set(seed_tags))
+    if not seeds:
+        raise ValueError("empty_seed_tetrahedra")
+
+    # First pass: collect coordinates and validate edges for all seeds.
+    # This ensures degenerate geometry (zero/non-finite edges) is caught first.
+    seed_coords = {}
+    all_edges = []
+    for tag in seeds:
+        if tag not in corner_map:
+            raise ValueError("unknown_seed_tetrahedron: %r" % (tag,))
+        coords = []
+        for nid in corner_map[tag]:
+            if nid not in nodes:
+                raise ValueError("missing_node_coordinates: %r" % (nid,))
+            try:
+                x, y, z = (float(nodes[nid][0]), float(nodes[nid][1]),
+                           float(nodes[nid][2]))
+            except (TypeError, ValueError, IndexError) as exc:
+                raise ValueError(
+                    "non_finite_node_coordinates: %r" % (nid,)) from exc
+            if not (_math.isfinite(x) and _math.isfinite(y)
+                    and _math.isfinite(z)):
+                raise ValueError("non_finite_node_coordinates: %r" % (nid,))
+            coords.append((x, y, z))
+        seed_coords[tag] = coords
+        # Validate edges
+        for i, j in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)):
+            length = _thermal_point_dist(coords[i], coords[j])
+            if not _math.isfinite(length) or length <= 0.0:
+                raise ValueError("degenerate_seed_geometry")
+            all_edges.append((tag, length))
+
+    # Evaluate quality of each seed; identify slivers (quality < 0.01).
+    suitable_seeds = []
+    sliver_seeds = []
+    for tag in seeds:
+        quality = _thermal_tet_quality(seed_coords[tag])
+        if quality >= 0.01:
+            suitable_seeds.append(tag)
+        else:
+            sliver_seeds.append(tag)
+
+    # Use suitable seeds if available; otherwise fall back to all seeds.
+    if suitable_seeds:
+        edges = [length for tag, length in all_edges if tag in suitable_seeds]
+    else:
+        # All seeds are slivers - fall back to all edges (original behavior)
+        edges = [length for _, length in all_edges]
+
+    edges.sort()
+    mid = len(edges) // 2
+    if len(edges) % 2 == 1:
+        return edges[mid]
+    return 0.5 * (edges[mid - 1] + edges[mid])
+
+
+def _thermal_spr_local_patch(
+    tetrahedra, nodes, seed_tags, face_adjacency, node_adjacency, point,
+    h_local,
+    max_layer=_THERMAL_SPR_LOCAL_MAX_LAYER,
+    max_nodes=_THERMAL_SPR_LOCAL_MAX_NODES,
+    max_radius_factor=_THERMAL_SPR_LOCAL_MAX_RADIUS_FACTOR,
+    min_support_nodes=_THERMAL_SPR_LOCAL_MIN_SUPPORT_NODES,
+    corner_map=None,
+    tet_nodes_map=None,
+):
+    """Build a bounded local patch around ``point`` by tetrahedral layers.
+
+    Growth starts from ``seed_tags`` (layer 0) and adds complete
+    face-adjacency layers.  If face growth stalls (no new tetrahedra)
+    before ``min_support_nodes`` unique patch nodes are collected, growth
+    continues with node-adjacency layers and the result reports
+    ``node_fallback_used``.  A layer is never partially added: if the
+    complete next layer would exceed ``max_nodes`` unique nodes or the
+    radius cap ``max_radius_factor * h_local``, growth stops before that
+    layer (node-cap reason takes precedence when both would be exceeded).
+    If the seed patch itself violates a hard limit, ``ValueError`` is
+    raised.  Insufficient support at a cap/stall is reported via
+    ``sufficient_support=False``, not raised and never silently accepted
+    as a supported patch.
+
+    Patch nodes are *all* node IDs of included tetrahedra (corners and
+    midsides); ``max_radius`` is the largest distance from ``point`` to any
+    patch node.  Returns a dict with sorted ``tetrahedron_tags`` and
+    ``node_ids``, ``layer`` (last completed layer, seed = 0),
+    ``max_radius``, ``radius_cap``, ``h_local``, ``node_fallback_used``,
+    ``sufficient_support``, and ``stopping_reason`` in {"sufficient_support",
+    "layer_cap", "node_cap", "radius_cap", "stalled_growth"}.
+
+    If ``corner_map`` and ``tet_nodes_map`` are provided, they are used
+    instead of being rebuilt from ``tetrahedra``.  This avoids repeated
+    global index construction during per-quadrature-point patch growth.
+    """
+    import math as _math
+
+    try:
+        px, py, pz = float(point[0]), float(point[1]), float(point[2])
+    except (TypeError, ValueError, IndexError) as exc:
+        raise ValueError("invalid_point") from exc
+    if not (_math.isfinite(px) and _math.isfinite(py) and _math.isfinite(pz)):
+        raise ValueError("non_finite_point")
+    try:
+        h = float(h_local)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid_h_local") from exc
+    if not _math.isfinite(h) or h <= 0.0:
+        raise ValueError("invalid_h_local")
+    if (not isinstance(max_layer, int) or max_layer < 0
+            or not isinstance(max_nodes, int) or max_nodes <= 0
+            or not isinstance(min_support_nodes, int) or min_support_nodes <= 0
+            or not _math.isfinite(float(max_radius_factor))
+            or float(max_radius_factor) <= 0.0):
+        raise ValueError("invalid_limit")
+    radius_cap = float(max_radius_factor) * h
+
+    if corner_map is None:
+        corner_map = _thermal_tet_corner_map(tetrahedra)
+    if tet_nodes_map is None:
+        tet_nodes_map = {}
+        for tet in tetrahedra:
+            tet_nodes_map[tet["tag"]] = tuple(tet["nodes"])
+    seeds = sorted(set(seed_tags))
+    if not seeds:
+        raise ValueError("empty_seed_tetrahedra")
+    for tag in seeds:
+        if tag not in corner_map or tag not in face_adjacency:
+            raise ValueError("unknown_seed_tetrahedron: %r" % (tag,))
+    if node_adjacency is None:
+        node_adjacency = {}
+    point_t = (px, py, pz)
+
+    def _patch_state(tags):
+        node_ids = set()
+        max_radius = 0.0
+        for tag in tags:
+            if tag not in tet_nodes_map:
+                raise ValueError("unknown_tetrahedron_in_adjacency: %r" % (tag,))
+            for nid in tet_nodes_map[tag]:
+                if nid not in nodes:
+                    raise ValueError("missing_node_coordinates: %r" % (nid,))
+                try:
+                    coord = (float(nodes[nid][0]), float(nodes[nid][1]),
+                             float(nodes[nid][2]))
+                except (TypeError, ValueError, IndexError) as exc:
+                    raise ValueError(
+                        "non_finite_node_coordinates: %r" % (nid,)) from exc
+                if not all(_math.isfinite(v) for v in coord):
+                    raise ValueError(
+                        "non_finite_node_coordinates: %r" % (nid,))
+                node_ids.add(nid)
+                dist = _thermal_point_dist(coord, point_t)
+                if dist > max_radius:
+                    max_radius = dist
+        return sorted(node_ids), max_radius
+
+    included = set(seeds)
+    frontier = set(seeds)
+    layer = 0
+    node_ids, max_radius = _patch_state(included)
+    # Seed patch (layer 0) must respect the node cap, but not the radius cap.
+    # The radius cap is an estimate based on h_local; the actual seed patch
+    # radius may exceed it if h_local underestimates the local mesh scale.
+    # Growth layers (layer >= 1) will enforce the radius cap.
+    if len(node_ids) > max_nodes:
+        raise ValueError(
+            "seed_patch_exceeds_node_limit: nodes=%d (max_nodes=%d)"
+            % (len(node_ids), max_nodes))
+
+    node_fallback_used = False
+    adjacency = face_adjacency
+    stopping_reason = None
+    if len(node_ids) >= min_support_nodes:
+        stopping_reason = "sufficient_support"
+    while stopping_reason is None and layer < max_layer:
+        candidates = set()
+        for tag in frontier:
+            for neighbour in adjacency.get(tag, []):
+                if neighbour not in included:
+                    candidates.add(neighbour)
+        if not candidates:
+            if not node_fallback_used and node_adjacency:
+                node_fallback_used = True
+                adjacency = node_adjacency
+                continue
+            stopping_reason = "stalled_growth"
+            break
+        candidate_tags = included | candidates
+        candidate_nodes, candidate_radius = _patch_state(candidate_tags)
+        if len(candidate_nodes) > max_nodes:
+            stopping_reason = "node_cap"
+            break
+        if candidate_radius > radius_cap:
+            stopping_reason = "radius_cap"
+            break
+        included = candidate_tags
+        frontier = candidates
+        layer += 1
+        node_ids = candidate_nodes
+        max_radius = candidate_radius
+        if len(node_ids) >= min_support_nodes:
+            stopping_reason = "sufficient_support"
+            break
+    if stopping_reason is None:
+        stopping_reason = "layer_cap"
+
+    return {
+        "tetrahedron_tags": sorted(included),
+        "node_ids": node_ids,
+        "layer": layer,
+        "max_radius": max_radius,
+        "radius_cap": radius_cap,
+        "h_local": h,
+        "node_fallback_used": node_fallback_used,
+        "sufficient_support": len(node_ids) >= min_support_nodes,
+        "stopping_reason": stopping_reason,
+    }
+
+
+def _thermal_spr_least_squares_qr(design_rows, values, degree,
+                                  condition_limit=_THERMAL_SPR_QR_CONDITION_LIMIT):
+    """Least-squares fit for the SPR polynomial basis via Householder QR.
+
+    Solves ``min ||A c - b||`` for ``design_rows`` (m rows x n cols) and
+    ``values`` (length m) using Householder QR with column pivoting and
+    column scaling, in pure Python.  No normal equations are formed.
+    ``degree`` selects the supported SPR basis (1 -> 4 terms, 2 -> 10
+    terms, matching ``_thermal_poly_terms``); every row must have exactly
+    that many entries.  The caller passes rows in its chosen (typically
+    centroid/RMS-normalized) coordinates and values in original units;
+    returned ``coefficients`` refer exactly to the input rows as given
+    (internal column scaling is undone), so callers apply their usual
+    coordinate un-scaling to gradients.
+
+    Conditioning is reported honestly as the diagonal ratio
+    ``max(|R[i][i]|) / min(|R[i][i]|)`` of the pivoted, column-scaled
+    triangular factor -- an estimate, not the exact matrix condition
+    number.  Fits with a zero/non-finite pivot, an exactly rank-deficient
+    design, or a ratio above ``condition_limit`` are rejected by raising
+    ``ValueError`` (never silently accepted).
+
+    Residuals are ``fitted - value`` computed from the original design
+    matrix and recovered coefficients.  ``temperature_range`` is
+    ``max(values) - min(values)``; ``absolute_rms_limit`` is
+    ``1e-6 * (1 + mean(abs(values)))``.  Normalized residuals use the
+    denominator ``max(temperature_range, absolute_rms_limit)`` so
+    near-constant fields never divide by a near-zero range; normally
+    (range above the absolute limit) this is exactly ``range``.
+    ``near_constant`` is true when the range does not exceed the absolute
+    limit, and ``passes_absolute_criterion`` is
+    ``rms_residual <= absolute_rms_limit``.
+
+    Returns a dict with: ``coefficients``, ``fitted_values``,
+    ``residuals``, ``rms_residual``, ``max_abs_residual``,
+    ``temperature_range``, ``mean_abs_value``, ``absolute_rms_limit``,
+    ``rms_over_range``, ``max_over_range``, ``near_constant``,
+    ``passes_absolute_criterion``, ``condition_ratio``, ``rank``,
+    ``pivots`` (original column indices in pivot order), ``r_diagonal``
+    (column-scaled pivoted diagonal), ``column_scales``, ``degree``,
+    ``n_samples``, ``n_terms``.
+    """
+    import math as _math
+
+    def _fsum(iterable):
+        try:
+            return _math.fsum(iterable)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError("non_finite_intermediate") from exc
+
+    if degree == 1:
+        n_terms_expected = 4
+    elif degree == 2:
+        n_terms_expected = 10
+    else:
+        raise ValueError("unsupported_degree: %r" % (degree,))
+    if not _math.isfinite(float(condition_limit)) or float(condition_limit) <= 0.0:
+        raise ValueError("invalid_condition_limit")
+    condition_limit = float(condition_limit)
+
+    try:
+        rows_in = [list(row) for row in design_rows]
+        vals_in = [float(v) for v in values]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("invalid_design_input") from exc
+    if not rows_in:
+        raise ValueError("empty_design_matrix")
+    if len(vals_in) != len(rows_in):
+        raise ValueError("inconsistent_design_shape")
+    m = len(rows_in)
+    n = n_terms_expected
+    for row in rows_in:
+        if len(row) != n:
+            raise ValueError("ragged_design_matrix")
+    if m < n:
+        raise ValueError("insufficient_samples")
+    rows = []
+    for row in rows_in:
+        converted = []
+        for entry in row:
+            try:
+                f = float(entry)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("non_finite_design_matrix") from exc
+            if not _math.isfinite(f):
+                raise ValueError("non_finite_design_matrix")
+            converted.append(f)
+        rows.append(converted)
+    for v in vals_in:
+        if not _math.isfinite(v):
+            raise ValueError("non_finite_values")
+    b = list(vals_in)
+
+    # Column scaling (zero/invalid scales are rejected), then pivoted QR.
+    column_scales = []
+    for j in range(n):
+        scale = _math.hypot(*[rows[i][j] for i in range(m)])
+        if not _math.isfinite(scale) or scale == 0.0:
+            raise ValueError("zero_column_scale")
+        column_scales.append(scale)
+    R = [[rows[i][j] / column_scales[j] for j in range(n)] for i in range(m)]
+    y = list(b)
+    perm = list(range(n))
+    for k in range(n):
+        best_j = k
+        best_norm = -1.0
+        for j in range(k, n):
+            norm = _math.hypot(*[R[i][j] for i in range(k, m)])
+            if norm > best_norm:
+                best_norm = norm
+                best_j = j
+        if not _math.isfinite(best_norm) or best_norm == 0.0:
+            raise ValueError("rank_deficient_design")
+        if best_j != k:
+            for i in range(m):
+                R[i][k], R[i][best_j] = R[i][best_j], R[i][k]
+            perm[k], perm[best_j] = perm[best_j], perm[k]
+        x = [R[i][k] for i in range(k, m)]
+        norm_x = _math.hypot(*x)
+        if not _math.isfinite(norm_x) or norm_x == 0.0:
+            raise ValueError("rank_deficient_design")
+        alpha = -_math.copysign(norm_x, x[0]) if x[0] != 0.0 else -norm_x
+        v = list(x)
+        v[0] -= alpha
+        vv = _fsum(t * t for t in v)
+        if not _math.isfinite(vv) or vv == 0.0:
+            raise ValueError("rank_deficient_design")
+        for j in range(k, n):
+            dot = _fsum(v[i - k] * R[i][j] for i in range(k, m))
+            factor = 2.0 * dot / vv
+            for i in range(k, m):
+                R[i][j] -= factor * v[i - k]
+        dot_b = _fsum(v[i - k] * y[i] for i in range(k, m))
+        factor_b = 2.0 * dot_b / vv
+        for i in range(k, m):
+            y[i] -= factor_b * v[i - k]
+        R[k][k] = alpha
+        for i in range(k + 1, m):
+            R[i][k] = 0.0
+
+    r_diagonal = [R[i][i] for i in range(n)]
+    for d in r_diagonal:
+        if not _math.isfinite(d) or d == 0.0:
+            raise ValueError("rank_deficient_design")
+    condition_ratio = max(abs(d) for d in r_diagonal) / min(abs(d) for d in r_diagonal)
+    if not _math.isfinite(condition_ratio):
+        raise ValueError("rank_deficient_design")
+    if condition_ratio > condition_limit:
+        raise ValueError(
+            "ill_conditioned_design: condition_ratio=%r > %r"
+            % (condition_ratio, condition_limit))
+
+    # Back substitution on the pivoted triangular system, then undo the
+    # column permutation and the column scaling.
+    x_scaled_pivoted = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        acc = y[i] - _fsum(R[i][j] * x_scaled_pivoted[j] for j in range(i + 1, n))
+        x_scaled_pivoted[i] = acc / R[i][i]
+    x_scaled = [0.0] * n
+    for i in range(n):
+        x_scaled[perm[i]] = x_scaled_pivoted[i]
+    coefficients = [x_scaled[j] / column_scales[j] for j in range(n)]
+    if not all(_math.isfinite(c) for c in coefficients):
+        raise ValueError("non_finite_coefficients")
+
+    fitted = []
+    residuals = []
+    for i in range(m):
+        f = _fsum(rows[i][j] * coefficients[j] for j in range(n))
+        if not _math.isfinite(f):
+            raise ValueError("non_finite_residual")
+        fitted.append(f)
+        residuals.append(f - b[i])
+    if not all(_math.isfinite(r) for r in residuals):
+        raise ValueError("non_finite_residual")
+    rms_residual = _math.sqrt(_fsum(r * r for r in residuals) / m)
+    max_abs_residual = max(abs(r) for r in residuals)
+    temperature_range = max(b) - min(b)
+    mean_abs_value = _fsum(abs(v) for v in b) / m
+    absolute_rms_limit = 1e-6 * (1.0 + mean_abs_value)
+    diagnostics = (rms_residual, max_abs_residual, temperature_range,
+                   mean_abs_value, absolute_rms_limit)
+    if not all(_math.isfinite(d) for d in diagnostics):
+        raise ValueError("non_finite_diagnostics")
+    denominator = max(temperature_range, absolute_rms_limit)
+    rms_over_range = rms_residual / denominator
+    max_over_range = max_abs_residual / denominator
+    if not (_math.isfinite(rms_over_range) and _math.isfinite(max_over_range)):
+        raise ValueError("non_finite_diagnostics")
+
+    return {
+        "coefficients": coefficients,
+        "fitted_values": fitted,
+        "residuals": residuals,
+        "rms_residual": rms_residual,
+        "max_abs_residual": max_abs_residual,
+        "temperature_range": temperature_range,
+        "mean_abs_value": mean_abs_value,
+        "absolute_rms_limit": absolute_rms_limit,
+        "rms_over_range": rms_over_range,
+        "max_over_range": max_over_range,
+        "near_constant": temperature_range <= absolute_rms_limit,
+        "passes_absolute_criterion": rms_residual <= absolute_rms_limit,
+        "condition_ratio": condition_ratio,
+        "rank": n,
+        "pivots": list(perm),
+        "r_diagonal": r_diagonal,
+        "column_scales": column_scales,
+        "degree": degree,
+        "n_samples": m,
+        "n_terms": n,
+    }
+
+
+def _thermal_spr_recover_gradient(
+    point, nodes, tetrahedra, temperatures, seed_tags,
+    face_adjacency=None, node_adjacency=None,
+    max_layer=_THERMAL_SPR_LOCAL_MAX_LAYER,
+    max_nodes=_THERMAL_SPR_LOCAL_MAX_NODES,
+    max_radius_factor=_THERMAL_SPR_LOCAL_MAX_RADIUS_FACTOR,
+    corner_map=None,
+    tet_nodes_map=None,
+    node_to_tags=None,
+):
+    """Recover the temperature gradient at ``point`` by local SPR.
+
+    Uses nodal temperatures (NTEMP), never FRD FLUX.  The patch is grown
+    deterministically in complete tetrahedral adjacency layers from
+    ``seed_tags`` via ``_thermal_spr_local_patch`` (hard caps: layer,
+    unique nodes, and radius ``max_radius_factor * h_local``), where
+    ``h_local`` comes from ``_thermal_spr_seed_h_local``.  Adjacency maps
+    and inverted indexes may be passed in prebuilt (the boundary heat-rate
+    path builds them once per computation); when omitted they are built here.
+
+    Quadratic fits (degree 2) are attempted first with the pivoted-QR
+    solver ``_thermal_spr_least_squares_qr`` in centroid/RMS-normalized
+    coordinates; no normal equations are formed.  A quadratic fit is
+    accepted only with at least ``_THERMAL_SPR_LOCAL_MIN_SUPPORT_NODES``
+    patch nodes, conditioning ratio <= 1e3 (enforced by the QR helper),
+    and passing residual criteria (RMS/range <= 0.01 and max/range
+    <= 0.05, or the QR absolute RMS criterion for near-constant fields).
+    Underdetermined or ill-conditioned quadratic fits expand to the next
+    complete layer; at the patch limit they may fall back to a linear fit
+    with at least ``_THERMAL_SPR_LINEAR_MIN_NODES`` nodes and the same
+    residual criteria.  Quadratic residual failure never falls back to
+    linear: it expands, or fails at the limit.  A missing/non-finite
+    temperature for any patch node fails immediately, because layer
+    patches are nested supersets of the seed patch, so expansion can
+    never remove such a node.
+
+    The seed selection prefers tetrahedra incident to all three boundary
+    triangle corners.  If those seeds have poor geometric quality (slivers
+    with quality < 0.01) but alternative seeds exist at lower corner-
+    incidence tiers (2 corners, then 1 corner), the fallback tier is used.
+    If all tiers are slivers, the function proceeds with the original seeds
+    (using their edge lengths for h_local) and relies on the node-adjacency
+    growth fallback in ``_thermal_spr_local_patch``.  The sliver fallback
+    is reported in diagnostics.
+
+    After a fit is accepted and a larger patch exists, one successive
+    layer is evaluated and the gradients compared: if
+    ``|dg| > 0.10 * (|g| + temperature_range / h_local)`` the recovery
+    expands again; at the cap the accepted gradient is returned with
+    ``gradient_unstable=True``.
+
+    Returns a JSON-serializable diagnostics dict (gradient as a float
+    tuple).  Raises ``ValueError`` (``spr_patch_fit_failed: ...``) when
+    no supported gradient can be recovered; never silently skips.
+    """
+    import math as _math
+
+    try:
+        px, py, pz = float(point[0]), float(point[1]), float(point[2])
+    except (TypeError, ValueError, IndexError) as exc:
+        raise ValueError("invalid_point") from exc
+    if not (_math.isfinite(px) and _math.isfinite(py) and _math.isfinite(pz)):
+        raise ValueError("non_finite_point")
+    point_t = (px, py, pz)
+
+    tetrahedra = list(tetrahedra)
+    try:
+        seeds = _thermal_sorted_tags(set(seed_tags))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("no_valid_seed_tetrahedra") from exc
+    if not seeds:
+        raise ValueError("no_valid_seed_tetrahedra")
+
+    def _fail(reason):
+        return ValueError(
+            "spr_patch_fit_failed: could not obtain a supported gradient "
+            "fit at %r (last_reason=%s)" % (point_t, reason))
+
+    # Build or reuse indexes
+    if face_adjacency is None:
+        face_adjacency = _thermal_tet_face_adjacency(tetrahedra)
+    if node_adjacency is None:
+        node_adjacency = _thermal_tet_node_adjacency(tetrahedra)
+    if corner_map is None:
+        corner_map = _thermal_tet_corner_map(tetrahedra)
+    if tet_nodes_map is None:
+        tet_nodes_map = {}
+        for tet in tetrahedra:
+            tet_nodes_map[tet["tag"]] = tuple(tet["nodes"])
+
+    # Determine if the preferred seeds are slivers and try fallback tiers.
+    # _thermal_spr_seed_h_local now handles all-slivers internally by using
+    # all seeds' edges, but we need to detect if a tier fallback occurred
+    # for diagnostics, and we need to know which seeds were actually used
+    # for h_local so the patch uses the same seeds.
+    def _classify_seeds(candidate_seeds):
+        """Return (suitable_seeds, sliver_seeds) for the given seeds."""
+        suitable = []
+        sliver = []
+        for tag in candidate_seeds:
+            if tag not in corner_map:
+                continue
+            coords = []
+            for nid in corner_map[tag]:
+                x, y, z = (float(nodes[nid][0]), float(nodes[nid][1]),
+                           float(nodes[nid][2]))
+                coords.append((x, y, z))
+            quality = _thermal_tet_quality(coords)
+            if quality >= 0.01:
+                suitable.append((tag, quality))
+            else:
+                sliver.append((tag, quality))
+        return suitable, sliver
+
+    def _best_seed(seeds_with_quality):
+        """Return the tag of the seed with highest quality."""
+        if not seeds_with_quality:
+            return None
+        return max(seeds_with_quality, key=lambda x: x[1])[0]
+
+    def _try_h_local_with_fallback(candidate_seeds):
+        """Return (h_local, seeds_for_patch, all_slivers) for the given seeds."""
+        suitable, sliver = _classify_seeds(candidate_seeds)
+        all_slivers = len(suitable) == 0 and len(candidate_seeds) > 0
+        # Use all suitable seeds if available (for preferred tier), otherwise
+        # fall back to all candidate seeds (original behavior).
+        if suitable:
+            seeds_for_patch = [tag for tag, _ in suitable]
+        else:
+            seeds_for_patch = candidate_seeds
+        h = _thermal_spr_seed_h_local(tetrahedra, nodes, candidate_seeds, corner_map)
+        return h, seeds_for_patch, all_slivers, suitable, sliver
+
+    h_local = None
+    used_seeds = seeds
+    sliver_fallback_used = False
+
+    # Try preferred seeds first
+    h_local, used_seeds, all_slivers, suitable, sliver = _try_h_local_with_fallback(seeds)
+    if all_slivers and node_to_tags is not None:
+        # Preferred seeds are all slivers. Try fallback tiers.
+        corner_ids = set()
+        for tag in seeds:
+            corner_ids.update(corner_map[tag])
+        corner_ids = sorted(corner_ids)
+        counts = {}
+        for nid in corner_ids:
+            for tag in node_to_tags.get(nid, ()):
+                counts[tag] = counts.get(tag, 0) + 1
+        if counts:
+            for tier in (2, 1):
+                tier_seeds = _thermal_sorted_tags(
+                    tag for tag, c in counts.items() if c == tier)
+                if not tier_seeds:
+                    continue
+                h_tier, tier_used_seeds, tier_all_slivers, tier_suitable, _ = _try_h_local_with_fallback(tier_seeds)
+                if not tier_all_slivers:
+                    # Use only the single best-quality seed from this tier to
+                    # keep the seed patch small.  The local patch builder will
+                    # expand via face/node adjacency layers as needed.
+                    best_tag = _best_seed(tier_suitable)
+                    if best_tag is not None:
+                        h_local = h_tier
+                        used_seeds = [best_tag]
+                        sliver_fallback_used = True
+                        break
+        # If all tiers are slivers, keep original seeds and h_local
+        # (the function already fell back to using all edges internally)
+        # but mark that we attempted sliver fallback.
+        if h_local is not None and all_slivers:
+            sliver_fallback_used = True
+
+    max_layer_int = int(max_layer)
+    unreachable_support = int(max_nodes) + 1
+
+    def _attempt(node_ids, coords, temps, degree):
+        n = len(node_ids)
+        cx = _math.fsum(coords[nid][0] for nid in node_ids) / n
+        cy = _math.fsum(coords[nid][1] for nid in node_ids) / n
+        cz = _math.fsum(coords[nid][2] for nid in node_ids) / n
+        r2 = _math.fsum(
+            (coords[nid][0] - cx) ** 2
+            + (coords[nid][1] - cy) ** 2
+            + (coords[nid][2] - cz) ** 2
+            for nid in node_ids
+        ) / n
+        scale = _math.sqrt(r2) if r2 > 0.0 else 0.0
+        if not _math.isfinite(scale) or scale <= 0.0:
+            raise ValueError("degenerate_patch_geometry")
+        rows = []
+        values = []
+        for nid in node_ids:
+            x, y, z = coords[nid]
+            rows.append(_thermal_poly_terms(
+                (x - cx) / scale, (y - cy) / scale, (z - cz) / scale, degree))
+            values.append(temps[nid])
+        qr = _thermal_spr_least_squares_qr(rows, values, degree)
+        gxn, gyn, gzn = _thermal_poly_gradient(
+            qr["coefficients"],
+            (px - cx) / scale, (py - cy) / scale, (pz - cz) / scale, degree)
+        gradient = (gxn / scale, gyn / scale, gzn / scale)
+        if not all(_math.isfinite(v) for v in gradient):
+            raise ValueError("non_finite_gradient")
+        return qr, (cx, cy, cz), scale, gradient
+
+    def _residuals_pass(qr):
+        if qr["near_constant"]:
+            return qr["passes_absolute_criterion"]
+        return (
+            qr["rms_over_range"] <= _THERMAL_SPR_RMS_OVER_RANGE_LIMIT
+            and qr["max_over_range"] <= _THERMAL_SPR_MAX_OVER_RANGE_LIMIT
+        )
+
+    def _candidate(degree, patch, qr, center, scale, gradient):
+        linear = degree == 1
+        return {
+            "gradient": (float(gradient[0]), float(gradient[1]), float(gradient[2])),
+            "degree": int(degree),
+            "node_count": int(len(patch["node_ids"])),
+            "tetrahedron_count": int(len(patch["tetrahedron_tags"])),
+            "tetrahedron_tags": [int(t) if isinstance(t, int) else t
+                                  for t in patch["tetrahedron_tags"]],
+            "layer": int(patch["layer"]),
+            "radius": float(patch["max_radius"]),
+            "max_radius": float(patch["max_radius"]),
+            "h_local": float(h_local),
+            "condition": float(qr["condition_ratio"]),
+            "condition_ratio": float(qr["condition_ratio"]),
+            "rank": int(qr["rank"]),
+            "rms_residual": float(qr["rms_residual"]),
+            "max_abs_residual": float(qr["max_abs_residual"]),
+            "temperature_range": float(qr["temperature_range"]),
+            "rms_over_range": float(qr["rms_over_range"]),
+            "max_over_range": float(qr["max_over_range"]),
+            "near_constant": bool(qr["near_constant"]),
+            "passes_absolute_criterion": bool(qr["passes_absolute_criterion"]),
+            "expansions": int(patch["layer"]),
+            "fallbacks": 1 if linear else 0,
+            "linear_fallback_count": 1 if linear else 0,
+            "node_fallback_used": bool(patch["node_fallback_used"]),
+            "node_fallback_count": 1 if patch["node_fallback_used"] else 0,
+            "sliver_fallback_used": bool(sliver_fallback_used),
+            "sliver_fallback_count": 1 if sliver_fallback_used else 0,
+            "gradient_unstable": False,
+            "gradient_instability_count": 0,
+            "center": (float(center[0]), float(center[1]), float(center[2])),
+            "scale": float(scale),
+            "stopping_reason": str(patch["stopping_reason"]),
+        }
+
+    def _finalize(candidate, unstable, instability_count):
+        candidate["gradient_unstable"] = bool(unstable)
+        candidate["gradient_instability_count"] = int(instability_count)
+        return candidate
+
+    last_reason = "no_patch_built"
+    accepted_prev = None
+    instability_count = 0
+
+    for target_layer in range(max_layer_int + 1):
+        try:
+            patch = _thermal_spr_local_patch(
+                tetrahedra, nodes, used_seeds, face_adjacency, node_adjacency,
+                point_t, h_local,
+                max_layer=target_layer,
+                max_nodes=max_nodes,
+                max_radius_factor=max_radius_factor,
+                min_support_nodes=unreachable_support,
+                corner_map=corner_map,
+                tet_nodes_map=tet_nodes_map,
+            )
+        except ValueError as exc:
+            raise _fail(str(exc)) from exc
+        can_expand = (
+            patch["stopping_reason"] == "layer_cap" and target_layer < max_layer_int
+        )
+
+        temps = {}
+        for nid in patch["node_ids"]:
+            try:
+                tv = float(temperatures[nid])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                raise _fail("missing_or_nonfinite_temperature")
+            if not _math.isfinite(tv):
+                raise _fail("missing_or_nonfinite_temperature")
+            temps[nid] = tv
+        coords = {
+            nid: (float(nodes[nid][0]), float(nodes[nid][1]), float(nodes[nid][2]))
+            for nid in patch["node_ids"]
+        }
+        node_ids = patch["node_ids"]
+        n_nodes = len(node_ids)
+
+        candidate = None
+        quadratic_residual_failed = False
+        if n_nodes >= _THERMAL_SPR_LOCAL_MIN_SUPPORT_NODES:
+            try:
+                qr, center, scale, gradient = _attempt(node_ids, coords, temps, 2)
+            except ValueError as exc:
+                last_reason = "quadratic_ill_conditioned:%s" % (exc,)
+            else:
+                if _residuals_pass(qr):
+                    candidate = _candidate(2, patch, qr, center, scale, gradient)
+                else:
+                    quadratic_residual_failed = True
+                    last_reason = "quadratic_residual_rejected"
+
+        if candidate is None:
+            if quadratic_residual_failed:
+                if can_expand:
+                    continue
+                break
+            if n_nodes < _THERMAL_SPR_LOCAL_MIN_SUPPORT_NODES:
+                last_reason = "quadratic_underdetermined"
+            if can_expand:
+                continue
+            if n_nodes < _THERMAL_SPR_LINEAR_MIN_NODES:
+                last_reason = "insufficient_support"
+                break
+            try:
+                qr, center, scale, gradient = _attempt(node_ids, coords, temps, 1)
+            except ValueError as exc:
+                last_reason = "linear_fit_failed:%s" % (exc,)
+                break
+            if not _residuals_pass(qr):
+                last_reason = "linear_residual_rejected"
+                break
+            candidate = _candidate(1, patch, qr, center, scale, gradient)
+
+        if accepted_prev is None:
+            if can_expand:
+                accepted_prev = candidate
+                continue
+            return _finalize(candidate, unstable=False, instability_count=instability_count)
+
+        dg = _thermal_vec_norm(_thermal_vec_sub(
+            candidate["gradient"], accepted_prev["gradient"]))
+        threshold = _THERMAL_SPR_GRADIENT_STABILITY_TOLERANCE * (
+            _thermal_vec_norm(candidate["gradient"])
+            + candidate["temperature_range"] / h_local
+        )
+        if dg > threshold:
+            instability_count += 1
+            if can_expand:
+                accepted_prev = candidate
+                continue
+            return _finalize(candidate, unstable=True, instability_count=instability_count)
+        return _finalize(candidate, unstable=False, instability_count=instability_count)
+
+    if accepted_prev is not None:
+        return _finalize(
+            accepted_prev, unstable=True,
+            instability_count=max(instability_count, 1))
+    raise _fail(last_reason)
+
+
+def _thermal_triangle_area(c1, c2, c3):
+    v1 = _thermal_vec_sub(c2, c1)
+    v2 = _thermal_vec_sub(c3, c1)
+    cr = _thermal_vec_cross(v1, v2)
+    return 0.5 * _thermal_vec_norm(cr)
+
+
+def _thermal_spr_boundary_heat_rate(
+    nodes, tetrahedra, temperatures, triangles, conductivity, outward_normal, brep_area
+):
+    """Integrate the SPR-recovered boundary heat flux over one BREP face.
+
+    For each mapped type-9 boundary triangle, recovers the temperature gradient
+    at each triangle quadrature point via SPR (nodal NTEMP), computes the heat
+    flux ``q = -k * grad(T)``, and integrates ``q · n_outward`` over the face
+    with the 4-point triangle rule (exact for degree-2 integrands).  Returns
+    ``Q_entering = -∫ q · n_outward dA`` together with face metrics and
+    patch-quality statistics.
+
+    Adjacency/index structures (corner map, face adjacency, node adjacency,
+    and a corner-node-to-tetrahedra index) are built once per call, not once
+    per quadrature point.  Seed tetrahedra for a triangle are all tetrahedra
+    incident to the most boundary-triangle corners (preferring tetrahedra
+    incident to all three corners, in deterministic tag order); if none is
+    incident to all three, the documented deterministic alternative is the
+    set incident to the largest available number of corners.
+
+    Raises ``ValueError`` on invalid topology, geometry, non-finite results,
+    missing-node data, or any unsupported patch (no silent skips): no partial
+    results are ever returned.
+    """
+    import math as _math
+
+    try:
+        nx, ny, nz = float(outward_normal[0]), float(outward_normal[1]), float(outward_normal[2])
+    except (TypeError, ValueError, IndexError) as exc:
+        raise ValueError("invalid_normal") from exc
+    if not (_math.isfinite(nx) and _math.isfinite(ny) and _math.isfinite(nz)):
+        raise ValueError("invalid_normal")
+    nlen = _math.sqrt(nx * nx + ny * ny + nz * nz)
+    if nlen == 0.0 or abs(nlen - 1.0) > 1e-9:
+        raise ValueError("non_unit_normal")
+
+    try:
+        k = float(conductivity)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid_conductivity") from exc
+    if not _math.isfinite(k) or k <= 0.0:
+        raise ValueError("invalid_conductivity")
+
+    try:
+        area = float(brep_area)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid_area") from exc
+    if not _math.isfinite(area) or area <= 0.0:
+        raise ValueError("invalid_area")
+
+    if not isinstance(triangles, (list, tuple)) or len(triangles) == 0:
+        raise ValueError("empty_boundary_triangles")
+
+    tetrahedra = list(tetrahedra)
+
+    _thermal_all_finite_coords({nid: c for nid, c in nodes.items()})
+
+    validated_triangles = []
+    mesh_area = 0.0
+    for (_elem_tag, nrefs) in triangles:
+        if not isinstance(nrefs, (list, tuple)) or len(nrefs) < 3:
+            raise ValueError("invalid_boundary_triangle")
+        try:
+            c1 = nodes[nrefs[0]]
+            c2 = nodes[nrefs[1]]
+            c3 = nodes[nrefs[2]]
+        except KeyError as exc:
+            raise ValueError("missing_boundary_node: %r" % (exc,))
+        for c in (c1, c2, c3):
+            if c is None or not all(_math.isfinite(float(v)) for v in c):
+                raise ValueError("non_finite_boundary_node_coords")
+
+        tri_area = _thermal_triangle_area(c1, c2, c3)
+        if not _math.isfinite(tri_area) or tri_area <= 0.0:
+            raise ValueError("degenerate_boundary_triangle")
+        mesh_area += tri_area
+        validated_triangles.append(((nrefs[0], nrefs[1], nrefs[2]), (c1, c2, c3), tri_area))
+
+    corner_map = _thermal_tet_corner_map(tetrahedra)
+    face_adjacency = _thermal_tet_face_adjacency(tetrahedra)
+    node_adjacency = _thermal_tet_node_adjacency(tetrahedra)
+    node_to_tags = {}
+    tet_nodes_map = {}
+    for tag in _thermal_sorted_tags(corner_map):
+        for nid in corner_map[tag]:
+            node_to_tags.setdefault(nid, []).append(tag)
+    for tet in tetrahedra:
+        tet_nodes_map[tet["tag"]] = tuple(tet["nodes"])
+
+    def _seed_tags_for_triangle(corner_ids):
+        counts = {}
+        for nid in set(corner_ids):
+            for tag in node_to_tags.get(nid, ()):
+                counts[tag] = counts.get(tag, 0) + 1
+        if not counts:
+            raise ValueError("no_valid_seed_tetrahedra: %r" % (corner_ids,))
+        best = max(counts.values())
+        return _thermal_sorted_tags(
+            tag for tag, shared in counts.items() if shared == best)
+
+    total_flux_dot_n = 0.0
+    n_points = 0
+    n_triangles = len(validated_triangles)
+    degrees = []
+    radii = []
+    node_counts = []
+    conditions = []
+    expansions_total = 0
+    fallbacks_total = 0
+    layers = []
+    tetrahedron_counts = []
+    rms_residuals = []
+    node_fallbacks_total = 0
+    linear_fallbacks_total = 0
+    sliver_fallbacks_total = 0
+    gradient_unstable_points = 0
+    gradient_instability_events = 0
+
+    for corner_ids, (c1, c2, c3), tri_area in validated_triangles:
+        seed_tags = _seed_tags_for_triangle(corner_ids)
+
+        for (u, v, w), weight in zip(_THERMAL_TRI_QUAD_BARY, _THERMAL_TRI_QUAD_WEIGHTS):
+            qx = u * c1[0] + v * c2[0] + w * c3[0]
+            qy = u * c1[1] + v * c2[1] + w * c3[1]
+            qz = u * c1[2] + v * c2[2] + w * c3[2]
+            rec = _thermal_spr_recover_gradient(
+                (qx, qy, qz), nodes, tetrahedra, temperatures, seed_tags,
+                face_adjacency, node_adjacency,
+                corner_map=corner_map,
+                tet_nodes_map=tet_nodes_map,
+                node_to_tags=node_to_tags,
+            )
+            gx, gy, gz = rec["gradient"]
+            qx_flux = -k * gx
+            qy_flux = -k * gy
+            qz_flux = -k * gz
+            if not (_math.isfinite(qx_flux) and _math.isfinite(qy_flux)
+                    and _math.isfinite(qz_flux)):
+                raise ValueError("non_finite_heat_flux")
+            q_dot_n = qx_flux * nx + qy_flux * ny + qz_flux * nz
+            if not _math.isfinite(q_dot_n):
+                raise ValueError("non_finite_heat_rate_integrand")
+            total_flux_dot_n += q_dot_n * tri_area * weight
+            n_points += 1
+
+            degrees.append(rec["degree"])
+            radii.append(rec["radius"])
+            node_counts.append(rec["node_count"])
+            conditions.append(rec["condition"])
+            expansions_total += rec["expansions"]
+            fallbacks_total += rec["fallbacks"]
+            layers.append(rec["layer"])
+            tetrahedron_counts.append(rec["tetrahedron_count"])
+            rms_residuals.append(rec["rms_residual"])
+            node_fallbacks_total += rec["node_fallback_count"]
+            linear_fallbacks_total += rec["linear_fallback_count"]
+            sliver_fallbacks_total += rec["sliver_fallback_count"]
+            if rec["gradient_unstable"]:
+                gradient_unstable_points += 1
+            gradient_instability_events += rec["gradient_instability_count"]
+
+    q_entering = -total_flux_dot_n
+    if not _math.isfinite(q_entering):
+        raise ValueError("non_finite_heat_rate")
+
+    def _stat(values):
+        if not values:
+            return {"min": None, "max": None, "mean": None}
+        return {
+            "min": min(values),
+            "max": max(values),
+            "mean": sum(values) / len(values),
+        }
+
+    patch_stats = {
+        "degrees": _stat([float(d) for d in degrees]),
+        "node_count": _stat(node_counts),
+        "radius": _stat(radii),
+        "condition": _stat(conditions),
+        "expansions": expansions_total,
+        "fallbacks": fallbacks_total,
+        "integration_points": n_points,
+        "triangles": n_triangles,
+        "layer": _stat([float(v) for v in layers]),
+        "tetrahedron_count": _stat(tetrahedron_counts),
+        "rms_residual": _stat(rms_residuals),
+        "node_fallbacks": node_fallbacks_total,
+        "linear_fallbacks": linear_fallbacks_total,
+        "sliver_fallbacks": sliver_fallbacks_total,
+        "gradient_unstable_points": gradient_unstable_points,
+        "gradient_instability_events": gradient_instability_events,
+    }
+
+    return {
+        "heat_rate": q_entering,
+        "heat_rate_magnitude": abs(q_entering),
+        "face_area": area,
+        "mesh_area": mesh_area,
+        "integration_points": n_points,
+        "triangles": n_triangles,
+        "patch_stats": patch_stats,
+    }
+
+
+def _thermal_compute_boundary_heat_rates(
+    nodes, tetrahedra, temperatures, conductivity,
+    cold_triangles, hot_triangles,
+    cold_normal, hot_normal, cold_area, hot_area,
+):
+    """Production boundary heat-rate calculation via SPR patch recovery.
+
+    Replaces the former FRD-`FLUX` averaging helper.  Uses nodal `NTEMP`
+    temperatures, actual tetrahedral connectivity, mapped boundary triangle
+    topology, and BREP orientation-aware outward normals.  Preserves the
+    convention ``Q_entering = -∫ q · n_outward dA`` with
+    ``q = -k ∇T``.
+
+    Returns cold and hot heat rates with correct physical signs, face areas,
+    integration counts, energy imbalance, and patch-quality diagnostics.
+    Raises ``ValueError`` on invalid input, missing nodes, unsupported patches,
+    or non-finite results.
+    """
+    cold_node_ids = set()
+    for (_tag, nrefs) in cold_triangles:
+        for nid in nrefs[:3]:
+            cold_node_ids.add(nid)
+    hot_node_ids = set()
+    for (_tag, nrefs) in hot_triangles:
+        for nid in nrefs[:3]:
+            hot_node_ids.add(nid)
+    if cold_node_ids & hot_node_ids:
         raise ValueError("overlapping_cold_hot_node_sets")
 
-    def _validate_area(value):
-        try:
-            v = float(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("invalid_area") from exc
-        if not _math.isfinite(v) or v <= 0.0:
-            raise ValueError("invalid_area")
-        return v
+    cold = _thermal_spr_boundary_heat_rate(
+        nodes, tetrahedra, temperatures, cold_triangles,
+        conductivity, cold_normal, cold_area,
+    )
+    hot = _thermal_spr_boundary_heat_rate(
+        nodes, tetrahedra, temperatures, hot_triangles,
+        conductivity, hot_normal, hot_area,
+    )
 
-    cold_area_v = _validate_area(cold_area)
-    hot_area_v = _validate_area(hot_area)
-
-    def _validate_normal(value):
-        try:
-            x, y, z = (float(value[0]), float(value[1]), float(value[2]))
-        except (TypeError, ValueError, IndexError, KeyError) as exc:
-            raise ValueError("invalid_normal") from exc
-        if not all(_math.isfinite(v) for v in (x, y, z)):
-            raise ValueError("invalid_normal")
-        length = _math.sqrt(x*x+y*y+z*z)
-        if length == 0.0 or abs(length-1.0) > 1e-9:
-            raise ValueError("non_unit_normal")
-        return (x, y, z)
-
-    cold_normal_v = _validate_normal(cold_normal)
-    hot_normal_v = _validate_normal(hot_normal)
-
-    def _node_flux(nid):
-        if nid not in flux:
-            raise ValueError("missing_flux_node: %r" % (nid,))
-        entry = flux[nid]
-        if not isinstance(entry, dict):
-            raise ValueError("invalid_flux_entry")
-        try:
-            f1 = float(entry["F1"]); f2 = float(entry["F2"]); f3 = float(entry["F3"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError("missing_flux_component") from exc
-        if not all(_math.isfinite(v) for v in (f1, f2, f3)):
-            raise ValueError("non_finite_flux_component")
-        return (f1, f2, f3)
-
-    def _mean_dot(nodes, normal):
-        total = 0.0
-        for nid in nodes:
-            q = _node_flux(nid)
-            total += q[0]*normal[0] + q[1]*normal[1] + q[2]*normal[2]
-        return total / len(nodes)
-
-    cold_mean = _mean_dot(cold_list, cold_normal_v)
-    hot_mean = _mean_dot(hot_list, hot_normal_v)
-
-    q_cold = -cold_area_v * cold_mean
-    q_hot = -hot_area_v * hot_mean
+    q_cold = cold["heat_rate"]
+    q_hot = hot["heat_rate"]
 
     if q_cold == 0.0 and q_hot == 0.0:
         imbalance = 0.0
@@ -22253,10 +24942,16 @@ def _thermal_compute_boundary_heat_rates(flux, cold_nodes, hot_nodes, cold_area,
         "cold_heat_rate_magnitude": abs(q_cold),
         "hot_heat_rate_magnitude": abs(q_hot),
         "energy_imbalance": imbalance,
-        "cold_face_area": cold_area_v,
-        "hot_face_area": hot_area_v,
-        "cold_node_count": len(cold_list),
-        "hot_node_count": len(hot_list),
+        "cold_face_area": cold["face_area"],
+        "hot_face_area": hot["face_area"],
+        "cold_mesh_area": cold["mesh_area"],
+        "hot_mesh_area": hot["mesh_area"],
+        "cold_integration_points": cold["integration_points"],
+        "hot_integration_points": hot["integration_points"],
+        "cold_triangles": cold["triangles"],
+        "hot_triangles": hot["triangles"],
+        "cold_patch_stats": cold["patch_stats"],
+        "hot_patch_stats": hot["patch_stats"],
     }
 
 
@@ -23091,6 +25786,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_MANUFACTURING_EXPORT_STL: _op_manufacturing_export_stl,
     OP_FEM_PREPARE: _op_fem_prepare,
     OP_THERMAL_PREPARE: _op_thermal_prepare,
+    OP_THERMAL_SOLVE: _op_thermal_solve,
     OP_FEM_MESH: _op_fem_mesh,
     OP_FEM_SOLVE: _op_fem_solve,
     OP_FEM_INSPECT: _op_fem_inspect,

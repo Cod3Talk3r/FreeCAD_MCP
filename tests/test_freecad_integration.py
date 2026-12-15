@@ -11760,10 +11760,22 @@ $EndElements
 
 @requires_freecad
 def test_real_freecad_fem_mesh_gmsh_not_available(tmp_path):
-    """fem_mesh fails cleanly when Gmsh is not installed."""
-    import shutil
-    if shutil.which("gmsh") is not None:
-        pytest.skip("Gmsh is installed; this test requires Gmsh to be absent")
+    """fem_mesh fails cleanly with 'gmsh not available' when Gmsh is absent.
+
+    Production discovery (_fem_find_gmsh) searches PATH and then the
+    FreeCAD installation bin directory, so this test only runs when
+    neither location provides Gmsh; otherwise it skips honestly instead
+    of passing vacuously. The deterministic unavailable-branch behavior
+    is also covered by test_fem_mesh_gmsh_unavailable_fails_cleanly.
+    """
+    import json, shutil
+    from pathlib import Path
+    exe_dir = Path(str(_DISCOVERED)).parent
+    gmsh_candidates = [shutil.which("gmsh"), shutil.which("gmsh.exe"),
+                       str(exe_dir / "gmsh.exe"), str(exe_dir / "gmsh")]
+    if any(p and Path(p).is_file() for p in gmsh_candidates):
+        pytest.skip("Gmsh is discoverable beside FreeCAD or on PATH; "
+                    "this test requires Gmsh to be absent from both")
     workspace = str(tmp_path)
     bridge = FreeCadBridge.from_settings(_settings())
     bridge.run("create_document", {"document_id": "doc", "workspace": workspace})
@@ -11775,9 +11787,18 @@ def test_real_freecad_fem_mesh_gmsh_not_available(tmp_path):
     })
     try:
         bridge.run("fem_mesh", {"document_id": "doc", "workspace": workspace})
-        assert False, "Should have raised (gmsh not available)"
-    except Exception:
-        pass
+    except Exception as exc:
+        assert "gmsh not available" in str(exc), str(exc)
+    else:
+        pytest.fail("fem_mesh should have raised (gmsh not available)")
+
+    # Prior lifecycle state preserved: still geometry_valid, failed attempt
+    # attributed to fem_mesh, and no mesh artifact committed.
+    record = json.loads((Path(workspace) / "fem" / "doc" / "record.json").read_text(encoding="utf-8"))
+    assert record["status"] == "geometry_valid"
+    assert record["latest_attempt"]["op"] == "fem_mesh"
+    assert "gmsh" in record["latest_attempt"]["error"].lower()
+    assert not (Path(workspace) / "fem" / "doc" / "mesh.r1.msh").exists()
 
 
 @requires_freecad
@@ -12957,7 +12978,7 @@ def test_fem_solve_ccx_failure_preserves_previous(tmp_path, monkeypatch):
             stdout = "boom"
             stderr = "fatal error"
         return P()
-    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(runner, "_run_solver_with_tree", lambda *a, **k: _fake_run())
     r = runner._op_fem_solve({"document_id": "doc", "workspace": str(tmp_path)})
     assert r.get("ok") is False
     assert r.get("error_code") == "ccx_failed"
@@ -12976,12 +12997,126 @@ def test_fem_solve_ccx_timeout(tmp_path, monkeypatch):
     from freecad_mcp.freecad_bridge import runner
     fdir, canonical, _ = _make_prepared_mesh_record(tmp_path)
     monkeypatch.setattr(runner, "_fem_find_ccx", lambda: "ccx")
-    def _fake_run(*a, **k):
+    def _fake_run_with_tree(*a, **k):
         raise _sp.TimeoutExpired(cmd="ccx", timeout=1)
-    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr("freecad_mcp.freecad_bridge.process_tree.run_with_job_object", _fake_run_with_tree)
     r = runner._op_fem_solve({"document_id": "doc", "workspace": str(tmp_path)})
     assert r.get("ok") is False
     assert r.get("error_code") == "ccx_timeout"
+
+
+def test_cancel_operation_not_found(tmp_path, monkeypatch):
+    """Cancelling non-existent operation returns not_found error."""
+    from freecad_mcp.freecad_bridge.bridge import FreeCadBridge
+    result = FreeCadBridge.cancel_operation("nonexistent-request-id")
+    assert result.get("ok") is False
+    assert result.get("error_code") == "not_found"
+    assert "nonexistent-request-id" in result.get("error", "")
+
+
+def test_cancel_operation_terminates_process_tree(tmp_path, monkeypatch):
+    """Cancelling a running operation terminates the process tree."""
+    import subprocess as _sp
+    from freecad_mcp.freecad_bridge import runner, bridge as bridge_module
+    from freecad_mcp.freecad_bridge.bridge import FreeCadBridge
+    
+    # Setup prepared mesh record
+    fdir, canonical, _ = _make_prepared_mesh_record(tmp_path)
+    monkeypatch.setattr(runner, "_fem_find_ccx", lambda: "ccx")
+    
+    # Track if terminate_process_tree was called
+    terminated_pid = {"value": None}
+    
+    def _fake_terminate(pid, exit_code=1):
+        terminated_pid["value"] = pid
+        return True
+    
+    monkeypatch.setattr("freecad_mcp.freecad_bridge.process_tree.terminate_process_tree", _fake_terminate)
+    
+    # Register a fake running operation
+    import uuid
+    request_id = str(uuid.uuid4())
+    fake_pid = 12345
+    with FreeCadBridge._registry_lock:
+        FreeCadBridge._running_operations[request_id] = {
+            "pid": fake_pid,
+            "start_time": 0,
+            "op": "fem_solve",
+        }
+    
+    # Cancel the operation
+    result = FreeCadBridge.cancel_operation(request_id)
+    
+    # Verify cancellation
+    assert result.get("ok") is True
+    assert result.get("cancelled") is True
+    assert result.get("pid") == fake_pid
+    assert terminated_pid["value"] == fake_pid
+    
+    # Verify operation removed from registry
+    with FreeCadBridge._registry_lock:
+        assert request_id not in FreeCadBridge._running_operations
+
+
+def test_cancel_operation_handles_termination_failure(tmp_path, monkeypatch):
+    """Cancelling handles termination failure gracefully."""
+    from freecad_mcp.freecad_bridge.bridge import FreeCadBridge
+    
+    # Track if terminate_process_tree was called
+    def _fake_terminate(pid, exit_code=1):
+        raise OSError("Access denied")
+    
+    monkeypatch.setattr("freecad_mcp.freecad_bridge.process_tree.terminate_process_tree", _fake_terminate)
+    
+    # Register a fake running operation
+    import uuid
+    request_id = str(uuid.uuid4())
+    fake_pid = 12345
+    with FreeCadBridge._registry_lock:
+        FreeCadBridge._running_operations[request_id] = {
+            "pid": fake_pid,
+            "start_time": 0,
+            "op": "fem_solve",
+        }
+    
+    # Cancel the operation
+    result = FreeCadBridge.cancel_operation(request_id)
+    
+    # Verify cancellation reports failure
+    assert result.get("ok") is False
+    assert result.get("error_code") == "termination_failed"
+    assert "Access denied" in result.get("error", "")
+    
+    # Verify operation removed from registry even on failure
+    with FreeCadBridge._registry_lock:
+        assert request_id not in FreeCadBridge._running_operations
+
+
+def test_cancel_operation_without_pid(tmp_path, monkeypatch):
+    """Cancelling operation without pid returns ok but not cancelled."""
+    from freecad_mcp.freecad_bridge.bridge import FreeCadBridge
+    
+    # Register a fake running operation without pid
+    import uuid
+    request_id = str(uuid.uuid4())
+    with FreeCadBridge._registry_lock:
+        FreeCadBridge._running_operations[request_id] = {
+            "pid": None,
+            "start_time": 0,
+            "op": "fem_solve",
+        }
+    
+    # Cancel the operation
+    result = FreeCadBridge.cancel_operation(request_id)
+    
+    # Verify cancellation
+    assert result.get("ok") is True
+    assert result.get("cancelled") is False
+    assert result.get("pid") is None
+    
+    # Verify operation removed from registry
+    with FreeCadBridge._registry_lock:
+        assert request_id not in FreeCadBridge._running_operations
 
 
 def test_fem_solve_success_with_fake_ccx(tmp_path, monkeypatch):
@@ -12992,7 +13127,7 @@ def test_fem_solve_success_with_fake_ccx(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "_fem_find_ccx", lambda: "ccx")
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: type("P", (), {"returncode": 0, "stdout": "Version 2.22", "stderr": ""})())
 
-    def _fake_run(cmd, cwd=None, **kwargs):
+    def _fake_run_with_tree(cmd, cwd=None, **kwargs):
         # Emulate ccx writing a .frd beside the run deck in its cwd.
         if cwd is not None:
             from pathlib import Path
@@ -13001,7 +13136,7 @@ def test_fem_solve_success_with_fake_ccx(tmp_path, monkeypatch):
             (Path(cwd) / (name + ".dat")).write_text("success", encoding="utf-8")
         return type("P", (), {"returncode": 0, "stdout": "Version 2.22", "stderr": ""})()
 
-    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr("freecad_mcp.freecad_bridge.process_tree.run_with_job_object", _fake_run_with_tree)
     r = runner._op_fem_solve({"document_id": "doc", "workspace": str(tmp_path)})
     assert r.get("ok") is True, r.get("error")
     res = r.get("result", r)
@@ -13039,7 +13174,10 @@ def test_real_freecad_fem_solve_end_to_end(tmp_path):
     """Full prepare -> mesh -> solve with real Gmsh/CalculiX; verify lifecycle + numerics.
 
     Uses a cantilever benchmark: a box fixed on one face, loaded on the opposite
-    face. Compares max displacement against an analytical estimate within 1%.
+    face. Compares the MEAN load-face axial displacement against the analytical
+    bar estimate (F*L/(A*E)) within 1% at this single mesh. This is an
+    analytical-benchmark accuracy check at one mesh size -- not a
+    mesh-refinement or convergence study, which is not performed here.
     """
     import json, shutil
     from pathlib import Path

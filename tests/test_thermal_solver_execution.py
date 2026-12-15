@@ -2,7 +2,7 @@
 
 Failure modes (nonzero exit, timeout, missing/empty FRD, missing executable,
 artifact preservation, naming, containment) are exercised in the parent
-interpreter by injecting a fake ``_subprocess_thermal`` module and a fake
+interpreter by injecting a fake ``_run_solver_with_tree`` and a fake
 ``_fem_find_ccx`` -- no production-only hooks.  The success case runs the real
 CalculiX 2.22 that ships beside the configured FreeCAD executable, inside the
 FreeCAD child process (so ``_fem_find_ccx`` derives ccx from ``sys.executable``).
@@ -11,7 +11,6 @@ FreeCAD child process (so ``_fem_find_ccx`` derives ccx from ``sys.executable``)
 from __future__ import annotations
 
 import subprocess
-import types
 from pathlib import Path
 
 import pytest
@@ -39,19 +38,27 @@ def _inject(monkeypatch, run_fn, ccx="ccx"):
     from freecad_mcp.freecad_bridge import runner
 
     monkeypatch.setattr(runner, "_fem_find_ccx", lambda: ccx)
-    monkeypatch.setattr(
-        runner,
-        "_subprocess_thermal",
-        types.SimpleNamespace(run=run_fn, TimeoutExpired=subprocess.TimeoutExpired),
-    )
+    monkeypatch.setattr(runner, "_run_solver_with_tree", run_fn)
     return runner
 
 
 def _ok_run(contents="FRD"):
-    def _run(cmd, cwd=None, capture_output=None, text=None, timeout=None):
+    def _run(cmd, cwd=None, timeout=None, **kwargs):
         stem = Path(cmd[1]).name
         (Path(cwd) / (stem + ".frd")).write_text(contents, encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    return _run
+
+
+def _side_files_run(rc=0):
+    def _run(cmd, cwd=None, timeout=None, **kwargs):
+        stem = Path(cmd[1]).name
+        cwd = Path(cwd)
+        for suffix in (".sta", ".cvg", ".12d", ".frd"):
+            (cwd / (stem + suffix)).write_text("side", encoding="utf-8")
+        (cwd / "spooles.out").write_text("side", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
 
     return _run
 
@@ -61,7 +68,7 @@ def _ok_run(contents="FRD"):
 # ---------------------------------------------------------------------------
 
 def test_nonzero_exit_rejected(tmp_path, monkeypatch):
-    def _run(cmd, cwd=None, capture_output=None, text=None, timeout=None):
+    def _run(cmd, cwd=None, timeout=None, **kwargs):
         return subprocess.CompletedProcess(cmd, 2, stdout="o" * 5000, stderr="e" * 5000)
 
     runner = _inject(monkeypatch, _run)
@@ -79,7 +86,7 @@ def test_nonzero_exit_rejected(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_timeout_rejected(tmp_path, monkeypatch):
-    def _run(cmd, cwd=None, capture_output=None, text=None, timeout=None):
+    def _run(cmd, cwd=None, timeout=None, **kwargs):
         raise subprocess.TimeoutExpired(cmd, timeout, output="o" * 5000, stderr="e" * 5000)
 
     runner = _inject(monkeypatch, _run)
@@ -106,13 +113,39 @@ def test_missing_executable_rejected(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_missing_frd_rejected(tmp_path, monkeypatch):
-    def _run(cmd, cwd=None, capture_output=None, text=None, timeout=None):
+    def _run(cmd, cwd=None, timeout=None, **kwargs):
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     runner = _inject(monkeypatch, _run)
     res = runner._thermal_execute_solver("*NODE\n", str(tmp_path), 1)
     assert res["ok"] is False
     assert res["error_code"] == "missing_frd"
+
+
+# ---------------------------------------------------------------------------
+# 6b. CalculiX side files (.sta/.cvg/.12d/spooles.out) cleanup (M22 obs 3).
+# ---------------------------------------------------------------------------
+
+def test_side_files_cleaned_on_success(tmp_path, monkeypatch):
+    runner = _inject(monkeypatch, _side_files_run(rc=0))
+    res = runner._thermal_execute_solver("*NODE\n", str(tmp_path), 1)
+    assert res["ok"] is True, res
+    stem = Path(res["deck_path"]).stem
+    for suffix in (".sta", ".cvg", ".12d"):
+        assert not (tmp_path / (stem + suffix)).exists(), suffix
+    assert not (tmp_path / "spooles.out").exists()
+    # Provenance artifacts preserved.
+    assert Path(res["deck_path"]).is_file() and Path(res["frd_path"]).is_file()
+
+
+def test_side_files_cleaned_on_failure(tmp_path, monkeypatch):
+    runner = _inject(monkeypatch, _side_files_run(rc=2))
+    res = runner._thermal_execute_solver("*NODE\n", str(tmp_path), 1)
+    assert res["ok"] is False
+    stem = Path(res["deck_path"]).stem
+    for suffix in (".sta", ".cvg", ".12d"):
+        assert not (tmp_path / (stem + suffix)).exists(), suffix
+    assert not (tmp_path / "spooles.out").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -162,7 +195,7 @@ def test_workspace_path_containment(tmp_path, monkeypatch):
 def test_failed_attempt_preserves_prior_success(tmp_path, monkeypatch):
     state = {"mode": "ok"}
 
-    def _run(cmd, cwd=None, capture_output=None, text=None, timeout=None):
+    def _run(cmd, cwd=None, timeout=None, **kwargs):
         stem = Path(cmd[1]).name
         if state["mode"] == "ok":
             (Path(cwd) / (stem + ".frd")).write_text("GOOD", encoding="utf-8")
@@ -264,6 +297,9 @@ def test_real_calculix_success(tmp_path):
         " assert Path(p).resolve().relative_to(root)\n"
         "if sol.get('dat_path'):\n"
         " assert Path(sol['dat_path']).resolve().relative_to(root)\n"
+        "for suffix in ('.sta', '.cvg', '.12d'):\n"
+        " assert not (fem / ('deck.r1' + suffix)).exists(), suffix\n"
+        "assert not (fem / 'spooles.out').exists()\n"
         f"print('{_MARKER}')\n"
     )
     code = _PRELUDE.format(_src=_SRC, _ws=workspace) + body

@@ -1017,6 +1017,9 @@ def validate_direct_request(op: str, params: Any) -> None:
     elif op == "fem_solve":
         if not str(params.get("document_id", "")).strip():
             raise ValueError("document_id must not be empty.")
+    elif op == "thermal_solve":
+        if not str(params.get("document_id", "")).strip():
+            raise ValueError("document_id must not be empty.")
     elif op == "fem_inspect":
         if not str(params.get("document_id", "")).strip():
             raise ValueError("document_id must not be empty.")

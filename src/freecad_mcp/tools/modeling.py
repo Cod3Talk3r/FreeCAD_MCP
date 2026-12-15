@@ -7350,6 +7350,70 @@ def _register_tools(server: Any, settings: Settings) -> None:
             success=r.get("success", False),
         )
 
+
+    # thermal_solve
+    @server.tool(name="thermal_solve", description="Solve a prepared, meshed thermal analysis with CalculiX (DC3D10 steady-state). Computes boundary heat rates via SPR using nodal NTEMP.", structured_output=True)
+    def thermal_solve_tool(params: ThermalSolveParams) -> ThermalSolveResult:
+        validate_direct_request("thermal_solve", params.model_dump())
+        bridge = _make_bridge(settings)
+        bp = {
+            "document_id": params.document_id,
+            "workspace": params.workspace or "",
+        }
+        result = _run_bridge_op(bridge, "thermal_solve", bp)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+        r = result.get("result", result)
+        return ThermalSolveResult(
+            document_id=r.get("document_id", params.document_id),
+            fem_dir=r.get("fem_dir", ""),
+            deck_path=r.get("deck_path", ""),
+            record_path=r.get("record_path", ""),
+            generation=r.get("generation", 0),
+            status=r.get("status", ""),
+            usable=r.get("usable", False),
+            success=r.get("success", False),
+            solve_generation=r.get("solve_generation"),
+            mesh_generation=r.get("mesh_generation"),
+            solver_version=r.get("solver_version"),
+            solver_return_code=r.get("solver_return_code"),
+            cold_heat_rate=r.get("cold_heat_rate", 0.0),
+            cold_heat_rate_magnitude=r.get("cold_heat_rate_magnitude", 0.0),
+            hot_heat_rate=r.get("hot_heat_rate", 0.0),
+            hot_heat_rate_magnitude=r.get("hot_heat_rate_magnitude", 0.0),
+            energy_imbalance=r.get("energy_imbalance", 0.0),
+            provenance=r.get("provenance"),
+        )
+
+
+    # ------------------------------------------------------------------
+    # cancel_operation
+    # ------------------------------------------------------------------
+    @server.tool(
+        name="cancel_operation",
+        title="Cancel operation",
+        description=(
+            "Cancel a running solver operation (fem_mesh, fem_solve, thermal_solve) "
+            "by its request_id. Terminates the FreeCAD child process and its entire "
+            "process tree using Windows Job Objects. Returns cancellation status."
+        ),
+        structured_output=True,
+    )
+    def cancel_operation_tool(params: CancelOperationParams) -> CancelOperationResult:
+        """Cancel a running solver operation."""
+        from freecad_mcp.freecad_bridge.bridge import FreeCadBridge
+
+        result = FreeCadBridge.cancel_operation(params.request_id)
+        return CancelOperationResult(
+            ok=result.get("ok", False),
+            cancelled=result.get("cancelled", False),
+            request_id=result.get("request_id", params.request_id),
+            pid=result.get("pid"),
+            error=result.get("error"),
+            error_code=result.get("error_code"),
+        )
+
+
     # manufacturing_import_stl
     @server.tool(name="manufacturing_import_stl", description="Import STL into a document as a mesh with provenance manifest.", structured_output=True)
     def manufacturing_import_stl_tool(params: ManufacturingImportStlParams) -> ManufacturingImportStlResult:
@@ -7806,3 +7870,45 @@ class ThermalPrepareResult(BaseModel):
     cold_face: Optional[dict[str, Any]] = None
     hot_face: Optional[dict[str, Any]] = None
     success: bool
+
+
+class ThermalSolveParams(BaseModel):
+    document_id: str = Field(description="Document containing the prepared, meshed thermal analysis.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace.")
+
+
+class ThermalSolveResult(BaseModel):
+    document_id: str
+    fem_dir: str
+    deck_path: str
+    record_path: str
+    generation: int
+    status: str
+    usable: bool
+    success: bool
+    solve_generation: Optional[int] = Field(default=None, description="Generation at which the solve was produced.")
+    mesh_generation: Optional[int] = Field(default=None, description="Generation of the mesh used by this solve.")
+    solver_version: Optional[str] = Field(default=None, description="CalculiX version string, if available.")
+    solver_return_code: Optional[int] = Field(default=None, description="CalculiX process return code.")
+    cold_heat_rate: float = Field(description="Cold boundary heat rate (W).")
+    cold_heat_rate_magnitude: float = Field(description="Cold boundary heat rate magnitude (W).")
+    hot_heat_rate: float = Field(description="Hot boundary heat rate (W).")
+    hot_heat_rate_magnitude: float = Field(description="Hot boundary heat rate magnitude (W).")
+    energy_imbalance: float = Field(description="Energy imbalance ratio (|q_cold + q_hot| / max(|q_cold|, |q_hot|)).")
+    provenance: Optional[dict[str, Any]] = Field(default=None, description="Complete solve provenance record.")
+
+
+class CancelOperationParams(BaseModel):
+    """Parameters for canceling a running solver operation."""
+    request_id: str = Field(description="Request ID of the operation to cancel.")
+    workspace: Optional[str] = Field(default=None, description="Optional workspace path.")
+
+
+class CancelOperationResult(BaseModel):
+    """Result of canceling a running operation."""
+    ok: bool = Field(description="Whether the cancellation was successful.")
+    cancelled: bool = Field(description="Whether the process tree was actually terminated.")
+    request_id: str = Field(description="The request ID that was cancelled.")
+    pid: Optional[int] = Field(default=None, description="Process ID that was terminated.")
+    error: Optional[str] = Field(default=None, description="Error message if cancellation failed.")
+    error_code: Optional[str] = Field(default=None, description="Error code if cancellation failed.")
