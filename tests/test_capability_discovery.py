@@ -22,6 +22,10 @@ from freecad_mcp.server import create_server
 #: Diagnostic / non-operation tools that have no entry in runner.OPERATIONS.
 #: Taiga-S1 tools run on the Taiga execution path (NativeWorkerEnv / Worker),
 #: not via runner.OPERATIONS handlers, so they intentionally map to no operation.
+#: cancel_operation is a server-side process-management control that acts on the
+#: parent process's operation registry and Windows Job state; it cannot be
+#: dispatched through runner.OPERATIONS because cancellation must terminate the
+#: child process tree from the parent side.
 NON_OP_TOOLS = {
     "server_info",
     "freecad_status",
@@ -33,6 +37,7 @@ NON_OP_TOOLS = {
     "describe_workflow_capabilities",
     "get_model_state",
     "run_workflow",
+    "cancel_operation",
 }
 
 #: Operations in runner.OPERATIONS that are intentionally not exposed as

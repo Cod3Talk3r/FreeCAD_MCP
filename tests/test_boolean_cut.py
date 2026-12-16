@@ -9,10 +9,10 @@ tests run on a machine without FreeCAD. They pin the tool's contract:
   failures, and malformed bridge responses,
 * rejection of identical base/tool names before the bridge is contacted.
 
-The FreeCAD SDK intentionally reports raised tool exceptions to the client as an
-opaque ``Error executing tool ...`` result (see ``test_modeling_tool_params.py``),
-so the MCP-level tests assert ``is_error`` and the bridge-helper tests assert the
-underlying structured messages.
+The MCP-level tests assert ``is_error`` and the bridge-helper tests assert
+the underlying structured messages in the JSON diagnostic carried by the
+``CallToolResult`` returned by ``modeling._run_bridge_op`` on failure (see
+``test_error_visibility.py``).
 
 The real FreeCAD path is exercised in ``test_freecad_integration.py``.
 """
@@ -20,13 +20,14 @@ The real FreeCAD path is exercised in ``test_freecad_integration.py``.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
 from mcp import Client
+from mcp.types import CallToolResult, TextContent
 
 from freecad_mcp.config import Settings
-from freecad_mcp.freecad_bridge.errors import FreeCadOperationError
 from freecad_mcp.freecad_bridge.runner import handle_request
 from freecad_mcp.server import create_server
 from freecad_mcp.tools import modeling
@@ -245,31 +246,43 @@ def test_boolean_cut_propagates_bridge_exception(monkeypatch: Any) -> None:
 def test_bridge_op_propagates_boolean_cut_errors(message: str) -> None:
     bridge = _FakeBridge(result=_error_envelope(message))
 
-    with pytest.raises(FreeCadOperationError) as excinfo:
-        modeling._run_bridge_op(bridge, "boolean_cut", {})
+    result = modeling._run_bridge_op(bridge, "boolean_cut", {})
 
-    assert excinfo.value.error_type == "OperationError"
-    assert message in str(excinfo.value)
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    content = result.content[0]
+    assert isinstance(content, TextContent)
+    diagnostic = json.loads(content.text)
+    assert diagnostic["error_type"] == "OperationError"
+    assert message in diagnostic["message"]
 
 
 def test_bridge_op_rejects_non_boolean_ok_with_message() -> None:
     bridge = _FakeBridge(result={"ok": "false", "op": "boolean_cut", "error": "boom"})
 
-    with pytest.raises(FreeCadOperationError) as excinfo:
-        modeling._run_bridge_op(bridge, "boolean_cut", {})
+    result = modeling._run_bridge_op(bridge, "boolean_cut", {})
 
-    assert excinfo.value.error_type == "BridgeError"
-    assert "non-boolean" in str(excinfo.value)
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    content = result.content[0]
+    assert isinstance(content, TextContent)
+    diagnostic = json.loads(content.text)
+    assert diagnostic["error_type"] == "BridgeError"
+    assert "non-boolean" in diagnostic["message"]
 
 
 def test_bridge_op_rejects_malformed_response_with_message() -> None:
     bridge = _FakeBridge(result="not a mapping")
 
-    with pytest.raises(FreeCadOperationError) as excinfo:
-        modeling._run_bridge_op(bridge, "boolean_cut", {})
+    result = modeling._run_bridge_op(bridge, "boolean_cut", {})
 
-    assert excinfo.value.error_type == "BridgeError"
-    assert "Unexpected bridge response format" in str(excinfo.value)
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    content = result.content[0]
+    assert isinstance(content, TextContent)
+    diagnostic = json.loads(content.text)
+    assert diagnostic["error_type"] == "BridgeError"
+    assert "Unexpected bridge response format" in diagnostic["message"]
 
 
 def test_bridge_op_success_unwraps_envelope() -> None:

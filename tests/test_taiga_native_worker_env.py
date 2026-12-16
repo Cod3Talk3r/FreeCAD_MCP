@@ -324,6 +324,13 @@ def test_recv_times_out_on_incomplete_response(
     payload = b"\t\t\t\t\t\t" + PROTOCOL_PREFIX.encode() + b'{"ok": true, "sta'
     env = _make_child_env(tmp_path, monkeypatch, payload, timeout=0.75)
     try:
+        # Wait for the reader thread to deliver the partial payload so the
+        # timeout fires with a non-empty buffer, exercising the "partial" suffix.
+        with env._recv_cond:
+            delivered = env._recv_cond.wait_for(
+                lambda: PROTOCOL_PREFIX in env._recv_buffer, timeout=10.0
+            )
+        assert delivered, "partial payload not delivered before recv timeout"
         with pytest.raises(WorkerTimeoutError, match="partial"):
             env.call({"op": "step", "action": "Done"})
     finally:
