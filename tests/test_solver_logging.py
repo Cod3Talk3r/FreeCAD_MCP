@@ -1264,6 +1264,7 @@ def test_solver_cancel_during_execution_finalizes_logs_and_record(tmp_path):
 
     src = str(Path(freecad_mcp.__file__).parent.parent)
     fdir = tmp_path / "fem" / "doc"
+    ready = fdir / "solver-ready.txt"
     fdir.mkdir(parents=True)
     canonical = fdir / "record.json"
     rec = dict(runner._default_canonical_record())
@@ -1287,8 +1288,7 @@ def test_solver_cancel_during_execution_finalizes_logs_and_record(tmp_path):
         "fdir = Path(params['workspace']) / 'fem' / params['document_id']\n"
         "fdir.mkdir(parents=True, exist_ok=True)\n"
         "signal = fdir / solver_cancel_signal_name(rid)\n"
-        "(fdir / 'solver-ready.txt').write_text('ready', encoding='utf-8')\n"
-        "code = \"import sys,time;sys.stdout.write('begin-marker');sys.stdout.flush();time.sleep(30)\"\n"
+        "code = \"import sys,time;from pathlib import Path;sys.stdout.write('begin-marker');sys.stdout.flush();Path(%r).write_text('ready', encoding='utf-8');time.sleep(30)\"\n"
         "proc = run_with_job_object([sys.executable, '-c', code], timeout=60, max_output_bytes=1024, cancel_signal_path=str(signal))\n"
         "outcome = (getattr(proc, 'solver_capture', None) or {}).get('outcome')\n"
         "if outcome == 'cancelled':\n"
@@ -1301,7 +1301,7 @@ def test_solver_cancel_during_execution_finalizes_logs_and_record(tmp_path):
         "else:\n"
         "    env = {'ok': True, 'result': {'outcome': outcome}}\n"
         "Path(resp_path).write_text(json.dumps(env), encoding='utf-8')\n"
-        % (src,),
+        % (src, ready.as_posix()),
         encoding="utf-8",
     )
 
@@ -1318,13 +1318,11 @@ def test_solver_cancel_during_execution_finalizes_logs_and_record(tmp_path):
 
     t = threading.Thread(target=_run_op)
     t.start()
-    ready = fdir / "solver-ready.txt"
     for _ in range(250):
         if ready.is_file():
             break
         threading.Event().wait(0.02)
     assert ready.is_file(), "fixture runner did not start"
-    threading.Event().wait(1.0)
     cancel_result = bridge.cancel_operation("joined-cancel-1")
     t.join(timeout=30)
     assert not t.is_alive()
