@@ -21,10 +21,13 @@ import os
 import sys
 import time
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from freecad_mcp.freecad_bridge.errors import FreeCadLockError
 
 # ---------------------------------------------------------------------------
 # Windows PID-liveness detection (ctypes)
@@ -437,6 +440,44 @@ def release_lock(lock_path: Path, pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+@contextmanager
+def held_document_lock(lock_path: Path, pid: int, *, timeout_seconds: float = 30.0):
+    """Acquire a cross-process document lock and guarantee its release.
+
+    Wraps :func:`try_acquire_lock` and releases the lock in a ``finally`` block,
+    so the lock can never be left behind by an early return, an exception, or a
+    cancelled operation inside the guarded block.  Fail-safe semantics are
+    preserved: a lock owned by another live process is never reclaimed based on
+    age alone; the caller either acquires it or receives a
+    :class:`FreeCadLockError`.
+
+    Args:
+        lock_path: Path to the document lock file.
+        pid: The caller's process ID (typically ``os.getpid()``).
+        timeout_seconds: Maximum seconds to wait for lock acquisition.
+
+    Yields:
+        The :func:`try_acquire_lock` ``LockStatus`` dict.
+
+    Raises:
+        FreeCadLockError: If the lock could not be acquired.
+    """
+    status = try_acquire_lock(lock_path, pid=pid, timeout_seconds=timeout_seconds)
+    if status.get("status") not in ("acquired", "reacquired"):
+        raise FreeCadLockError(
+            f"could not acquire document lock: {status.get('error', 'lock failed')}"
+        )
+    try:
+        yield status
+    finally:
+        # Best-effort release: never mask the guarded block's outcome with a
+        # cleanup failure, and never leave the lock held on any exit path.
+        try:
+            release_lock(lock_path, pid)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------

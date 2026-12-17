@@ -19,7 +19,12 @@ from freecad_mcp.config import load_settings
 from freecad_mcp.document_queue import DocumentQueue
 from freecad_mcp.freecad_bridge.discovery import find_freecad_executable
 from freecad_mcp.freecad_bridge import workspace
-from freecad_mcp.freecad_bridge.workspace import try_acquire_lock, release_lock
+from freecad_mcp.freecad_bridge.errors import FreeCadLockError
+from freecad_mcp.freecad_bridge.workspace import (
+    held_document_lock,
+    release_lock,
+    try_acquire_lock,
+)
 from freecad_mcp.server import create_server
 
 
@@ -32,6 +37,42 @@ def test_stale_lock_has_only_one_reclaimer(tmp_path: Path, monkeypatch: pytest.M
         winners = [pid for pid, attempt in zip((222, 333), attempts) if attempt.result()["status"] == "acquired"]
     assert len(winners) == 1
     assert release_lock(lock, winners[0])
+
+
+def test_held_document_lock_releases_on_success(tmp_path: Path) -> None:
+    """A lock acquired through held_document_lock is released on clean exit."""
+    lock = tmp_path / "held.lock"
+    assert not lock.exists()
+    with held_document_lock(lock, pid=os.getpid()):
+        assert lock.exists()
+        assert try_acquire_lock(lock, pid=os.getpid())["status"] == "reacquired"
+    assert not lock.exists(), "lock must be released after the context exits"
+
+
+def test_held_document_lock_releases_on_exception(tmp_path: Path) -> None:
+    """A lock acquired through held_document_lock is released when an error propagates."""
+    lock = tmp_path / "held_err.lock"
+    try:
+        with held_document_lock(lock, pid=os.getpid()):
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert not lock.exists(), "lock must be released even when the guarded block raises"
+
+
+def test_held_document_lock_rejects_lock_held_by_another_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """held_document_lock raises FreeCadLockError instead of returning a locked status."""
+    lock = tmp_path / "held_other.lock"
+    assert try_acquire_lock(lock, pid=999)["status"] == "acquired"
+    # pid 999 is not alive in this environment; monkeypatch it to look alive so
+    # fail-safe semantics (never reclaim an alive owner) are exercised.
+    monkeypatch.setattr(workspace, "_is_process_alive", lambda pid: True)
+    with pytest.raises(FreeCadLockError):
+        with held_document_lock(lock, pid=os.getpid()):
+            pytest.fail("should not enter the guarded block")
+    # The lock must still be held by the original owner (999), not stolen.
+    assert try_acquire_lock(lock, pid=os.getpid())["status"] == "locked"
+    assert release_lock(lock, 999)
 
 
 def _call(name: str = "list_objects", **args: Any) -> ServerRequestContext[Any]:
