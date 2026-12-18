@@ -162,21 +162,29 @@ def validate_direct_request(op: str, params: Any) -> None:
             if params.get(key, default) <= 0:
                 raise ValueError(f"{key} must be positive")
     elif op == "freecad_sweep_wire":
-        if not params.get("spine_object_name", "").strip():
-            raise ValueError("spine_object_name must not be empty.")
-        if not params.get("object_name", "ProcessCoilTube").strip():
-            raise ValueError("object_name must not be empty.")
+        spine_type = params.get("spine_type", "wire")
+        if not isinstance(spine_type, str) or spine_type.strip().lower() not in ("wire", "helix"):
+            raise ValueError("spine_type must be 'wire' or 'helix'.")
+        spine_type = spine_type.strip().lower()
+        object_name = params.get("object_name", "ProcessCoilTube")
+        if not isinstance(object_name, str) or not object_name.strip():
+            raise ValueError("object_name must be a non-empty string.")
+        diameter_raw = params.get("diameter")
+        if isinstance(diameter_raw, bool):
+            raise ValueError("diameter must be a finite number.")
         try:
-            diameter = float(params.get("diameter"))
-        except (TypeError, ValueError):
+            diameter = float(diameter_raw)
+        except (TypeError, ValueError, OverflowError):
             raise ValueError("diameter must be a finite number.")
         if not math.isfinite(diameter) or diameter <= 0:
             raise ValueError("diameter must be a positive finite number.")
         inner_diameter_raw = params.get("inner_diameter")
         if inner_diameter_raw is not None:
+            if isinstance(inner_diameter_raw, bool):
+                raise ValueError("inner_diameter must be a finite number.")
             try:
                 inner_diameter = float(inner_diameter_raw)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise ValueError("inner_diameter must be a finite number.")
             if not math.isfinite(inner_diameter):
                 raise ValueError("inner_diameter must be a finite number.")
@@ -184,6 +192,33 @@ def validate_direct_request(op: str, params: Any) -> None:
                 raise ValueError("inner_diameter must be positive.")
             if inner_diameter >= diameter:
                 raise ValueError("inner_diameter must be strictly smaller than diameter.")
+
+        def sweep_number(name: str, positive: bool, *, default: Any = None) -> float:
+            raw = params.get(name, default)
+            if isinstance(raw, bool):
+                raise ValueError(f"{name} must be a finite number.")
+            try:
+                value = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"{name} must be a finite number.")
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be a finite number.")
+            if positive and value <= 0:
+                raise ValueError(f"{name} must be positive.")
+            return value
+
+        if spine_type == "wire":
+            spine_name = params.get("spine_object_name")
+            if not isinstance(spine_name, str) or not spine_name.strip():
+                raise ValueError("spine_object_name must be a non-empty string.")
+        else:
+            sweep_number("helix_radius", positive=True)
+            sweep_number("helix_pitch", positive=True)
+            sweep_number("helix_height", positive=True)
+            sweep_number("helix_start_z", positive=False, default=0.0)
+            handedness = params.get("helix_handedness", "right")
+            if not isinstance(handedness, str) or handedness.strip().lower() not in ("right", "left"):
+                raise ValueError("helix_handedness must be 'right' or 'left'.")
     elif op == "create_sketch":
         if not params.get("sketch_name", "").strip():
             raise ValueError("sketch_name must not be empty.")

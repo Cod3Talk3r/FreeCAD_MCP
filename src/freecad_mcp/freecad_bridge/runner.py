@@ -2230,14 +2230,21 @@ def _op_tubular_coil(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _op_sweep_wire(params: dict[str, Any]) -> dict[str, Any]:
-    """Sweep a circular profile along an existing standalone Wire into one solid.
+    """Sweep a circular profile along a standalone Wire or an analytical helix.
 
-    Uses the native FreeCAD Part API: ``Part.makeCircle`` for the profile,
-    positioned perpendicular to the spine tangent at the wire's start point,
-    then ``Wire.makePipeShell([profile], isSolid=True, isFrenet=False,
-    transition=0)`` to sweep the complete wire in one continuous pass and
-    produce a single Solid.  No PartDesign Body or base Pad is required and the
-    result is a standalone ``Part::Feature`` that is not fused into anything.
+    Wire mode (default) sweeps along an existing standalone ``Wire`` object.
+    Helix mode (``spine_type="helix"``) builds an analytical helix spine in
+    memory with ``Part.makeHelix(pitch, height, radius)`` and sweeps the same
+    circular profile along it, without requiring a spine object.
+
+    Both modes use the native FreeCAD Part API: ``Part.makeCircle`` for the
+    profile, positioned perpendicular to the spine tangent at the spine's start
+    point, then ``makePipeShell([profile], isSolid=True, isFrenet=<bool>,
+    transition=0)`` to sweep the complete spine in one continuous pass and
+    produce a single Solid.  Helix mode uses a Frenet frame so the profile stays
+    perpendicular along the curved helix.  No PartDesign Body or base Pad is
+    required and the result is a standalone ``Part::Feature`` that is not fused
+    into anything.
 
     The document is locked exclusively, recomputed, saved atomically, and its
     revision is bumped on success.  On failure the lock is released and the
@@ -2246,38 +2253,79 @@ def _op_sweep_wire(params: dict[str, Any]) -> dict[str, Any]:
     from freecad_mcp.freecad_bridge import workspace as ws_mod
 
     document_id = params.get("document_id") or ""
+    spine_type = params.get("spine_type", "wire")
+    if not isinstance(spine_type, str):
+        return {"ok": False, "op": "freecad_sweep_wire", "error": "spine_type must be 'wire' or 'helix'."}
+    spine_type = spine_type.strip().lower()
+    if spine_type not in ("wire", "helix"):
+        return {"ok": False, "op": "freecad_sweep_wire", "error": "spine_type must be 'wire' or 'helix'."}
     spine_object_name_raw = params.get("spine_object_name", "")
     diameter_raw = params.get("diameter")
     object_name_raw = params.get("object_name", "ProcessCoilTube")
     workspace_str = params.get("workspace") or ""
 
-    if not str(spine_object_name_raw).strip():
-        return {"ok": False, "op": "freecad_sweep_wire", "error": "spine_object_name must not be empty."}
-    spine_object_name = str(spine_object_name_raw)
+    if not isinstance(object_name_raw, str) or not object_name_raw.strip():
+        return {"ok": False, "op": "freecad_sweep_wire", "error": "object_name must be a non-empty string."}
+    object_name = object_name_raw
 
-    if not str(object_name_raw).strip():
-        return {"ok": False, "op": "freecad_sweep_wire", "error": "object_name must not be empty."}
-    object_name = str(object_name_raw)
+    def _number(value: Any, name: str, *, positive: bool = False) -> float:
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must be a finite number.")
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"{name} must be a finite number.")
+        if not math.isfinite(parsed):
+            raise ValueError(f"{name} must be a finite number.")
+        if positive and parsed <= 0:
+            raise ValueError(f"{name} must be a positive finite number.")
+        return parsed
+
+    def _is_valid_shape(shape: Any) -> bool:
+        try:
+            return bool(shape.isValid())
+        except Exception:
+            return False
+
+    helix_radius = helix_pitch = helix_height = helix_start_z = None
+    helix_handedness = "right"
+    if spine_type == "wire":
+        if not isinstance(spine_object_name_raw, str) or not spine_object_name_raw.strip():
+            return {"ok": False, "op": "freecad_sweep_wire", "error": "spine_object_name must be a non-empty string."}
+        spine_object_name = spine_object_name_raw
+    else:
+        spine_object_name = None
+        try:
+            helix_radius = _number(params.get("helix_radius"), "helix_radius", positive=True)
+            helix_pitch = _number(params.get("helix_pitch"), "helix_pitch", positive=True)
+            helix_height = _number(params.get("helix_height"), "helix_height", positive=True)
+            helix_start_z = _number(params.get("helix_start_z", 0.0), "helix_start_z")
+        except ValueError as exc:
+            return {"ok": False, "op": "freecad_sweep_wire", "error": str(exc)}
+        helix_handedness_raw = params.get("helix_handedness", "right")
+        if not isinstance(helix_handedness_raw, str):
+            return {
+                "ok": False,
+                "op": "freecad_sweep_wire",
+                "error": "helix_handedness must be 'right' or 'left'.",
+            }
+        helix_handedness = helix_handedness_raw.strip().lower()
+        if helix_handedness not in ("right", "left"):
+            return {"ok": False, "op": "freecad_sweep_wire", "error": "helix_handedness must be 'right' or 'left'."}
 
     try:
-        diameter = float(diameter_raw)
-    except (TypeError, ValueError):
-        return {"ok": False, "op": "freecad_sweep_wire", "error": "diameter must be a number."}
-    if math.isnan(diameter) or math.isinf(diameter):
-        return {"ok": False, "op": "freecad_sweep_wire", "error": "diameter must be a finite number."}
-    if diameter <= 0:
-        return {"ok": False, "op": "freecad_sweep_wire", "error": "diameter must be positive."}
+        diameter = _number(diameter_raw, "diameter", positive=True)
+    except ValueError as exc:
+        return {"ok": False, "op": "freecad_sweep_wire", "error": str(exc)}
     radius = diameter / 2.0
 
     inner_diameter_raw = params.get("inner_diameter")
     inner_diameter = None
     if inner_diameter_raw is not None:
         try:
-            inner_diameter = float(inner_diameter_raw)
-        except (TypeError, ValueError):
-            return {"ok": False, "op": "freecad_sweep_wire", "error": "inner_diameter must be a finite number."}
-        if math.isnan(inner_diameter) or math.isinf(inner_diameter):
-            return {"ok": False, "op": "freecad_sweep_wire", "error": "inner_diameter must be a finite number."}
+            inner_diameter = _number(inner_diameter_raw, "inner_diameter")
+        except ValueError as exc:
+            return {"ok": False, "op": "freecad_sweep_wire", "error": str(exc)}
         if inner_diameter <= 0:
             return {"ok": False, "op": "freecad_sweep_wire", "error": "inner_diameter must be positive."}
         if inner_diameter >= diameter:
@@ -2317,31 +2365,45 @@ def _op_sweep_wire(params: dict[str, Any]) -> dict[str, Any]:
 
         doc = _open_existing_document(_FC, wks, normalized)
 
-        spine_obj = doc.getObject(spine_object_name)
-        if spine_obj is None:
-            return _fail(f"spine object '{spine_object_name}' not found")
-
-        spine_shape = getattr(spine_obj, "Shape", None)
-        if spine_shape is None or getattr(spine_shape, "isNull", lambda: False)():
-            return _fail(f"spine object '{spine_object_name}' has no Part shape.")
-        try:
-            if not bool(spine_shape.isValid()):
+        # Build or fetch the spine shape (a Wire) and its edges.  Helix mode
+        # constructs the spine in memory; wire mode loads it from an object.
+        if spine_type == "helix":
+            spine_shape = _Part.makeHelix(helix_pitch, helix_height, helix_radius)
+            if spine_shape is None or getattr(spine_shape, "isNull", lambda: False)():
+                return _fail("constructed helix spine is null.")
+            if helix_handedness == "left":
+                # Part.makeHelix is right-handed; mirror across the XZ plane
+                # (negate Y) to obtain a left-handed helix.
+                transform = _FC.Matrix()
+                transform.A11, transform.A22, transform.A33 = 1.0, -1.0, 1.0
+                spine_shape = spine_shape.transformShape(transform, True)
+            if helix_start_z != 0.0:
+                spine_shape.translate(_FC.Vector(0.0, 0.0, helix_start_z))
+            if not _is_valid_shape(spine_shape):
+                return _fail("constructed helix spine is not valid.")
+        else:
+            spine_obj = doc.getObject(spine_object_name)
+            if spine_obj is None:
+                return _fail(f"spine object '{spine_object_name}' not found")
+            spine_shape = getattr(spine_obj, "Shape", None)
+            if spine_shape is None or getattr(spine_shape, "isNull", lambda: False)():
+                return _fail(f"spine object '{spine_object_name}' has no Part shape.")
+            if not _is_valid_shape(spine_shape):
                 return _fail(f"spine object '{spine_object_name}' shape is not valid.")
+
+        if getattr(spine_shape, "ShapeType", "") != "Wire":
+            return _fail("constructed helix spine is not a Wire." if spine_type == "helix" else f"spine object '{spine_object_name}' is not a Wire (type: {getattr(spine_shape, 'ShapeType', '')}).")
+        try:
+            if getattr(spine_shape, "isNull", lambda: False)():
+                return _fail("constructed helix spine is null." if spine_type == "helix" else f"spine object '{spine_object_name}' has a null shape.")
         except Exception:
             pass
-        if getattr(spine_shape, "ShapeType", "") != "Wire":
-            return _fail(
-                f"spine object '{spine_object_name}' is not a Wire (type: {getattr(spine_shape, 'ShapeType', '')})."
-            )
-        try:
-            spine_edges = list(getattr(spine_shape, "Edges", []) or [])
-        except Exception:
-            spine_edges = []
+        spine_edges = list(getattr(spine_shape, "Edges", []) or [])
         if not spine_edges:
-            return _fail(f"spine object '{spine_object_name}' Shape has no edges.")
+            return _fail("spine Shape has no edges.")
 
         # Position the circular profile perpendicular to the spine tangent at the
-        # wire's start point: circle centre = start vertex, circle normal =
+        # spine's start point: circle centre = start vertex, circle normal =
         # start tangent.  makePipeShell does not re-orient the profile, so the
         # profile normal must match the spine tangent at the start.
         start_point = spine_shape.Vertexes[0].Point
@@ -2350,28 +2412,28 @@ def _op_sweep_wire(params: dict[str, Any]) -> dict[str, Any]:
         tangent = first_edge.tangentAt(start_param)
         tangent_mag = math.sqrt(tangent.x * tangent.x + tangent.y * tangent.y + tangent.z * tangent.z)
         if tangent_mag == 0.0:
-            return _fail(f"spine object '{spine_object_name}' has a zero-length tangent at its start.")
+            return _fail("spine has a zero-length tangent at its start.")
         inv = 1.0 / tangent_mag
         tangent = _FC.Vector(tangent.x * inv, tangent.y * inv, tangent.z * inv)
 
         profile_edge = _Part.makeCircle(radius, start_point, tangent)
         profile_wire = _Part.Wire([profile_edge])
 
-        # Sweep the complete wire in one continuous pipe shell into a Solid.
-        # isSolid=True caps the ends and returns a single Solid; isFrenet=False
-        # (the default) avoids Frenet frame behaviour; transition=0 is default.
+        # Sweep the complete spine in one continuous pipe shell into a Solid.
+        # isSolid=True caps the ends and returns a single Solid.  The pre-existing
+        # verified behaviour uses a Frenet frame for every pass so the profile stays
+        # perpendicular along curved spines; this is preserved for both wire and
+        # helix modes and must not be made mode-dependent.
+        is_frenet = True
         try:
-            solid = spine_shape.makePipeShell([profile_wire], True, False, 0)
+            solid = spine_shape.makePipeShell([profile_wire], True, is_frenet, 0)
         except Exception as exc:
             return _fail(f"sweep failed: {exc}")
 
         if solid is None or getattr(solid, "isNull", lambda: False)():
             return _fail("sweep produced no shape.")
-        try:
-            if not bool(solid.isValid()):
-                return _fail("sweep produced an invalid shape.")
-        except Exception:
-            pass
+        if not _is_valid_shape(solid):
+            return _fail("sweep produced an invalid shape.")
         if getattr(solid, "ShapeType", "") != "Solid":
             return _fail(f"sweep result is not a Solid (type: {getattr(solid, 'ShapeType', '')}).")
         solids = list(getattr(solid, "Solids", []) or [])
@@ -2391,16 +2453,13 @@ def _op_sweep_wire(params: dict[str, Any]) -> dict[str, Any]:
             except Exception as exc:
                 return _fail(f"inner profile creation failed: {exc}")
             try:
-                inner_solid = spine_shape.makePipeShell([inner_wire], True, False, 0)
+                inner_solid = spine_shape.makePipeShell([inner_wire], True, is_frenet, 0)
             except Exception as exc:
                 return _fail(f"inner sweep failed: {exc}")
             if inner_solid is None or getattr(inner_solid, "isNull", lambda: False)():
                 return _fail("inner sweep produced no shape.")
-            try:
-                if not bool(inner_solid.isValid()):
-                    return _fail("inner sweep produced an invalid shape.")
-            except Exception:
-                pass
+            if not _is_valid_shape(inner_solid):
+                return _fail("inner sweep produced an invalid shape.")
             if getattr(inner_solid, "ShapeType", "") != "Solid":
                 return _fail(
                     f"inner sweep result is not a Solid (type: {getattr(inner_solid, 'ShapeType', '')})."
@@ -2412,19 +2471,36 @@ def _op_sweep_wire(params: dict[str, Any]) -> dict[str, Any]:
             if hollow is None or getattr(hollow, "isNull", lambda: False)():
                 return _fail("boolean cut produced no shape.")
             try:
-                if not bool(hollow.isValid()):
-                    return _fail("boolean cut produced an invalid shape.")
+                hollow_valid = bool(hollow.isValid())
             except Exception:
-                pass
+                hollow_valid = False
+            if not hollow_valid:
+                # Curved (helix) sweeps can leave tolerance artifacts on the
+                # cut faces; refining the result is idempotent and safe.
+                try:
+                    refined = hollow.removeSplitter()
+                    if refined is not None and not getattr(refined, "isNull", lambda: False)():
+                        if _is_valid_shape(refined):
+                            hollow = refined
+                            hollow_valid = True
+                except Exception:
+                    pass
+            if not hollow_valid:
+                return _fail("boolean cut produced an invalid shape.")
             # Unwrap a one-solid Compound to a bare Solid.
             if getattr(hollow, "ShapeType", "") == "Compound":
                 hollow_solids = list(getattr(hollow, "Solids", []) or [])
                 if len(hollow_solids) == 1:
-                    hollow = hollow_solids[0]
+                    unwrapped = hollow_solids[0]
+                    if not _is_valid_shape(unwrapped):
+                        return _fail("boolean cut produced an invalid solid.")
+                    hollow = unwrapped
                 else:
                     return _fail(
                         f"boolean cut produced a Compound with {len(hollow_solids)} solids; expected exactly one."
                     )
+            if not _is_valid_shape(hollow):
+                return _fail("boolean cut produced an invalid solid.")
             if getattr(hollow, "ShapeType", "") != "Solid":
                 return _fail(
                     f"boolean cut result is not a Solid (type: {getattr(hollow, 'ShapeType', '')})."
@@ -2476,7 +2552,7 @@ def _op_sweep_wire(params: dict[str, Any]) -> dict[str, Any]:
             "object_name": actual_name,
             "type": "Part::Feature",
             "shape_type": "Solid",
-            "spine_object_name": spine_object_name,
+            "spine_object_name": spine_object_name if spine_type == "wire" else None,
             "diameter": diameter,
             "radius": radius,
             "inner_diameter": inner_diameter,

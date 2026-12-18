@@ -16,10 +16,10 @@ import math
 import sys
 import uuid
 from collections.abc import Mapping
-from typing import Any, List, Optional, cast
+from typing import Any, List, Literal, Optional, cast
 
 from mcp.types import CallToolResult, TextContent
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from freecad_mcp.app.contracts import BuildRequest
 from freecad_mcp.app.direct import DirectBackend, validate_direct_request
@@ -3049,12 +3049,55 @@ class TubularCoilParams(BaseModel):
 
 
 class SweepWireParams(BaseModel):
-    """Parameters for sweeping a circular profile along an existing standalone Wire."""
+    """Parameters for sweeping a circular profile along a Wire or analytical Helix."""
 
-    document_id: str = Field(description="Existing document containing the spine Wire.")
-    spine_object_name: str = Field(
-        description="Name of the existing standalone object whose Shape is a Wire (e.g. 'ProcessCoilCenterline')."
+    document_id: str = Field(description="Existing document containing the spine Wire or helix parameters.")
+    spine_type: Literal["wire", "helix"] = Field(
+        default="wire",
+        description="Sweep spine type. 'wire' uses an existing standalone object; 'helix' builds an in-memory analytical helix.",
     )
+    spine_object_name: Optional[str] = Field(
+        default=None,
+        description="Name of the existing standalone object whose Shape is a Wire (e.g. 'ProcessCoilCenterline'). Required for spine_type='wire'; ignored for 'helix'.",
+    )
+    helix_radius: Optional[float] = Field(
+        default=None,
+        description="Helix centerline radius in millimetres. Required and must be positive and finite for spine_type='helix'.",
+    )
+    helix_pitch: Optional[float] = Field(
+        default=None,
+        description="Helix pitch in millimetres (vertical advance per turn). Required and must be positive and finite for spine_type='helix'.",
+    )
+    helix_height: Optional[float] = Field(
+        default=None,
+        description="Helix height in millimetres. Required and must be positive and finite for spine_type='helix'.",
+    )
+    helix_handedness: Literal["right", "left"] = Field(
+        default="right",
+        description="Helix handedness for spine_type='helix'.",
+    )
+    helix_start_z: float = Field(
+        default=0.0,
+        description="Vertical offset in millimetres applied to the helix start. Must be finite for spine_type='helix'.",
+    )
+    @field_validator(
+        "diameter",
+        "inner_diameter",
+        "helix_radius",
+        "helix_pitch",
+        "helix_height",
+        "helix_start_z",
+        mode="before",
+    )
+    @classmethod
+    def _reject_boolean_numeric(cls, value: Any) -> Any:
+        # JSON cannot distinguish boolean from int at the transport layer, but
+        # Pydantic coerces bool to float by default. Reject booleans explicitly
+        # so malformed numeric inputs do not silently become geometry.
+        if isinstance(value, bool):
+            raise ValueError("must be a finite number, not a boolean")
+        return value
+
     diameter: float = Field(
         description="Outer profile diameter in millimetres (must be positive). For the IWBH ProcessCoilTube this is 76.2."
     )
@@ -3078,7 +3121,10 @@ class SweepWireResult(BaseModel):
     object_name: str = Field(description="Name of the new standalone Part::Feature solid.")
     type: str = Field(description="FreeCAD TypeId, 'Part::Feature'.")
     shape_type: str = Field(description="Shape.ShapeType of the resulting shape ('Solid').")
-    spine_object_name: str = Field(description="Name of the Wire used as the sweep spine.")
+    spine_object_name: Optional[str] = Field(
+        default=None,
+        description="Name of the Wire used as the sweep spine in wire mode; null for analytical helix mode.",
+    )
     diameter: float = Field(description="Outer profile diameter in millimetres.")
     radius: float = Field(description="Outer profile radius in millimetres (diameter / 2).")
     inner_diameter: Optional[float] = Field(
@@ -6305,32 +6351,53 @@ def _register_tools(server: Any, settings: Settings) -> None:
         title="Sweep a circular profile along a Wire into one standalone solid",
         description=(
             "Sweep a circular profile along an existing standalone Wire spine "
-            "using the native FreeCAD Part pipe API and produce a single "
-            "standalone ``Part::Feature`` solid named *object_name*.  No "
-            "PartDesign Body or base Pad is required, and the result is not "
-            "fused into any other solid.  The profile diameter is *diameter* "
-            "millimetres and is positioned perpendicular to the spine tangent "
-            "at the wire's start point.  Optionally provide *inner_diameter* "
-            "to sweep two concentric circular profiles and boolean-cut the "
-            "inner from the outer, producing a hollow pipe.  The complete wire "
-            "is swept in one continuous pass (no splitting into separate "
-            "solids).  The document is locked exclusively, recomputed, saved "
-            "atomically, and its revision is bumped."
+            "or an analytical helix spine using the native FreeCAD Part pipe "
+            "API and produce a single standalone ``Part::Feature`` solid named "
+            "*object_name*.  No PartDesign Body or base Pad is required, and "
+            "the result is not fused into any other solid.  The profile diameter "
+            "is *diameter* millimetres and is positioned perpendicular to the "
+            "spine tangent at the start point.  For *spine_type='helix'*, "
+            "provide *helix_radius*, *helix_pitch*, and *helix_height* (mm); "
+            "the helix is built in memory and optionally mirrored/translated "
+            "for handedness and *helix_start_z*.  Optionally provide "
+            "*inner_diameter* to sweep two concentric circular profiles and "
+            "boolean-cut the inner from the outer, producing a hollow pipe.  "
+            "The complete wire is swept in one continuous pass (no splitting "
+            "into separate solids).  The document is locked exclusively, "
+            "recomputed, saved atomically, and its revision is bumped."
         ),
         structured_output=True,
     )
     def freecad_sweep_wire_tool(params: SweepWireParams) -> SweepWireResult:
-        """Sweep a circular profile along an existing Wire and return the solid info."""
-        validate_direct_request("freecad_sweep_wire", params.model_dump())
+        """Sweep a circular profile along a Wire or analytical Helix and return the solid info."""
+        try:
+            validate_direct_request("freecad_sweep_wire", params.model_dump())
+        except ValueError as exc:
+            # Surface the field-specific validation message through the MCP tool
+            # layer instead of a generic "Error executing tool" so callers can
+            # act on the offending field.
+            return CallToolResult(  # type: ignore[return-value]
+                is_error=True,
+                content=[TextContent(type="text", text=str(exc))],
+            )
 
         bridge = _make_bridge(settings)
         bridge_params: dict[str, Any] = {
             "document_id": params.document_id,
-            "spine_object_name": params.spine_object_name,
+            "spine_type": params.spine_type,
             "diameter": params.diameter,
             "object_name": params.object_name,
             "workspace": params.workspace or "",
         }
+        if params.spine_type == "helix":
+            bridge_params["helix_radius"] = params.helix_radius
+            bridge_params["helix_pitch"] = params.helix_pitch
+            bridge_params["helix_height"] = params.helix_height
+            bridge_params["helix_handedness"] = params.helix_handedness
+            bridge_params["helix_start_z"] = params.helix_start_z
+        else:
+            if params.spine_object_name is not None:
+                bridge_params["spine_object_name"] = params.spine_object_name
         if params.inner_diameter is not None:
             bridge_params["inner_diameter"] = params.inner_diameter
         result = _run_bridge_op(bridge, "freecad_sweep_wire", bridge_params)
@@ -6342,7 +6409,7 @@ def _register_tools(server: Any, settings: Settings) -> None:
             object_name=result.get("object_name", params.object_name),
             type=result.get("type", "Part::Feature"),
             shape_type=result.get("shape_type", "Solid"),
-            spine_object_name=result.get("spine_object_name", params.spine_object_name),
+            spine_object_name=result.get("spine_object_name"),
             diameter=result.get("diameter", params.diameter),
             radius=result.get("radius", params.diameter / 2.0),
             inner_diameter=result.get("inner_diameter"),
