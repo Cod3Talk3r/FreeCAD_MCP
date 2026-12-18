@@ -46,6 +46,32 @@ MAX_SNAPSHOT_OBJECTS = 50
 #: Operation names used for validate-after behavior (runner operation names).
 _VALIDATE_OPS = {"validate"}
 
+#: Operation-specific parameter defaults applied before forwarding to the
+#: runner.  These mirror the MCP tool schema defaults so that the workflow
+#: path behaves identically to direct tool calls when optional parameters
+#: are omitted.  Only optional positional/dimensional parameters receive
+#: defaults; required geometric parameters (radius, length, width, height,
+#: vertices, etc.) must still be supplied by the caller.
+OPERATION_DEFAULTS: dict[str, dict[str, Any]] = {
+    "sketch_add_rectangle": {"x": 0.0, "y": 0.0},
+    "sketch_add_circle": {"center_x": 0.0, "center_y": 0.0},
+    "sketch_add_ellipse": {"center_x": 0.0, "center_y": 0.0},
+    "sketch_add_regular_polygon": {
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "rotation_deg": 0.0,
+    },
+    "sketch_add_triangle": {
+        "x1": 0.0,
+        "y1": 0.0,
+        "x2": 1.0,
+        "y2": 0.0,
+        "x3": 0.0,
+        "y3": 1.0,
+    },
+    "set_placement": {"x": 0.0, "y": 0.0, "z": 0.0},
+}
+
 OpRunner = Callable[[str, dict[str, Any]], Mapping[str, Any] | dict[str, Any]]
 
 
@@ -361,6 +387,14 @@ def execute_workflow(
             params.setdefault("document_id", normalized_doc)
         if "workspace" in params or step.operation in OPERATIONS:
             params.setdefault("workspace", ws_arg)
+
+        # Apply operation-specific parameter defaults so the workflow path
+        # behaves identically to direct tool calls when optional parameters
+        # are omitted (FIX-01).
+        op_defaults = OPERATION_DEFAULTS.get(step.operation)
+        if op_defaults:
+            for key, default_value in op_defaults.items():
+                params.setdefault(key, default_value)
 
         if step.operation not in OPERATIONS:
             step_results.append(

@@ -45,12 +45,9 @@ def _capturing_runner() -> Any:
     return runner
 
 
-def test_workflow_sketch_add_regular_polygon_missing_center_defaults(tmp_path):
-    """FIX-01: run_workflow forwards params without center_x/center_y to the
-    runner — the schema defaults (0.0) are never applied by ``execute_workflow``.
-    In production this reaches ``validate_direct_request`` which rejects the
-    missing parameters with "center_x must be a finite number."
-    """
+def test_workflow_sketch_add_regular_polygon_applies_center_defaults(tmp_path):
+    """FIX-01: run_workflow applies center_x/center_y defaults before
+    forwarding params to the runner, matching direct tool behavior."""
     runner = _capturing_runner()
 
     result = execute_workflow(
@@ -66,15 +63,17 @@ def test_workflow_sketch_add_regular_polygon_missing_center_defaults(tmp_path):
         op_runner=runner,
     )
 
-    # Workflow completes because the fake runner doesn't validate — but the
-    # key evidence is that center_x/center_y are NOT in the forwarded params.
+    # Workflow completes and defaults are now applied.
     assert result.ok is True
     assert len(runner.calls) == 1
-    assert "center_x" not in runner.calls[0], (
+    assert runner.calls[0]["center_x"] == 0.0, (
         "execute_workflow did not apply center_x=0.0 default before forwarding"
     )
-    assert "center_y" not in runner.calls[0], (
+    assert runner.calls[0]["center_y"] == 0.0, (
         "execute_workflow did not apply center_y=0.0 default before forwarding"
+    )
+    assert runner.calls[0]["rotation_deg"] == 0.0, (
+        "execute_workflow did not apply rotation_deg=0 default before forwarding"
     )
     assert runner.calls[0]["sides"] == 6
     assert runner.calls[0]["radius"] == 10
@@ -85,6 +84,62 @@ def test_workflow_sketch_add_regular_polygon_missing_center_defaults(tmp_path):
             "sketch_add_regular_polygon",
             {"sketch_name": "Poly", "sides": 6, "radius": 10},
         )
+
+
+def test_workflow_applies_circle_center_defaults(tmp_path):
+    """FIX-01: run_workflow applies center_x/center_y defaults for
+    sketch_add_circle as well."""
+    runner = _capturing_runner()
+
+    result = execute_workflow(
+        document_id="doc1",
+        steps=[
+            WorkflowStepRequest(
+                operation="sketch_add_circle",
+                parameters={"sketch_name": "Circ", "radius": 5},
+                label="circle without center defaults",
+            )
+        ],
+        workspace=str(tmp_path),
+        op_runner=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 1
+    assert runner.calls[0]["center_x"] == 0.0
+    assert runner.calls[0]["center_y"] == 0.0
+    assert runner.calls[0]["radius"] == 5
+
+
+def test_workflow_preserves_explicit_center_values(tmp_path):
+    """FIX-01: Explicitly provided center values are not overwritten by
+    defaults."""
+    runner = _capturing_runner()
+
+    result = execute_workflow(
+        document_id="doc1",
+        steps=[
+            WorkflowStepRequest(
+                operation="sketch_add_regular_polygon",
+                parameters={
+                    "sketch_name": "Poly",
+                    "sides": 6,
+                    "radius": 10,
+                    "center_x": 3.5,
+                    "center_y": -2.0,
+                },
+                label="polygon with explicit center",
+            )
+        ],
+        workspace=str(tmp_path),
+        op_runner=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 1
+    assert runner.calls[0]["center_x"] == 3.5
+    assert runner.calls[0]["center_y"] == -2.0
+    assert runner.calls[0]["rotation_deg"] == 0.0  # default still applied
 
 
 def test_direct_validation_requires_center_x_y():
