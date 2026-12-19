@@ -2576,6 +2576,147 @@ def _op_sweep_wire(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+#: Structured rejection codes returned by ``_resolve_single_solid``.
+_NULL_SHAPE = "NULL_SHAPE"
+_INVALID_SHAPE = "INVALID_SHAPE"
+_NO_SOLID_FOUND = "NO_SOLID_FOUND"
+_MULTIPLE_SOLIDS = "MULTIPLE_SOLIDS"
+_MIXED_TOPOLOGY = "MIXED_TOPOLOGY"
+_UNSUPPORTED_SHAPE_TYPE = "UNSUPPORTED_SHAPE_TYPE"
+
+
+def _collect_compound_children(shape: Any, label: str) -> tuple[list, list, str | None, str | None]:
+    """Recursively collect direct children of a Compound shape.
+
+    Returns ``(solids, others, error_code, error_message)`` where ``solids``
+    are direct Solid children (including solids unwrapped from nested
+    Compounds) and ``others`` are any independent non-Solid, non-Compound
+    children (Wires, Faces, Edges, Shells, Vertices).  ``error_code`` and
+    ``error_message`` are only set when an unexpected structural error
+    occurs during traversal.
+    """
+    solids: list = []
+    others: list = []
+
+    child_shapes_fn = getattr(shape, "childShapes", None)
+    if child_shapes_fn is None or not callable(child_shapes_fn):
+        return solids, others, _INVALID_SHAPE, f"{label} object lacks child inspection"
+
+    try:
+        children = list(child_shapes_fn() or [])
+    except Exception:
+        return solids, others, _INVALID_SHAPE, f"{label} object child inspection failed"
+
+    for child in children:
+        try:
+            child_type = getattr(child, "ShapeType", "")
+        except Exception:
+            child_type = ""
+
+        if child_type == "Solid":
+            solids.append(child)
+        elif child_type == "Compound":
+            nested_solids, nested_others, code, msg = _collect_compound_children(child, label)
+            solids.extend(nested_solids)
+            others.extend(nested_others)
+            if code:
+                return solids, others, code, msg
+        else:
+            others.append(child)
+
+    return solids, others, None, None
+
+
+def _resolve_single_solid(shape: Any, label: str) -> tuple[Any, str | None, str | None]:
+    """Resolve an input shape to a single solid for Boolean operations.
+
+    Accepts a bare ``Solid`` directly.  Accepts a ``Compound`` only when it
+    wraps exactly one solid and no other independent geometry (no wires,
+    faces, edges, shells, or vertices beyond that one solid).  Nested
+    Compounds are recursively unwrapped.  Returns
+    ``(resolved_solid, None, None)`` on success, or
+    ``(None, error_code, error_message)`` on failure.
+
+    Error codes:
+    - ``NULL_SHAPE`` — shape is None or a native null Part.Shape
+    - ``INVALID_SHAPE`` — shape or its wrapper/extracted solid is invalid
+    - ``NO_SOLID_FOUND`` — no solid present, or solid has zero/non-finite volume
+    - ``MULTIPLE_SOLIDS`` — Compound contains more than one solid
+    - ``MIXED_TOPOLOGY`` — Compound contains independent non-solid geometry
+    - ``UNSUPPORTED_SHAPE_TYPE`` — shape is not a Solid or Compound
+    """
+    # --- Null shape check (MB-04: covers both Python None and native null) ---
+    if shape is None:
+        return None, _NULL_SHAPE, f"{label} object has no Part shape"
+
+    try:
+        if bool(shape.isNull()):
+            return None, _NULL_SHAPE, f"{label} object is a null Part.Shape"
+    except Exception:
+        # Object has no isNull() — not a Part shape at all
+        return None, _UNSUPPORTED_SHAPE_TYPE, f"{label} object is not a Part shape"
+
+    # --- Wrapper validity (MB-04: validate Compound/Solid wrapper itself) ---
+    try:
+        if not bool(shape.isValid()):
+            return None, _INVALID_SHAPE, f"{label} object shape is not valid"
+    except Exception:
+        return None, _INVALID_SHAPE, f"{label} object shape is not valid"
+
+    shape_type = getattr(shape, "ShapeType", "")
+
+    # --- Bare Solid (direct accept) ---
+    if shape_type == "Solid":
+        try:
+            vol = float(shape.Volume or 0.0)
+        except Exception:
+            vol = 0.0
+        if not math.isfinite(vol) or vol <= 0:
+            return None, _NO_SOLID_FOUND, f"{label} object has an empty (zero-volume) shape"
+        return shape, None, None
+
+    # --- Compound (recursive traversal) ---
+    if shape_type == "Compound":
+        solids, others, code, msg = _collect_compound_children(shape, label)
+        if code:
+            return None, code, msg
+
+        if len(solids) == 0:
+            # mB-01: distinguish genuinely empty compounds from non-empty ones with no solids
+            if len(others) == 0:
+                return None, _NO_SOLID_FOUND, f"{label} object is an empty compound"
+            return None, _NO_SOLID_FOUND, (
+                f"{label} compound contains {len(others)} geometry object(s) but no solids"
+            )
+        if len(solids) > 1:
+            return None, _MULTIPLE_SOLIDS, (
+                f"{label} compound contains {len(solids)} solids"
+            )
+        if len(others) > 0:
+            # MB-01/MB-02: independent faces/edges/shells/vertices/wires outside the solid
+            extra_types = sorted({getattr(o, "ShapeType", "unknown") for o in others})
+            return None, _MIXED_TOPOLOGY, (
+                f"{label} compound contains {len(others)} independent geometry object(s) "
+                f"({', '.join(extra_types)}) besides the solid"
+            )
+
+        solid = solids[0]
+        try:
+            if not bool(solid.isValid()):
+                return None, _INVALID_SHAPE, f"{label} extracted solid is not valid"
+            vol = float(solid.Volume or 0.0)
+            if not math.isfinite(vol) or vol <= 0:
+                return None, _NO_SOLID_FOUND, (
+                    f"{label} extracted solid has an empty (zero-volume) shape"
+                )
+        except Exception:
+            return None, _INVALID_SHAPE, f"{label} extracted solid is not valid"
+        return solid, None, None
+
+    # --- Unsupported type ---
+    return None, _UNSUPPORTED_SHAPE_TYPE, f"{label} object is not a Solid (type: {shape_type})"
+
+
 def _op_boolean_cut(params: dict[str, Any]) -> dict[str, Any]:
     """Subtract one Part shape from another using a native Boolean cut."""
     from freecad_mcp.freecad_bridge import workspace as ws_mod
@@ -2617,9 +2758,12 @@ def _op_boolean_cut(params: dict[str, Any]) -> dict[str, Any]:
 
     meta_before = ws_mod.read_meta(wks.meta_path(normalized))
 
-    def _fail(message: str) -> dict[str, Any]:
+    def _fail(message: str, error_code: str | None = None) -> dict[str, Any]:
         ws_mod.release_lock(lock_path, pid)
-        return {"ok": False, "op": "boolean_cut", "error": message}
+        error: dict[str, Any] = {"message": message}
+        if error_code is not None:
+            error["error_code"] = error_code
+        return {"ok": False, "op": "boolean_cut", "error": error}
 
     try:
         import FreeCAD as _FC
@@ -2635,26 +2779,18 @@ def _op_boolean_cut(params: dict[str, Any]) -> dict[str, Any]:
         base_shape = getattr(base_obj, "Shape", None)
         tool_shape = getattr(tool_obj, "Shape", None)
         if base_shape is None:
-            return _fail(f"base object '{base_object}' has no Part shape")
+            return _fail(f"base object '{base_object}' has no Part shape", _NULL_SHAPE)
         if tool_shape is None:
-            return _fail(f"tool object '{tool_object}' has no Part shape")
+            return _fail(f"tool object '{tool_object}' has no Part shape", _NULL_SHAPE)
 
         for label, shape in (("base", base_shape), ("tool", tool_shape)):
-            try:
-                is_valid = bool(shape.isValid())
-            except Exception as exc:
-                return _fail(f"could not validate {label} shape: {exc}")
-            if not is_valid:
-                return _fail(f"{label} object shape is not valid")
-            shape_type = getattr(shape, "ShapeType", "")
-            if shape_type != "Solid":
-                return _fail(f"{label} object is not a Solid (type: {shape_type})")
-            try:
-                volume = float(shape.Volume)
-            except Exception:
-                volume = 0.0
-            if volume <= 0:
-                return _fail(f"{label} object has an empty (zero-volume) shape")
+            resolved, error_code, resolve_error = _resolve_single_solid(shape, label)
+            if resolved is None:
+                return _fail(resolve_error, error_code)
+            if label == "base":
+                base_shape = resolved
+            else:
+                tool_shape = resolved
 
         try:
             result_shape = base_shape.cut(tool_shape)
@@ -2781,9 +2917,12 @@ def _op_boolean_fuse(params: dict[str, Any]) -> dict[str, Any]:
 
     meta_before = ws_mod.read_meta(wks.meta_path(normalized))
 
-    def _fail(message: str) -> dict[str, Any]:
+    def _fail(message: str, error_code: str | None = None) -> dict[str, Any]:
         ws_mod.release_lock(lock_path, pid)
-        return {"ok": False, "op": "boolean_fuse", "error": message}
+        error: dict[str, Any] = {"message": message}
+        if error_code is not None:
+            error["error_code"] = error_code
+        return {"ok": False, "op": "boolean_fuse", "error": error}
 
     try:
         import FreeCAD as _FC
@@ -2799,26 +2938,18 @@ def _op_boolean_fuse(params: dict[str, Any]) -> dict[str, Any]:
         base_shape = getattr(base_obj, "Shape", None)
         tool_shape = getattr(tool_obj, "Shape", None)
         if base_shape is None:
-            return _fail(f"base object '{base_object}' has no Part shape")
+            return _fail(f"base object '{base_object}' has no Part shape", _NULL_SHAPE)
         if tool_shape is None:
-            return _fail(f"tool object '{tool_object}' has no Part shape")
+            return _fail(f"tool object '{tool_object}' has no Part shape", _NULL_SHAPE)
 
         for label, shape in (("base", base_shape), ("tool", tool_shape)):
-            try:
-                is_valid = bool(shape.isValid())
-            except Exception as exc:
-                return _fail(f"could not validate {label} shape: {exc}")
-            if not is_valid:
-                return _fail(f"{label} object shape is not valid")
-            shape_type = getattr(shape, "ShapeType", "")
-            if shape_type != "Solid":
-                return _fail(f"{label} object is not a Solid (type: {shape_type})")
-            try:
-                volume = float(shape.Volume)
-            except Exception:
-                volume = 0.0
-            if volume <= 0:
-                return _fail(f"{label} object has an empty (zero-volume) shape")
+            resolved, error_code, resolve_error = _resolve_single_solid(shape, label)
+            if resolved is None:
+                return _fail(resolve_error, error_code)
+            if label == "base":
+                base_shape = resolved
+            else:
+                tool_shape = resolved
 
         try:
             result_shape = base_shape.fuse(tool_shape)
@@ -2941,9 +3072,12 @@ def _op_boolean_common(params: dict[str, Any]) -> dict[str, Any]:
 
     meta_before = ws_mod.read_meta(wks.meta_path(normalized))
 
-    def _fail(message: str) -> dict[str, Any]:
+    def _fail(message: str, error_code: str | None = None) -> dict[str, Any]:
         ws_mod.release_lock(lock_path, pid)
-        return {"ok": False, "op": "boolean_common", "error": message}
+        error: dict[str, Any] = {"message": message}
+        if error_code is not None:
+            error["error_code"] = error_code
+        return {"ok": False, "op": "boolean_common", "error": error}
 
     try:
         import FreeCAD as _FC
@@ -2959,26 +3093,18 @@ def _op_boolean_common(params: dict[str, Any]) -> dict[str, Any]:
         base_shape = getattr(base_obj, "Shape", None)
         tool_shape = getattr(tool_obj, "Shape", None)
         if base_shape is None:
-            return _fail(f"base object '{base_object}' has no Part shape")
+            return _fail(f"base object '{base_object}' has no Part shape", _NULL_SHAPE)
         if tool_shape is None:
-            return _fail(f"tool object '{tool_object}' has no Part shape")
+            return _fail(f"tool object '{tool_object}' has no Part shape", _NULL_SHAPE)
 
         for label, shape in (("base", base_shape), ("tool", tool_shape)):
-            try:
-                is_valid = bool(shape.isValid())
-            except Exception as exc:
-                return _fail(f"could not validate {label} shape: {exc}")
-            if not is_valid:
-                return _fail(f"{label} object shape is not valid")
-            shape_type = getattr(shape, "ShapeType", "")
-            if shape_type != "Solid":
-                return _fail(f"{label} object is not a Solid (type: {shape_type})")
-            try:
-                volume = float(shape.Volume)
-            except Exception:
-                volume = 0.0
-            if volume <= 0:
-                return _fail(f"{label} object has an empty (zero-volume) shape")
+            resolved, error_code, resolve_error = _resolve_single_solid(shape, label)
+            if resolved is None:
+                return _fail(resolve_error, error_code)
+            if label == "base":
+                base_shape = resolved
+            else:
+                tool_shape = resolved
 
         try:
             result_shape = base_shape.common(tool_shape)
