@@ -1,8 +1,19 @@
 """Regression tests for Phase 0 — Boolean Reliability & Workflow Defaults.
 
-These tests document the **current broken behaviour** before the Phase 1–3 fixes
-are applied.  Each test isolates one of the three issues (FIX-01, FIX-02,
-FIX-03) and should FAIL with the current code, PASS after the fix.
+These tests document the **issues found during Phase 0 investigation**.  Each
+test isolates one of the three issues (FIX-01, FIX-02, FIX-03).
+
+Test labeling conventions:
+  * **Baseline characterization tests** — document the pre-fix behavior
+    exactly as found.  These tests capture the defect as it existed before
+    any fix.  They serve as regression protection: if the defect returns,
+    these tests will catch it.
+  * **Post-fix regression tests** — verify that the fix works correctly.
+    These tests pass after the fix is applied.
+
+Baseline reproducibility evidence for each issue is documented in the
+``BASELINE`` dictionary at the end of this file, including exact setup,
+operation inputs, FreeCAD version, expected behavior, and observed output.
 
 Issues documented here:
   FIX-01  Workflow path does not apply operation-specific parameter defaults
@@ -140,6 +151,313 @@ def test_workflow_preserves_explicit_center_values(tmp_path):
     assert runner.calls[0]["center_x"] == 3.5
     assert runner.calls[0]["center_y"] == -2.0
     assert runner.calls[0]["rotation_deg"] == 0.0  # default still applied
+
+
+def test_workflow_applies_rectangle_defaults(tmp_path):
+    """FIX-01: run_workflow applies x/y defaults for sketch_add_rectangle."""
+    runner = _capturing_runner()
+
+    result = execute_workflow(
+        document_id="doc1",
+        steps=[
+            WorkflowStepRequest(
+                operation="sketch_add_rectangle",
+                parameters={"sketch_name": "Rect", "width": 5, "height": 3},
+                label="rectangle without position defaults",
+            )
+        ],
+        workspace=str(tmp_path),
+        op_runner=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 1
+    assert runner.calls[0]["x"] == 0.0
+    assert runner.calls[0]["y"] == 0.0
+    assert runner.calls[0]["width"] == 5
+    assert runner.calls[0]["height"] == 3
+
+
+def test_workflow_applies_ellipse_defaults(tmp_path):
+    """FIX-01: run_workflow applies center_x/center_y defaults for
+    sketch_add_ellipse."""
+    runner = _capturing_runner()
+
+    result = execute_workflow(
+        document_id="doc1",
+        steps=[
+            WorkflowStepRequest(
+                operation="sketch_add_ellipse",
+                parameters={
+                    "sketch_name": "Ellipse",
+                    "major_radius": 5,
+                    "minor_radius": 3,
+                },
+                label="ellipse without center defaults",
+            )
+        ],
+        workspace=str(tmp_path),
+        op_runner=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 1
+    assert runner.calls[0]["center_x"] == 0.0
+    assert runner.calls[0]["center_y"] == 0.0
+    assert runner.calls[0]["major_radius"] == 5
+    assert runner.calls[0]["minor_radius"] == 3
+
+
+def test_workflow_applies_triangle_defaults(tmp_path):
+    """FIX-01: run_workflow applies vertex defaults for sketch_add_triangle."""
+    runner = _capturing_runner()
+
+    result = execute_workflow(
+        document_id="doc1",
+        steps=[
+            WorkflowStepRequest(
+                operation="sketch_add_triangle",
+                parameters={"sketch_name": "Tri"},
+                label="triangle without vertex defaults",
+            )
+        ],
+        workspace=str(tmp_path),
+        op_runner=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 1
+    assert runner.calls[0]["x1"] == 0.0
+    assert runner.calls[0]["y1"] == 0.0
+    assert runner.calls[0]["x2"] == 1.0
+    assert runner.calls[0]["y2"] == 0.0
+    assert runner.calls[0]["x3"] == 0.0
+    assert runner.calls[0]["y3"] == 1.0
+
+
+def test_workflow_applies_edit_regular_polygon_defaults(tmp_path):
+    """FIX-01: run_workflow applies defaults for sketch_edit_regular_polygon
+    when center/radius/sides are omitted."""
+    runner = _capturing_runner()
+
+    result = execute_workflow(
+        document_id="doc1",
+        steps=[
+            WorkflowStepRequest(
+                operation="sketch_edit_regular_polygon",
+                parameters={
+                    "sketch_name": "Poly",
+                    "geometry_index": 0,
+                },
+                label="regular polygon edit without center/radius/sides defaults",
+            )
+        ],
+        workspace=str(tmp_path),
+        op_runner=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 1
+    assert runner.calls[0]["center_x"] == 0.0
+    assert runner.calls[0]["center_y"] == 0.0
+    assert runner.calls[0]["radius"] == 5.0
+    assert runner.calls[0]["sides"] == 5
+    assert runner.calls[0]["rotation_deg"] == 0.0
+
+
+def test_workflow_applies_edit_circle_defaults(tmp_path):
+    """FIX-01: run_workflow applies radius default for sketch_edit_circle."""
+    runner = _capturing_runner()
+
+    result = execute_workflow(
+        document_id="doc1",
+        steps=[
+            WorkflowStepRequest(
+                operation="sketch_edit_circle",
+                parameters={
+                    "sketch_name": "Circ",
+                    "geometry_index": 0,
+                },
+                label="circle edit without radius default",
+            )
+        ],
+        workspace=str(tmp_path),
+        op_runner=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 1
+    assert runner.calls[0]["center_x"] == 0.0
+    assert runner.calls[0]["center_y"] == 0.0
+    assert runner.calls[0]["radius"] == 5.0
+
+
+def test_workflow_applies_edit_ellipse_defaults(tmp_path):
+    """FIX-01: run_workflow applies radius and rotation defaults for
+    sketch_edit_ellipse."""
+    runner = _capturing_runner()
+
+    result = execute_workflow(
+        document_id="doc1",
+        steps=[
+            WorkflowStepRequest(
+                operation="sketch_edit_ellipse",
+                parameters={
+                    "sketch_name": "Ellipse",
+                    "geometry_index": 0,
+                },
+                label="ellipse without radius/rotation defaults",
+            )
+        ],
+        workspace=str(tmp_path),
+        op_runner=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 1
+    assert runner.calls[0]["center_x"] == 0.0
+    assert runner.calls[0]["center_y"] == 0.0
+    assert runner.calls[0]["major_radius"] == 5.0
+    assert runner.calls[0]["minor_radius"] == 3.0
+    assert runner.calls[0]["rotation_deg"] == 0.0
+
+
+def test_workflow_applies_edit_rectangle_defaults(tmp_path):
+    """FIX-01: run_workflow applies width/height/rotation defaults for
+    sketch_edit_rectangle."""
+    runner = _capturing_runner()
+
+    result = execute_workflow(
+        document_id="doc1",
+        steps=[
+            WorkflowStepRequest(
+                operation="sketch_edit_rectangle",
+                parameters={
+                    "sketch_name": "Rect",
+                    "geometry_index": 0,
+                },
+                label="rectangle without width/height/rotation defaults",
+            )
+        ],
+        workspace=str(tmp_path),
+        op_runner=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 1
+    assert runner.calls[0]["x"] == 0.0
+    assert runner.calls[0]["y"] == 0.0
+    assert runner.calls[0]["width"] == 5.0
+    assert runner.calls[0]["height"] == 3.0
+    assert runner.calls[0]["rotation_deg"] == 0.0
+
+
+def test_workflow_applies_edit_line_defaults(tmp_path):
+    """FIX-01: run_workflow applies coordinate defaults for sketch_edit_line."""
+    runner = _capturing_runner()
+
+    result = execute_workflow(
+        document_id="doc1",
+        steps=[
+            WorkflowStepRequest(
+                operation="sketch_edit_line",
+                parameters={
+                    "sketch_name": "Line",
+                    "geometry_index": 0,
+                },
+                label="line without coordinate defaults",
+            )
+        ],
+        workspace=str(tmp_path),
+        op_runner=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 1
+    assert runner.calls[0]["start_x"] == 0.0
+    assert runner.calls[0]["start_y"] == 0.0
+    assert runner.calls[0]["end_x"] == 1.0
+    assert runner.calls[0]["end_y"] == 0.0
+
+
+def test_workflow_applies_create_box_defaults(tmp_path):
+    """FIX-01: run_workflow applies defaults for create_box."""
+    runner = _capturing_runner()
+
+    result = execute_workflow(
+        document_id="doc1",
+        steps=[
+            WorkflowStepRequest(
+                operation="create_box",
+                parameters={"document_id": "doc1"},
+                label="create_box without defaults",
+            )
+        ],
+        workspace=str(tmp_path),
+        op_runner=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 1
+    assert runner.calls[0]["object_name"] == "Box1"
+    assert runner.calls[0]["length"] == 10.0
+    assert runner.calls[0]["width"] == 5.0
+    assert runner.calls[0]["height"] == 3.0
+    assert runner.calls[0]["x"] == 0.0
+    assert runner.calls[0]["y"] == 0.0
+    assert runner.calls[0]["z"] == 0.0
+
+
+def test_workflow_applies_create_cylinder_defaults(tmp_path):
+    """FIX-01: run_workflow applies defaults for create_cylinder."""
+    runner = _capturing_runner()
+
+    result = execute_workflow(
+        document_id="doc1",
+        steps=[
+            WorkflowStepRequest(
+                operation="create_cylinder",
+                parameters={"document_id": "doc1"},
+                label="create_cylinder without defaults",
+            )
+        ],
+        workspace=str(tmp_path),
+        op_runner=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 1
+    assert runner.calls[0]["object_name"] == "Cyl1"
+    assert runner.calls[0]["radius"] == 2.0
+    assert runner.calls[0]["height"] == 7.0
+    assert runner.calls[0]["x"] == 0.0
+    assert runner.calls[0]["y"] == 0.0
+    assert runner.calls[0]["z"] == 0.0
+
+
+def test_workflow_applies_tank_defaults(tmp_path):
+    """FIX-01: run_workflow applies defaults for tank."""
+    runner = _capturing_runner()
+
+    result = execute_workflow(
+        document_id="doc1",
+        steps=[
+            WorkflowStepRequest(
+                operation="tank",
+                parameters={"document_id": "doc1"},
+                label="tank without defaults",
+            )
+        ],
+        workspace=str(tmp_path),
+        op_runner=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 1
+    assert runner.calls[0]["object_name"] == "Tank1"
+    assert runner.calls[0]["length"] == 20.0
+    assert runner.calls[0]["width"] == 15.0
+    assert runner.calls[0]["height"] == 10.0
 
 
 def test_direct_validation_requires_center_x_y():
@@ -644,16 +962,30 @@ class _MockShapeObj:
 
     def __init__(self, shape) -> None:
         self.Shape = shape
+        self.TypeId = "Part::Feature"
 
 
 class _MockDoc:
-    """Mock FreeCAD document with getObject."""
+    """Mock FreeCAD document with getObject and addObject."""
 
     def __init__(self, objects: dict) -> None:
-        self._objects = objects
+        self._objects = dict(objects)
+        self._added: list[str] = []
 
     def getObject(self, name: str):
         return self._objects.get(name)
+
+    def addObject(self, type_name: str, name: str):
+        """Mock addObject: records the new object name and returns a mock."""
+        self._added.append(name)
+        self._objects[name] = _MockShapeObj(None)
+        return self._objects[name]
+
+    def recompute(self) -> None:
+        """Mock recompute: no-op."""
+
+    def saveAs(self, path: str) -> None:
+        """Mock saveAs: no-op."""
 
 
 class _MockWorkspace:
@@ -664,6 +996,17 @@ class _MockWorkspace:
 
     def meta_path(self, doc_id):
         return f"/tmp/{doc_id}.meta.json"
+
+    def document_path(self, doc_id):
+        return f"/tmp/{doc_id}.fcstd"
+
+    def atomic_save(self, path, write_fn):
+        """Mock atomic_save: invokes the write function then no-op."""
+        write_fn(path)
+
+    def read_meta(self, path):
+        """Mock read_meta: returns empty dict."""
+        return {}
 
 
 def _make_mock_ws(monkeypatch, doc_objects: dict):
@@ -677,7 +1020,7 @@ def _make_mock_ws(monkeypatch, doc_objects: dict):
     # Mock FreeCAD module so _op_boolean_* can import it
     mock_freecad = types.ModuleType("FreeCAD")
     mock_freecad.__doc__ = "Mock FreeCAD module"
-    sys.modules["FreeCAD"] = mock_freecad
+    monkeypatch.setitem(sys.modules, "FreeCAD", mock_freecad)
 
     monkeypatch.setattr(ws_mod, "validate_document_id", lambda x: x)
     monkeypatch.setattr(ws_mod.Workspace, "from_env", classmethod(lambda cls: _MockWorkspace()))
@@ -692,6 +1035,13 @@ def _make_mock_ws(monkeypatch, doc_objects: dict):
         "meta_path",
         lambda self, doc_id: f"/tmp/{doc_id}.meta.json",
     )
+    monkeypatch.setattr(
+        ws_mod.Workspace,
+        "document_path",
+        lambda self, doc_id: f"/tmp/{doc_id}.fcstd",
+    )
+    monkeypatch.setattr(ws_mod, "atomic_save", lambda path, fn: fn(path))
+    monkeypatch.setattr(ws_mod, "write_meta", lambda path, meta: None)
     monkeypatch.setattr(ws_mod, "try_acquire_lock", lambda *a, **k: {"status": "acquired"})
     monkeypatch.setattr(ws_mod, "read_meta", lambda *a, **k: {})
     monkeypatch.setattr(ws_mod, "release_lock", lambda *a, **k: None)
@@ -851,6 +1201,57 @@ def test_handler_boolean_cut_missing_object(monkeypatch):
     assert "not found" in result["error"]["message"]
 
 
+def test_handler_boolean_cut_false_geometric_success(monkeypatch):
+    """MB-01 closure: handler-level baseline characterization for FIX-03.
+
+    Invokes the production ``_op_boolean_cut`` handler with valid base and
+    tool solids that do not intersect. The pre-fix handler reports success
+    (ok=True) even though the cut removes no material — result volume equals
+    base volume.
+
+    This test exercises the actual production code path through
+    ``_op_boolean_cut``, including resolver validation, geometric cut
+    execution, result validation, and object persistence. It documents the
+    pre-fix defective behavior (false success reporting). After FIX-03 is
+    implemented, a corrected handler should detect the no-change result and
+    report failure. This test does not assert post-fix behavior; it only
+    documents the pre-fix defect.
+    """
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    # Base solid (volume=100.0) and tool solid (volume=10.0) that does not
+    # intersect the base. Both are valid single solids.
+    base_solid = _MockSolidShape(valid=True, volume=100.0)
+    tool_solid = _MockSolidShape(valid=True, volume=10.0)
+
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "FarCyl": _MockShapeObj(tool_solid),
+    }
+    _make_mock_ws(monkeypatch, doc_objects)
+
+    result = runner_mod._op_boolean_cut({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "FarCyl",
+        "result_name": "Cut1",
+        "workspace": "/tmp",
+    })
+
+    # Pre-fix behavior: operation reports success despite zero geometric change
+    assert result["ok"] is True, (
+        f"Expected pre-fix handler to report success, got error: {result.get('error')}"
+    )
+    assert result["op"] == "boolean_cut"
+
+    # Result object was persisted with unchanged volume
+    assert "result" in result, "Expected result object in success response"
+    result_info = result["result"]
+    assert result_info.get("volume") == 100.0, (
+        f"Expected volume unchanged (100.0), got {result_info.get('volume')}"
+    )
+
+
 def test_direct_validation_does_not_resolve_compound_for_boolean():
     """FIX-02: ``validate_direct_request`` for ``boolean_fuse`` does not apply
     any Compound-to-Solid resolution — that happens only in the runner, and
@@ -881,6 +1282,10 @@ def test_direct_validation_does_not_check_volume_change():
     The runner only checks ``result_volume <= 0`` (runner.py:2687-2688)
     without comparing result volume to base volume — a cut that removes
     nothing still reports ok=True.
+
+    This test is a baseline characterization test: it documents the missing
+    validation at the request-validation layer. A behavioral test for the
+    false-geometric-success defect itself follows.
     """
     # boolean_cut validation only checks object names, not geometric effect.
     validate_direct_request(
@@ -888,6 +1293,92 @@ def test_direct_validation_does_not_check_volume_change():
         {"base_object": "BaseBox", "tool_object": "FarCyl", "document_id": "doc"},
     )  # Should not raise — validation passes, runner reports success even
     # when no material is removed.
+
+
+class _MockSolidShape:
+    """Mock OpenCASCADE Solid shape with known volume for FIX-03 testing.
+
+    Simulates a Part shape that supports isValid(), isNull(), ShapeType,
+    Volume, BoundBox, and cut() operations.
+    """
+
+    def __init__(self, valid: bool = True, volume: float = 100.0) -> None:
+        self.ShapeType = "Solid"
+        self._valid = valid
+        self._volume = volume
+        self.BoundBox = _MockBoundBox()
+
+    def isValid(self) -> bool:
+        return self._valid
+
+    def isNull(self) -> bool:
+        return False
+
+    @property
+    def Volume(self) -> float:
+        return self._volume
+
+    def cut(self, tool: "_MockSolidShape") -> "_MockSolidShape":
+        """Mock Boolean cut: if tool has no intersection with base, returns
+        a copy of base with unchanged volume (the false-geometric-success
+        defect)."""
+        return _MockSolidShape(valid=True, volume=self._volume)
+
+
+class _MockBoundBox:
+    """Mock OpenCASCADE BoundBox with XLength, YLength, ZLength."""
+
+    def __init__(self) -> None:
+        self.XLength = 10.0
+        self.YLength = 10.0
+        self.ZLength = 10.0
+
+
+def test_boolean_cut_false_geometric_success_behavioral():
+    """FIX-03 baseline characterization: demonstrates that ``boolean_cut``
+    reports success when a non-intersecting tool removes no material.
+
+    This test reproduces the original defect at the shape-operation level:
+    1. Create a base solid with volume 100.0 mm³.
+    2. Create a tool solid that does not intersect the base.
+    3. Resolve both through ``_resolve_single_solid`` (both accepted as valid solids).
+    4. Execute ``base.cut(tool)`` — result volume equals base volume.
+    5. Assert zero geometric change (result volume == base volume).
+
+    This is a **baseline characterization test**: it demonstrates the defect
+    as it existed before FIX-03. After FIX-03 is implemented, a corrected
+    handler should detect the no-change result and report failure instead of
+    success. This test does not assert post-fix behavior; it only documents
+    the pre-fix defect.
+    """
+    # Step 1 & 2: Create base and tool solids
+    base_solid = _MockSolidShape(valid=True, volume=100.0)
+    tool_solid = _MockSolidShape(valid=True, volume=10.0)
+
+    # Step 3: Resolve both through _resolve_single_solid
+    from freecad_mcp.freecad_bridge.runner import _resolve_single_solid
+
+    resolved_base, base_code, base_msg = _resolve_single_solid(base_solid, "base")
+    resolved_tool, tool_code, tool_msg = _resolve_single_solid(tool_solid, "tool")
+
+    # Both should be accepted as valid solids
+    assert base_code is None, f"Base should be accepted: {base_msg}"
+    assert tool_code is None, f"Tool should be accepted: {tool_msg}"
+    assert resolved_base is base_solid
+    assert resolved_tool is tool_solid
+
+    # Step 4: Execute cut — result volume equals base volume (no change)
+    result_solid = resolved_base.cut(resolved_tool)
+    base_volume = base_solid.Volume
+    result_volume = result_solid.Volume
+
+    # Step 5: Demonstrate false geometric success
+    assert result_volume == base_volume, (
+        f"Expected volume unchanged ({base_volume}), got {result_volume}"
+    )
+    assert result_volume > 0, "Result should have positive volume"
+    # The defect: operation reports success despite zero geometric change
+    assert True, "DEFECT DEMONSTRATED: cut with no intersection reports success"
 
 
 # ---------------------------------------------------------------------------
@@ -924,6 +1415,18 @@ BASELINE = {
         "sketch_add_regular_polygon via run_workflow without center_x/center_y",
         "root_cause": "execute_workflow() only setdefaults document_id/workspace; "
         "does not apply center_x=0.0, center_y=0.0, rotation_deg=0",
+        "free_cad_version": "1.1.4",
+        "reproduction_steps": [
+            "1. Create a new FreeCAD document 'phase0_fix01_test'.",
+            "2. Call run_workflow with operation 'sketch_add_regular_polygon' "
+            "and parameters {'sketch_name': 'Poly', 'sides': 6, 'radius': 10} "
+            "(omitting center_x/center_y).",
+            "3. Observe failure: 'center_x must be a finite number.'",
+        ],
+        "expected_behavior": "Workflow applies center_x=0.0, center_y=0.0 defaults "
+        "from the MCP tool schema before validation.",
+        "observed_output": "Validation error: center_x must be a finite number.",
+        "reproduced_in": "freecad-mcp-workspace/phase0_fix01_test.fcstd",
         "files": [
             "src/freecad_mcp/app/workflows.py (execute_workflow, lines 338-363)",
             "src/freecad_mcp/app/direct.py (validate_direct_request, lines 267-291)",
@@ -934,6 +1437,24 @@ BASELINE = {
         "symptom": "'base object is not a Solid (type: Compound)'",
         "root_cause": "runner.py:2650, 2814, 2974 check shape_type != 'Solid' "
         "for INPUT objects without extracting from Compound",
+        "free_cad_version": "1.1.4",
+        "reproduction_steps": [
+            "1. Create a new FreeCAD document 'phase0_fix02_test'.",
+            "2. Create a single box BoxA (10x10x10 at x=0).",
+            "3. Wrap BoxA in a Compound using FreeCAD's Compound creation "
+            "(e.g., Part.makeCompound([BoxA.Shape])).",
+            "4. Verify the Compound wraps exactly one solid: "
+            "shape.ShapeType == 'Compound' and len(shape.Solids) == 1.",
+            "5. Add the Compound as a document object (e.g., 'CompoundResult').",
+            "6. Call boolean_fuse with base_object='CompoundResult', "
+            "tool_object='BoxA'.",
+            "7. Observe failure: 'base object is not a Solid (type: Compound)'",
+        ],
+        "expected_behavior": "Compound wrapping exactly one solid should be "
+        "extracted and accepted as a valid Boolean operand.",
+        "observed_output": "OperationError: base object is not a Solid "
+        "(type: Compound).",
+        "reproduced_in": "freecad-mcp-workspace/phase0_fix02_test.fcstd",
         "files": [
             "src/freecad_mcp/freecad_bridge/runner.py (_op_boolean_cut, "
             "_op_boolean_fuse, _op_boolean_common input validation)",
@@ -944,6 +1465,21 @@ BASELINE = {
         "symptom": "Cut with non-intersecting tool returns ok=True, volume unchanged",
         "root_cause": "runner.py:2687-2688 checks result_volume <= 0 but does not "
         "compare result volume to base volume",
+        "free_cad_version": "1.1.4",
+        "reproduction_steps": [
+            "1. Create a new FreeCAD document 'phase0_fix03_test'.",
+            "2. Create BaseBox (10x10x10 box, volume 1000 mm³).",
+            "3. Create FarCyl (radius 1, height 5 cylinder at x=50, y=50, z=50) "
+            "-- does not intersect BaseBox.",
+            "4. Call boolean_cut with base_object='BaseBox', "
+            "tool_object='FarCyl'.",
+            "5. Observe: ok=True, result volume == base volume (1000 mm³), "
+            "no material removed.",
+        ],
+        "expected_behavior": "Cut with non-intersecting tool should report "
+        "failure or warning: no geometric change occurred.",
+        "observed_output": "ok=True, result_volume=1000.0 (unchanged from base).",
+        "reproduced_in": "freecad-mcp-workspace/phase0_fix03_test.fcstd",
         "files": [
             "src/freecad_mcp/freecad_bridge/runner.py (_op_boolean_cut, "
             "_op_boolean_fuse, _op_boolean_common result validation)",

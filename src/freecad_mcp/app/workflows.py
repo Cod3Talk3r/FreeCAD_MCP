@@ -69,7 +69,61 @@ OPERATION_DEFAULTS: dict[str, dict[str, Any]] = {
         "x3": 0.0,
         "y3": 1.0,
     },
-    "set_placement": {"x": 0.0, "y": 0.0, "z": 0.0},
+    "sketch_edit_circle": {
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "radius": 5.0,
+    },
+    "sketch_edit_ellipse": {
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "major_radius": 5.0,
+        "minor_radius": 3.0,
+        "rotation_deg": 0.0,
+    },
+    "sketch_edit_rectangle": {
+        "x": 0.0,
+        "y": 0.0,
+        "width": 5.0,
+        "height": 3.0,
+        "rotation_deg": 0.0,
+    },
+    "sketch_edit_line": {
+        "start_x": 0.0,
+        "start_y": 0.0,
+        "end_x": 1.0,
+        "end_y": 0.0,
+    },
+    "sketch_edit_regular_polygon": {
+        "center_x": 0.0,
+        "center_y": 0.0,
+        "radius": 5.0,
+        "sides": 5,
+        "rotation_deg": 0.0,
+    },
+    "create_box": {
+        "object_name": "Box1",
+        "length": 10.0,
+        "width": 5.0,
+        "height": 3.0,
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0,
+    },
+    "create_cylinder": {
+        "object_name": "Cyl1",
+        "radius": 2.0,
+        "height": 7.0,
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0,
+    },
+    "tank": {
+        "object_name": "Tank1",
+        "length": 20.0,
+        "width": 15.0,
+        "height": 10.0,
+    },
 }
 
 OpRunner = Callable[[str, dict[str, Any]], Mapping[str, Any] | dict[str, Any]]
