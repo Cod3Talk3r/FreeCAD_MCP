@@ -36,7 +36,13 @@ from freecad_mcp.app.contracts import BuildRequest
 from freecad_mcp.app.direct import DirectBackend, validate_direct_request
 from freecad_mcp.app.workflows import execute_workflow
 from freecad_mcp.app.workflow_contracts import WorkflowStepRequest
-from freecad_mcp.freecad_bridge.runner import _resolve_single_solid, handle_request
+from freecad_mcp.freecad_bridge.runner import (
+    _capture_geometry_info,
+    _evaluate_boolean_postcondition,
+    _resolve_single_solid,
+    _validate_boolean_postcondition,
+    handle_request,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -487,16 +493,69 @@ def test_direct_validation_accepts_center_x_y_explicit():
 class _MockSolid:
     """Mock OpenCASCADE Solid shape."""
 
-    def __init__(self, valid: bool = True, volume: float = 100.0) -> None:
+    def __init__(
+        self,
+        valid: bool = True,
+        volume: float = 100.0,
+        cut_result: Any = None,
+        fuse_result: Any = None,
+        common_result: Any = None,
+        disjoint: bool = False,
+    ) -> None:
         self.ShapeType = "Solid"
         self._valid = valid
         self.Volume = volume
+        self.BoundBox = _MockBoundBox()
+        self.Solids = [self]
+        self.Faces = []
+        self.Edges = []
+        self._cut_result = cut_result
+        self._fuse_result = fuse_result
+        self._common_result = common_result
+        self._disjoint = disjoint
 
     def isValid(self) -> bool:
         return self._valid
 
     def isNull(self) -> bool:
         return False
+
+    def cut(self, tool: "_MockSolid") -> Any:
+        """Mock Boolean cut: returns the configured result or unchanged base."""
+        if self._cut_result is not None:
+            return self._cut_result
+        return _MockSolid(valid=True, volume=self.Volume)
+
+    def fuse(self, tool: "_MockSolid") -> Any:
+        """Mock Boolean fuse: returns a two-solid Compound for disjoint inputs."""
+        if self._fuse_result is not None:
+            return self._fuse_result
+        if self._disjoint or getattr(tool, "_disjoint", False):
+            return _MockCompound([self, tool])
+        # Mock assumes 50% volumetric overlap for overlapping solids so the
+        # union volume is plausible rather than the naive sum of the parts.
+        return _MockSolid(valid=True, volume=self.Volume + tool.Volume * 0.5)
+
+    def common(self, tool: "_MockSolid") -> Any:
+        """Mock Boolean common: returns the configured result or empty."""
+        if self._common_result is not None:
+            return self._common_result
+        return _MockSolid(valid=True, volume=0.0)
+
+
+class _MockBoundBox:
+    """Mock OpenCASCADE BoundBox with XLength, YLength, ZLength."""
+
+    def __init__(self) -> None:
+        self.XLength = 10.0
+        self.YLength = 10.0
+        self.ZLength = 10.0
+        self.XMin = 0.0
+        self.YMin = 0.0
+        self.ZMin = 0.0
+        self.XMax = 10.0
+        self.YMax = 10.0
+        self.ZMax = 10.0
 
 
 class _MockCompound:
@@ -515,6 +574,11 @@ class _MockCompound:
         self.ShapeType = "Compound"
         self._children = child_shapes if child_shapes is not None else []
         self._valid = valid
+        self.Solids = [
+            child for child in self._children if getattr(child, "ShapeType", "") == "Solid"
+        ]
+        self.Volume = sum(getattr(child, "Volume", 0.0) for child in self.Solids)
+        self.BoundBox = _MockBoundBox()
 
     def isValid(self) -> bool:
         return self._valid
@@ -971,6 +1035,8 @@ class _MockDoc:
     def __init__(self, objects: dict) -> None:
         self._objects = dict(objects)
         self._added: list[str] = []
+        self.recompute_count = 0
+        self.save_count = 0
 
     def getObject(self, name: str):
         return self._objects.get(name)
@@ -982,10 +1048,12 @@ class _MockDoc:
         return self._objects[name]
 
     def recompute(self) -> None:
-        """Mock recompute: no-op."""
+        """Mock recompute: counts calls."""
+        self.recompute_count += 1
 
     def saveAs(self, path: str) -> None:
-        """Mock saveAs: no-op."""
+        """Mock saveAs: counts calls."""
+        self.save_count += 1
 
 
 class _MockWorkspace:
@@ -1040,16 +1108,36 @@ def _make_mock_ws(monkeypatch, doc_objects: dict):
         "document_path",
         lambda self, doc_id: f"/tmp/{doc_id}.fcstd",
     )
-    monkeypatch.setattr(ws_mod, "atomic_save", lambda path, fn: fn(path))
-    monkeypatch.setattr(ws_mod, "write_meta", lambda path, meta: None)
+    stats = {"save": 0, "meta": 0, "release": 0, "doc": None}
+
+    monkeypatch.setattr(
+        ws_mod,
+        "atomic_save",
+        lambda path, fn: (
+            stats.__setitem__("save", stats["save"] + 1),
+            fn(path),
+        )[1],
+    )
+    monkeypatch.setattr(
+        ws_mod,
+        "write_meta",
+        lambda path, meta: stats.__setitem__("meta", stats["meta"] + 1),
+    )
     monkeypatch.setattr(ws_mod, "try_acquire_lock", lambda *a, **k: {"status": "acquired"})
     monkeypatch.setattr(ws_mod, "read_meta", lambda *a, **k: {})
-    monkeypatch.setattr(ws_mod, "release_lock", lambda *a, **k: None)
     monkeypatch.setattr(
-        runner_mod,
-        "_open_existing_document",
-        lambda *a, **k: _MockDoc(doc_objects),
+        ws_mod,
+        "release_lock",
+        lambda *a, **k: stats.__setitem__("release", stats["release"] + 1),
     )
+
+    def _open_existing_document(*args, **kwargs):
+        doc = _MockDoc(doc_objects)
+        stats["doc"] = doc
+        return doc
+
+    monkeypatch.setattr(runner_mod, "_open_existing_document", _open_existing_document)
+    return stats
 
 
 def test_handler_boolean_cut_propagates_null_shape(monkeypatch):
@@ -1236,20 +1324,50 @@ def test_handler_boolean_cut_false_geometric_success(monkeypatch):
         "tool_object": "FarCyl",
         "result_name": "Cut1",
         "workspace": "/tmp",
+        "validation_mode": "strict",
     })
 
-    # Pre-fix behavior: operation reports success despite zero geometric change
-    assert result["ok"] is True, (
-        f"Expected pre-fix handler to report success, got error: {result.get('error')}"
+    # Pre-fix behavior: operation reports success despite zero geometric change.
+    # Strict mode must reject; default mode preserves the old success and warns.
+    assert result["ok"] is False, (
+        f"Expected strict handler to report BOOLEAN_NO_EFFECT, got: {result.get('error')}"
     )
     assert result["op"] == "boolean_cut"
+    assert result["error"]["error_code"] == "BOOLEAN_NO_EFFECT"
+    assert "no material" in result["error"]["message"]
 
-    # Result object was persisted with unchanged volume
-    assert "result" in result, "Expected result object in success response"
-    result_info = result["result"]
-    assert result_info.get("volume") == 100.0, (
-        f"Expected volume unchanged (100.0), got {result_info.get('volume')}"
-    )
+    # Result was NOT persisted (failed postcondition validation)
+    assert "result" not in result, "Expected no result object on postcondition failure"
+
+
+def test_handler_boolean_cut_non_intersecting_default_warns(monkeypatch):
+    """FIX-03/MODE: default cut with a non-intersecting tool still succeeds but reports the anomaly.
+
+    The default mode preserves the pre-FIX-03 operation-level result while
+    exposing the geometric outcome through metadata; strict mode rejects.
+    """
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    base_solid = _MockSolid(valid=True, volume=100.0)
+    tool_solid = _MockSolid(valid=True, volume=10.0)
+
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "FarCyl": _MockShapeObj(tool_solid),
+    }
+    _make_mock_ws(monkeypatch, doc_objects)
+
+    result = runner_mod._op_boolean_cut({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "FarCyl",
+        "result_name": "Cut1",
+        "workspace": "/tmp",
+    })
+
+    assert result["ok"] is True
+    warnings = result["result"].get("warnings", [])
+    assert any("no effective volume change" in warning for warning in warnings)
 
 
 def test_direct_validation_does_not_resolve_compound_for_boolean():
@@ -1307,6 +1425,7 @@ class _MockSolidShape:
         self._valid = valid
         self._volume = volume
         self.BoundBox = _MockBoundBox()
+        self.Solids = [self]
 
     def isValid(self) -> bool:
         return self._valid
@@ -1332,6 +1451,12 @@ class _MockBoundBox:
         self.XLength = 10.0
         self.YLength = 10.0
         self.ZLength = 10.0
+        self.XMin = 0.0
+        self.YMin = 0.0
+        self.ZMin = 0.0
+        self.XMax = 10.0
+        self.YMax = 10.0
+        self.ZMax = 10.0
 
 
 def test_boolean_cut_false_geometric_success_behavioral():
@@ -1486,3 +1611,777 @@ BASELINE = {
         ],
     },
 }
+
+# ---------------------------------------------------------------------------
+# FIX-03 — Geometric postcondition validation (prevent false geometric success)
+# ---------------------------------------------------------------------------
+
+
+class _MockGeometryInfo:
+    """Mock geometry info dict for testing _validate_boolean_postcondition."""
+
+    def __init__(self, volume: float, valid: bool = True, solid_count: int = 1,
+                 face_count: int = 6, edge_count: int = 12,
+                 shape_type: str = "Solid", is_null: bool = False) -> None:
+        self.data = {
+            "shape_type": shape_type,
+            "is_valid": valid,
+            "is_null": is_null,
+            "volume": volume,
+            "solid_count": solid_count,
+            "face_count": face_count,
+            "edge_count": edge_count,
+            "bounding_box": {
+                "xmin": 0.0, "ymin": 0.0, "zmin": 0.0,
+                "xmax": 10.0, "ymax": 10.0, "zmax": 10.0,
+            },
+        }
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.data.get(key, default)
+
+
+# ---------------------------------------------------------------------------
+# _capture_geometry_info tests
+# ---------------------------------------------------------------------------
+
+
+def test_capture_geometry_info_bare_solid():
+    """_capture_geometry_info returns correct metadata for a bare Solid."""
+    solid = _MockSolid(valid=True, volume=100.0)
+    info = _capture_geometry_info(solid, "base")
+    assert info["shape_type"] == "Solid"
+    assert info["is_valid"] is True
+    assert info["is_null"] is False
+    assert info["volume"] == 100.0
+
+
+def test_capture_geometry_info_null_shape():
+    """_capture_geometry_info returns null info for None shape."""
+    info = _capture_geometry_info(None, "base")
+    assert info["shape_type"] is None
+    assert info["is_valid"] is False
+    assert info["is_null"] is True
+
+
+# ---------------------------------------------------------------------------
+# _validate_boolean_postcondition tests
+# ---------------------------------------------------------------------------
+
+
+def test_validate_boolean_cut_reduces_volume():
+    """boolean_cut that reduces volume passes postcondition validation."""
+    base = _MockGeometryInfo(volume=100.0)
+    tool = _MockGeometryInfo(volume=10.0)
+    result = _MockGeometryInfo(volume=80.0)
+    ok, code, msg = _validate_boolean_postcondition("boolean_cut", base.data, tool.data, result.data)
+    assert ok is True
+    assert code is None
+    assert msg is None
+
+
+def test_validate_boolean_cut_no_effect_strict_rejects():
+    """boolean_cut with unchanged volume fails with BOOLEAN_NO_EFFECT in strict mode."""
+    base = _MockGeometryInfo(volume=100.0)
+    tool = _MockGeometryInfo(volume=10.0)
+    result = _MockGeometryInfo(volume=100.0)
+    ok, code, msg = _validate_boolean_postcondition(
+        "boolean_cut", base.data, tool.data, result.data, validation_mode="strict"
+    )
+    assert ok is False
+    assert code == "BOOLEAN_NO_EFFECT"
+    assert msg is not None
+    assert "no material" in msg
+
+
+def test_validate_boolean_cut_no_effect_default_warns():
+    """Default cut with unchanged volume succeeds but reports a geometry warning."""
+    base = _MockGeometryInfo(volume=100.0)
+    tool = _MockGeometryInfo(volume=10.0)
+    result = _MockGeometryInfo(volume=100.0)
+    ok, code, msg, warnings = _evaluate_boolean_postcondition(
+        "boolean_cut", base.data, tool.data, result.data, validation_mode="default"
+    )
+    assert ok is True
+    assert code is None
+    assert msg is None
+    assert any("no effective volume change" in warning for warning in warnings)
+
+
+def test_validate_boolean_cut_increases_volume():
+    """boolean_cut that increases volume fails with BOOLEAN_UNEXPECTED_VOLUME."""
+    base = _MockGeometryInfo(volume=100.0)
+    tool = _MockGeometryInfo(volume=10.0)
+    result = _MockGeometryInfo(volume=110.0)
+    ok, code, msg = _validate_boolean_postcondition("boolean_cut", base.data, tool.data, result.data)
+    assert ok is False
+    assert code == "BOOLEAN_UNEXPECTED_VOLUME"
+    assert msg is not None
+
+
+def test_validate_boolean_fuse_increases_volume():
+    """boolean_fuse that increases volume passes postcondition validation."""
+    base = _MockGeometryInfo(volume=100.0)
+    tool = _MockGeometryInfo(volume=50.0)
+    result = _MockGeometryInfo(volume=150.0)
+    ok, code, msg = _validate_boolean_postcondition("boolean_fuse", base.data, tool.data, result.data)
+    assert ok is True
+    assert code is None
+    assert msg is None
+
+
+def test_validate_boolean_fuse_reduces_volume():
+    """boolean_fuse that reduces volume fails with BOOLEAN_UNEXPECTED_VOLUME."""
+    base = _MockGeometryInfo(volume=100.0)
+    tool = _MockGeometryInfo(volume=50.0)
+    result = _MockGeometryInfo(volume=80.0)
+    ok, code, msg = _validate_boolean_postcondition("boolean_fuse", base.data, tool.data, result.data)
+    assert ok is False
+    assert code == "BOOLEAN_UNEXPECTED_VOLUME"
+    assert msg is not None
+
+
+def test_validate_boolean_common_reduces_volume():
+    """boolean_common that reduces volume passes postcondition validation."""
+    base = _MockGeometryInfo(volume=100.0)
+    tool = _MockGeometryInfo(volume=80.0)
+    result = _MockGeometryInfo(volume=30.0)
+    ok, code, msg = _validate_boolean_postcondition("boolean_common", base.data, tool.data, result.data)
+    assert ok is True
+    assert code is None
+    assert msg is None
+
+
+def test_validate_boolean_common_increases_volume():
+    """boolean_common that increases volume fails with BOOLEAN_UNEXPECTED_VOLUME."""
+    base = _MockGeometryInfo(volume=100.0)
+    tool = _MockGeometryInfo(volume=80.0)
+    result = _MockGeometryInfo(volume=90.0)
+    ok, code, msg = _validate_boolean_postcondition("boolean_common", base.data, tool.data, result.data)
+    assert ok is False
+    assert code == "BOOLEAN_UNEXPECTED_VOLUME"
+    assert msg is not None
+
+
+def test_validate_boolean_invalid_result():
+    """boolean_cut with invalid result fails with BOOLEAN_INVALID_RESULT."""
+    base = _MockGeometryInfo(volume=100.0)
+    tool = _MockGeometryInfo(volume=10.0)
+    result = _MockGeometryInfo(volume=80.0, valid=False)
+    ok, code, msg = _validate_boolean_postcondition("boolean_cut", base.data, tool.data, result.data)
+    assert ok is False
+    assert code == "BOOLEAN_INVALID_RESULT"
+    assert msg is not None
+
+
+def test_validate_boolean_empty_result():
+    """boolean_cut with zero solids fails with BOOLEAN_EMPTY_RESULT."""
+    base = _MockGeometryInfo(volume=100.0)
+    tool = _MockGeometryInfo(volume=10.0)
+    result = _MockGeometryInfo(volume=0.0, valid=True, solid_count=0)
+    ok, code, msg = _validate_boolean_postcondition("boolean_cut", base.data, tool.data, result.data)
+    assert ok is False
+    assert code == "BOOLEAN_EMPTY_RESULT"
+    assert msg is not None
+
+
+# ---------------------------------------------------------------------------
+# Handler-level regression tests for FIX-03
+# ---------------------------------------------------------------------------
+
+
+def test_handler_boolean_cut_non_intersecting_tool_rejected(monkeypatch):
+    """FIX-03: boolean_cut with non-intersecting tool reports BOOLEAN_NO_EFFECT.
+
+    Invokes the production _op_boolean_cut handler with valid base and tool
+    solids that do not intersect. The pre-FIX-03 handler reported ok=True
+    despite no material removal. The fixed handler rejects with BOOLEAN_NO_EFFECT.
+    """
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    base_solid = _MockSolid(valid=True, volume=100.0)
+    tool_solid = _MockSolid(valid=True, volume=10.0)
+
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "FarCyl": _MockShapeObj(tool_solid),
+    }
+    _make_mock_ws(monkeypatch, doc_objects)
+
+    result = runner_mod._op_boolean_cut({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "FarCyl",
+        "result_name": "Cut1",
+        "workspace": "/tmp",
+        "validation_mode": "strict",
+    })
+
+    assert result["ok"] is False
+    assert result["op"] == "boolean_cut"
+    assert result["error"]["error_code"] == "BOOLEAN_NO_EFFECT"
+    assert result["error"]["message"]
+    assert "no material" in result["error"]["message"]
+
+
+def test_handler_boolean_fuse_non_intersecting_tool_succeeds(monkeypatch):
+    """FIX-03: boolean_fuse with non-intersecting tool succeeds (volume increases).
+
+    Fuse of two disjoint solids should increase volume and pass postcondition.
+    """
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    base_solid = _MockSolid(valid=True, volume=100.0)
+    tool_solid = _MockSolid(valid=True, volume=50.0, disjoint=True)
+
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "ToolBox": _MockShapeObj(tool_solid),
+    }
+    stats = _make_mock_ws(monkeypatch, doc_objects)
+
+    result = runner_mod._op_boolean_fuse({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "ToolBox",
+        "result_name": "Fuse1",
+        "workspace": "/tmp",
+    })
+
+    # Disjoint solids produce a two-solid Compound in real OCC.  Default mode
+    # preserves the operation-level success and reports the topology warning.
+    assert result["ok"] is True
+    assert result["op"] == "boolean_fuse"
+    assert result["result"]["geometry"]["solid_count"] == 2
+    warnings = result["result"].get("warnings", [])
+    assert sum("produced 2 solids" in warning for warning in warnings) == 1
+
+
+def test_handler_boolean_fuse_overlapping_tool_single_solid(monkeypatch):
+    """FIX-03: overlapping fuse of two solids produces one solid and succeeds cleanly."""
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    base_solid = _MockSolid(valid=True, volume=100.0)
+    tool_solid = _MockSolid(valid=True, volume=50.0)
+
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "ToolBox": _MockShapeObj(tool_solid),
+    }
+    _make_mock_ws(monkeypatch, doc_objects)
+
+    result = runner_mod._op_boolean_fuse({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "ToolBox",
+        "result_name": "Fuse1",
+        "workspace": "/tmp",
+    })
+
+    assert result["ok"] is True
+    # 100 + 50 with a 50% volumetric overlap gives a plausible union of 125,
+    # not the naive sum of 150 (mB-03.3).
+    assert result["result"]["volume"] == pytest.approx(125.0)
+    assert result["result"]["volume_delta_abs"] == pytest.approx(25.0)
+    assert result["result"]["geometry"]["solid_count"] == 1
+    assert result["result"].get("warnings", []) == []
+
+
+def test_handler_boolean_fuse_mixed_topology_one_solid_plus_face_rejected(monkeypatch):
+    """MB-03.8: a one-solid Compound with independent faces is mixed topology.
+
+    The mixed check must run before the single-solid unwrap so the result is
+    rejected instead of silently unwrapping the solid and dropping the faces.
+    """
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    base_solid = _MockSolid(
+        valid=True,
+        volume=100.0,
+        fuse_result=_MockCompound([_MockSolid(valid=True, volume=100.0), _MockFace()]),
+    )
+    tool_solid = _MockSolid(valid=True, volume=50.0)
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "ToolBox": _MockShapeObj(tool_solid),
+    }
+    stats = _make_mock_ws(monkeypatch, doc_objects)
+
+    result = runner_mod._op_boolean_fuse({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "ToolBox",
+        "result_name": "Fuse1",
+        "workspace": "/tmp",
+    })
+
+    assert result["ok"] is False
+    assert result["error"]["error_code"] == "MIXED_TOPOLOGY"
+    assert stats["save"] == 0
+    assert stats["meta"] == 0
+
+
+def test_handler_boolean_fuse_shell_result_rejected(monkeypatch):
+    """mB-03.2: non-Solid/non-Compound results are rejected fail-closed."""
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    base_solid = _MockSolid(valid=True, volume=100.0, fuse_result=_MockShell())
+    tool_solid = _MockSolid(valid=True, volume=50.0)
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "ToolBox": _MockShapeObj(tool_solid),
+    }
+    _make_mock_ws(monkeypatch, doc_objects)
+
+    result = runner_mod._op_boolean_fuse({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "ToolBox",
+        "result_name": "Fuse1",
+        "workspace": "/tmp",
+    })
+
+    assert result["ok"] is False
+    assert result["error"]["error_code"] == "UNSUPPORTED_SHAPE_TYPE"
+    assert "Shell" in result["error"]["message"]
+
+
+def test_handler_boolean_fuse_null_inspection_failure_rejected(monkeypatch):
+    """mB-03.2: an isNull() inspection failure fails closed instead of being swallowed."""
+
+    class _ExplodingNull:
+        ShapeType = "Solid"
+        Volume = 100.0
+        Solids = []
+
+        def isNull(self):
+            raise RuntimeError("inspection exploded")
+
+        def isValid(self):
+            return True
+
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    base_solid = _MockSolid(valid=True, volume=100.0, fuse_result=_ExplodingNull())
+    tool_solid = _MockSolid(valid=True, volume=50.0)
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "ToolBox": _MockShapeObj(tool_solid),
+    }
+    _make_mock_ws(monkeypatch, doc_objects)
+
+    result = runner_mod._op_boolean_fuse({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "ToolBox",
+        "result_name": "Fuse1",
+        "workspace": "/tmp",
+    })
+
+    assert result["ok"] is False
+    assert result["error"]["error_code"] == "GEOMETRIC_POSTCONDITION_FAILED"
+    assert "inspection exploded" in result["error"]["message"]
+
+
+def test_handler_boolean_cut_save_failure_restores_metadata(monkeypatch):
+    """MB-03.7: a failed atomic save restores metadata before it was advanced."""
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+    import freecad_mcp.freecad_bridge.workspace as ws_mod
+
+    base_solid = _MockSolid(valid=True, volume=100.0, cut_result=_MockSolid(valid=True, volume=80.0))
+    tool_solid = _MockSolid(valid=True, volume=10.0)
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "FarCyl": _MockShapeObj(tool_solid),
+    }
+    stats = _make_mock_ws(monkeypatch, doc_objects)
+
+    def _failing_save(path, fn):
+        stats["save"] += 1
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(ws_mod, "atomic_save", _failing_save)
+
+    result = runner_mod._op_boolean_cut({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "FarCyl",
+        "result_name": "Cut1",
+        "workspace": "/tmp",
+    })
+
+    assert result["ok"] is False
+    assert "metadata restored" in result["error"]["message"]
+    assert stats["meta"] == 2  # new metadata written, then restored
+    assert stats["save"] == 1
+    assert stats["release"] == 1
+    assert stats["doc"].save_count == 0
+
+
+def test_handler_boolean_cut_metadata_restore_failure_reports_flag(monkeypatch):
+    """MB-03.7: an unrecoverable metadata restore carries meta_restore_failed."""
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+    import freecad_mcp.freecad_bridge.workspace as ws_mod
+
+    base_solid = _MockSolid(valid=True, volume=100.0, cut_result=_MockSolid(valid=True, volume=80.0))
+    tool_solid = _MockSolid(valid=True, volume=10.0)
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "FarCyl": _MockShapeObj(tool_solid),
+    }
+    stats = _make_mock_ws(monkeypatch, doc_objects)
+
+    writes = {"count": 0}
+
+    def _write_then_fail(path, meta):
+        writes["count"] += 1
+        if writes["count"] > 1:
+            raise RuntimeError("metadata restore failed")
+        stats["meta"] += 1
+
+    monkeypatch.setattr(ws_mod, "write_meta", _write_then_fail)
+
+    def _failing_save(path, fn):
+        stats["save"] += 1
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(ws_mod, "atomic_save", _failing_save)
+
+    result = runner_mod._op_boolean_cut({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "FarCyl",
+        "result_name": "Cut1",
+        "workspace": "/tmp",
+    })
+
+    assert result["ok"] is False
+    assert result["error"].get("meta_restore_failed") is True
+    assert stats["release"] == 1
+
+
+def test_handler_boolean_cut_metadata_read_failure_releases_lock(monkeypatch):
+    """MB-03.6: an initial metadata read failure releases the lock."""
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+    import freecad_mcp.freecad_bridge.workspace as ws_mod
+
+    base_solid = _MockSolid(valid=True, volume=100.0, cut_result=_MockSolid(valid=True, volume=80.0))
+    tool_solid = _MockSolid(valid=True, volume=10.0)
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "FarCyl": _MockShapeObj(tool_solid),
+    }
+    stats = _make_mock_ws(monkeypatch, doc_objects)
+
+    def _raising_read(path):
+        raise RuntimeError("metadata unreadable")
+
+    monkeypatch.setattr(ws_mod, "read_meta", _raising_read)
+
+    result = runner_mod._op_boolean_cut({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "FarCyl",
+        "result_name": "Cut1",
+        "workspace": "/tmp",
+    })
+
+    assert result["ok"] is False
+    assert "metadata" in result["error"]["message"]
+    assert stats["release"] == 1
+    assert stats["save"] == 0
+    assert stats["meta"] == 0
+
+
+def test_handler_boolean_common_no_overlap_rejected(monkeypatch):
+    """FIX-03: boolean_common with non-overlapping tools reports empty result.
+
+    Common of two disjoint solids produces zero volume, which fails
+    postcondition validation with BOOLEAN_EMPTY_RESULT.
+    """
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    base_solid = _MockSolid(valid=True, volume=100.0)
+    tool_solid = _MockSolid(valid=True, volume=50.0)
+
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "ToolBox": _MockShapeObj(tool_solid),
+    }
+    _make_mock_ws(monkeypatch, doc_objects)
+
+    result = runner_mod._op_boolean_common({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "ToolBox",
+        "result_name": "Common1",
+        "workspace": "/tmp",
+    })
+
+    assert result["ok"] is False
+    assert result["op"] == "boolean_common"
+    # Zero-volume result fails postcondition validation with BOOLEAN_EMPTY_RESULT
+    assert "empty result" in result["error"]["message"].lower()
+    assert result["error"]["error_code"] == "BOOLEAN_EMPTY_RESULT"
+
+
+def test_handler_boolean_cut_success_payload_matches_tool_contract(monkeypatch):
+    """FIX-03/MB-03.2: successful cut returns the fields the tool adapters read."""
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    base_solid = _MockSolid(
+        valid=True,
+        volume=100.0,
+        cut_result=_MockSolid(valid=True, volume=80.0),
+    )
+    tool_solid = _MockSolid(valid=True, volume=10.0)
+
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "FarCyl": _MockShapeObj(tool_solid),
+    }
+    stats = _make_mock_ws(monkeypatch, doc_objects)
+
+    result = runner_mod._op_boolean_cut({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "FarCyl",
+        "result_name": "Cut1",
+        "workspace": "/tmp",
+    })
+
+    assert result["ok"] is True
+    res = result["result"]
+    assert res["object_name"] == "Cut1"
+    assert res["document_id"] == "test_doc"
+    assert res["base_object"] == "BaseBox"
+    assert res["tool_object"] == "FarCyl"
+    assert res["type"] == "Part::Feature"
+    assert res["shape_type"] == "Solid"
+    assert res["volume"] == pytest.approx(80.0)
+    assert res["length"] == pytest.approx(10.0)
+    assert res["width"] == pytest.approx(10.0)
+    assert res["height"] == pytest.approx(10.0)
+    assert res["geometry"]["volume"] == pytest.approx(80.0)
+    assert "warnings" not in res
+    assert stats["doc"]._added == ["Cut1"]
+    assert stats["doc"].recompute_count == 1
+    assert stats["save"] == 1
+    assert stats["meta"] == 1
+    assert stats["release"] == 1
+
+
+def test_handler_boolean_cut_strict_no_effect_does_not_mutate_document(monkeypatch):
+    """MB-F.2: a rejected Boolean must not add, recompute, save, or write metadata."""
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    base_solid = _MockSolid(valid=True, volume=100.0)
+    tool_solid = _MockSolid(valid=True, volume=10.0)
+
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "FarCyl": _MockShapeObj(tool_solid),
+    }
+    stats = _make_mock_ws(monkeypatch, doc_objects)
+
+    result = runner_mod._op_boolean_cut({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "FarCyl",
+        "result_name": "Cut1",
+        "workspace": "/tmp",
+        "validation_mode": "strict",
+    })
+
+    assert result["ok"] is False
+    assert result["error"]["error_code"] == "BOOLEAN_NO_EFFECT"
+    assert stats["doc"] is not None
+    assert stats["doc"]._added == []
+    assert stats["doc"].recompute_count == 0
+    assert stats["doc"].save_count == 0
+    assert stats["save"] == 0
+    assert stats["meta"] == 0
+    assert stats["release"] == 1
+
+
+def test_handler_boolean_fuse_contained_default_warns_strict_requires_change(monkeypatch):
+    """MB-03.1: contained fuse is a valid no-volume-change result, not a reduction."""
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    base_solid = _MockSolid(
+        valid=True,
+        volume=100.0,
+        fuse_result=_MockSolid(valid=True, volume=100.0),
+    )
+    tool_solid = _MockSolid(valid=True, volume=50.0)
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "ToolBox": _MockShapeObj(tool_solid),
+    }
+    _make_mock_ws(monkeypatch, doc_objects)
+
+    default = runner_mod._op_boolean_fuse({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "ToolBox",
+        "result_name": "Fuse1",
+        "workspace": "/tmp",
+    })
+    assert default["ok"] is True
+    assert any("no effective volume change" in warning for warning in default["result"].get("warnings", []))
+
+    strict = runner_mod._op_boolean_fuse({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "ToolBox",
+        "result_name": "Fuse2",
+        "workspace": "/tmp",
+        "validation_mode": "strict",
+        "require_geometry_change": True,
+    })
+    assert strict["ok"] is False
+    assert strict["error"]["error_code"] == "BOOLEAN_NO_EFFECT"
+
+
+def test_handler_boolean_cut_expected_volume_delta_mismatch(monkeypatch):
+    """MB-03.3: expected_volume_delta is enforced when supplied."""
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    base_solid = _MockSolid(
+        valid=True,
+        volume=100.0,
+        cut_result=_MockSolid(valid=True, volume=80.0),
+    )
+    tool_solid = _MockSolid(valid=True, volume=10.0)
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "FarCyl": _MockShapeObj(tool_solid),
+    }
+    _make_mock_ws(monkeypatch, doc_objects)
+
+    result = runner_mod._op_boolean_cut({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "FarCyl",
+        "result_name": "Cut1",
+        "workspace": "/tmp",
+        "expected_volume_delta": 20.0,
+    })
+
+    assert result["ok"] is False
+    assert result["error"]["error_code"] == "BOOLEAN_UNEXPECTED_VOLUME"
+
+
+def test_handler_boolean_cut_invalid_volume_tolerance(monkeypatch):
+    """MB-03.1/mB-03.1: negative or non-finite tolerances are rejected."""
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    base_solid = _MockSolid(valid=True, volume=100.0, cut_result=_MockSolid(valid=True, volume=80.0))
+    tool_solid = _MockSolid(valid=True, volume=10.0)
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "FarCyl": _MockShapeObj(tool_solid),
+    }
+    _make_mock_ws(monkeypatch, doc_objects)
+
+    result = runner_mod._op_boolean_cut({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "FarCyl",
+        "result_name": "Cut1",
+        "workspace": "/tmp",
+        "volume_tolerance": -1.0,
+    })
+
+    assert result["ok"] is False
+    assert result["error"]["error_code"] == "GEOMETRIC_POSTCONDITION_FAILED"
+
+
+def test_handler_boolean_cut_mixed_result_compound_rejected(monkeypatch):
+    """MB-03.4: a one-solid Compound with independent faces is not unwrapped silently."""
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    mixed = _MockCompound([
+        _MockSolid(valid=True, volume=80.0),
+        _MockFace(),
+    ])
+    base_solid = _MockSolid(valid=True, volume=100.0, cut_result=mixed)
+    tool_solid = _MockSolid(valid=True, volume=10.0)
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "FarCyl": _MockShapeObj(tool_solid),
+    }
+    _make_mock_ws(monkeypatch, doc_objects)
+
+    result = runner_mod._op_boolean_cut({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "FarCyl",
+        "result_name": "Cut1",
+        "workspace": "/tmp",
+    })
+
+    assert result["ok"] is False
+    assert result["error"]["error_code"] == "MIXED_TOPOLOGY"
+
+
+def test_handler_boolean_cut_multi_solid_default_warns_strict_rejects(monkeypatch):
+    """MB-03.1/MB-F.1: multi-solid results follow the mode policy."""
+    import freecad_mcp.freecad_bridge.runner as runner_mod
+
+    multi = _MockCompound([
+        _MockSolid(valid=True, volume=60.0),
+        _MockSolid(valid=True, volume=40.0),
+    ])
+    base_solid = _MockSolid(valid=True, volume=100.0, cut_result=multi)
+    tool_solid = _MockSolid(valid=True, volume=10.0)
+    doc_objects = {
+        "BaseBox": _MockShapeObj(base_solid),
+        "FarCyl": _MockShapeObj(tool_solid),
+    }
+    _make_mock_ws(monkeypatch, doc_objects)
+
+    default = runner_mod._op_boolean_cut({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "FarCyl",
+        "result_name": "Cut1",
+        "workspace": "/tmp",
+    })
+    assert default["ok"] is True
+    assert default["result"]["geometry"]["solid_count"] == 2
+    assert any("produced 2 solids" in warning for warning in default["result"].get("warnings", []))
+
+    strict = runner_mod._op_boolean_cut({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "FarCyl",
+        "result_name": "Cut2",
+        "workspace": "/tmp",
+        "validation_mode": "strict",
+    })
+    assert strict["ok"] is False
+    assert strict["error"]["error_code"] == "BOOLEAN_UNEXPECTED_SOLID_COUNT"
+
+    required = runner_mod._op_boolean_cut({
+        "document_id": "test_doc",
+        "base_object": "BaseBox",
+        "tool_object": "FarCyl",
+        "result_name": "Cut3",
+        "workspace": "/tmp",
+        "require_single_solid": True,
+    })
+    assert required["ok"] is False
+    assert required["error"]["error_code"] == "BOOLEAN_UNEXPECTED_SOLID_COUNT"
+
+
+def test_resolve_single_solid_rejects_invalid_nested_compound():
+    """mB-02.1: invalid nested Compound wrappers are rejected during traversal."""
+    nested = _MockCompound([_MockSolid(valid=True, volume=50.0)], valid=False)
+    wrapper = _MockCompound([nested])
+
+    resolved, error_code, error_msg = _resolve_single_solid(wrapper, "base")
+
+    assert resolved is None
+    assert error_code == "INVALID_SHAPE"
+    assert error_msg is not None

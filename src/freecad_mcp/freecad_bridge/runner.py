@@ -2584,6 +2584,273 @@ _MULTIPLE_SOLIDS = "MULTIPLE_SOLIDS"
 _MIXED_TOPOLOGY = "MIXED_TOPOLOGY"
 _UNSUPPORTED_SHAPE_TYPE = "UNSUPPORTED_SHAPE_TYPE"
 
+# Geometric postcondition validation error codes (Phase 3 / FIX-03).
+_BOOLEAN_NO_EFFECT = "BOOLEAN_NO_EFFECT"
+_BOOLEAN_INVALID_RESULT = "BOOLEAN_INVALID_RESULT"
+_BOOLEAN_UNEXPECTED_VOLUME = "BOOLEAN_UNEXPECTED_VOLUME"
+_BOOLEAN_UNEXPECTED_SOLID_COUNT = "BOOLEAN_UNEXPECTED_SOLID_COUNT"
+_BOOLEAN_EMPTY_RESULT = "BOOLEAN_EMPTY_RESULT"
+_GEOMETRIC_POSTCONDITION_FAILED = "GEOMETRIC_POSTCONDITION_FAILED"
+
+
+#: Relative tolerance for volume-change detection.  A change smaller than this
+#: fraction of the base volume is treated as numerically insignificant.
+_GEOMETRIC_VOLUME_TOLERANCE = 1e-9
+
+
+def _capture_geometry_info(shape: Any, label: str) -> dict[str, Any]:
+    """Capture geometric metadata for a shape before/after a Boolean operation.
+
+    Returns a dict with: shape_type, is_valid, is_null, volume, solid_count,
+    face_count, edge_count, bounding_box, volume_available, and
+    bounding_box_available.
+    """
+    if shape is None:
+        return {"shape_type": None, "is_valid": False, "is_null": True}
+
+    try:
+        is_null = bool(shape.isNull())
+    except Exception:
+        is_null = True
+    if is_null:
+        return {"shape_type": None, "is_valid": False, "is_null": True}
+
+    shape_type = getattr(shape, "ShapeType", "unknown")
+    try:
+        is_valid = bool(shape.isValid())
+    except Exception:
+        is_valid = False
+
+    try:
+        volume = float(shape.Volume or 0.0)
+        if not math.isfinite(volume):
+            volume = None
+            volume_available = False
+        else:
+            volume_available = True
+    except Exception:
+        volume = None
+        volume_available = False
+
+    solid_count = 0
+    face_count = 0
+    edge_count = 0
+    bbox = None
+    bbox_available = False
+    try:
+        solids = list(getattr(shape, "Solids", []) or [])
+        solid_count = len(solids)
+    except Exception:
+        pass
+    try:
+        faces = list(getattr(shape, "Faces", []) or [])
+        face_count = len(faces)
+    except Exception:
+        pass
+    try:
+        edges = list(getattr(shape, "Edges", []) or [])
+        edge_count = len(edges)
+    except Exception:
+        pass
+    try:
+        bb = shape.BoundBox
+        bbox = {
+            "xmin": float(bb.XMin),
+            "ymin": float(bb.YMin),
+            "zmin": float(bb.ZMin),
+            "xmax": float(bb.XMax),
+            "ymax": float(bb.YMax),
+            "zmax": float(bb.ZMax),
+        }
+        bbox_available = True
+    except Exception:
+        pass
+
+    return {
+        "shape_type": shape_type,
+        "is_valid": is_valid,
+        "is_null": False,
+        "volume": volume,
+        "volume_available": volume_available,
+        "solid_count": solid_count,
+        "face_count": face_count,
+        "edge_count": edge_count,
+        "bounding_box": bbox,
+        "bounding_box_available": bbox_available,
+    }
+
+
+def _evaluate_boolean_postcondition(
+    op: str,
+    base_info: dict[str, Any],
+    tool_info: dict[str, Any],
+    result_info: dict[str, Any],
+    validation_mode: str = "default",
+    require_geometry_change: bool = False,
+    require_single_solid: bool = False,
+    expected_volume_delta: float | None = None,
+    volume_tolerance: float | None = None,
+) -> tuple[bool, str | None, str | None, list[str]]:
+    """Evaluate geometric postconditions and return warnings for successes.
+
+    Returns ``(ok, error_code, error_message, warnings)``.  Physically
+    inconsistent volumes and explicit requirement violations reject in every
+    mode; no-effect results are rejected in strict mode (or when
+    ``require_geometry_change`` is set) and otherwise succeed with a warning.
+    """
+    warnings: list[str] = []
+
+    if not result_info.get("is_valid", False):
+        return False, _BOOLEAN_INVALID_RESULT, f"{op} produced an invalid result shape", warnings
+
+    if not base_info.get("volume_available", True):
+        return False, _GEOMETRIC_POSTCONDITION_FAILED, (
+            f"{op} could not measure base volume for postcondition validation"
+        ), warnings
+    if not tool_info.get("volume_available", True):
+        return False, _GEOMETRIC_POSTCONDITION_FAILED, (
+            f"{op} could not measure tool volume for postcondition validation"
+        ), warnings
+    if not result_info.get("volume_available", True):
+        return False, _GEOMETRIC_POSTCONDITION_FAILED, (
+            f"{op} could not measure result volume for postcondition validation"
+        ), warnings
+
+    base_vol = float(base_info.get("volume", 0.0) or 0.0)
+    tool_vol = float(tool_info.get("volume", 0.0) or 0.0)
+    result_vol = float(result_info.get("volume", 0.0) or 0.0)
+
+    for label, volume in (("base", base_vol), ("tool", tool_vol), ("result", result_vol)):
+        if not math.isfinite(volume):
+            return False, _GEOMETRIC_POSTCONDITION_FAILED, (
+                f"{op} {label} volume is not finite: {volume}"
+            ), warnings
+
+    if result_vol <= 0.0:
+        return False, _BOOLEAN_EMPTY_RESULT, (
+            f"{op} produced an empty result (zero volume)"
+        ), warnings
+
+    if volume_tolerance is not None:
+        try:
+            tolerance = float(volume_tolerance)
+        except (TypeError, ValueError):
+            return False, _GEOMETRIC_POSTCONDITION_FAILED, (
+                f"{op} volume_tolerance is not a number"
+            ), warnings
+        if not math.isfinite(tolerance) or tolerance < 0:
+            return False, _GEOMETRIC_POSTCONDITION_FAILED, (
+                f"{op} volume_tolerance must be a finite non-negative number"
+            ), warnings
+    else:
+        tolerance = _GEOMETRIC_VOLUME_TOLERANCE
+
+    if expected_volume_delta is not None:
+        try:
+            expected_delta = float(expected_volume_delta)
+        except (TypeError, ValueError):
+            return False, _GEOMETRIC_POSTCONDITION_FAILED, (
+                f"{op} expected_volume_delta is not a number"
+            ), warnings
+        if not math.isfinite(expected_delta):
+            return False, _GEOMETRIC_POSTCONDITION_FAILED, (
+                f"{op} expected_volume_delta must be finite"
+            ), warnings
+    else:
+        expected_delta = None
+
+    if op == "boolean_cut":
+        ref_vol = abs(base_vol)
+    elif op == "boolean_fuse":
+        ref_vol = max(abs(base_vol), abs(tool_vol))
+    else:
+        ref_vol = min(abs(base_vol), abs(tool_vol))
+    ref_vol = max(ref_vol, 1.0)
+    vol_delta = result_vol - base_vol
+
+    # Physically inconsistent volumes reject in every mode.
+    if op == "boolean_cut":
+        if result_vol > base_vol + tolerance * ref_vol:
+            return False, _BOOLEAN_UNEXPECTED_VOLUME, (
+                f"boolean_cut increased volume from {base_vol} to {result_vol}"
+            ), warnings
+    elif op == "boolean_fuse":
+        max_input = max(base_vol, tool_vol)
+        if result_vol < max_input - tolerance * max(max_input, 1.0):
+            return False, _BOOLEAN_UNEXPECTED_VOLUME, (
+                f"boolean_fuse reduced volume from {max_input} to {result_vol}"
+            ), warnings
+    else:
+        min_input = min(base_vol, tool_vol)
+        if result_vol > min_input + tolerance * max(min_input, 1.0):
+            return False, _BOOLEAN_UNEXPECTED_VOLUME, (
+                f"boolean_common increased volume from {min_input} to {result_vol}"
+            ), warnings
+
+    if expected_delta is not None:
+        expected_vol = base_vol + expected_delta
+        if not math.isfinite(expected_vol) or abs(result_vol - expected_vol) > tolerance * max(abs(expected_vol), 1.0):
+            return False, _BOOLEAN_UNEXPECTED_VOLUME, (
+                f"{op} volume {result_vol} does not match expected {expected_vol} "
+                f"(base {base_vol} + delta {expected_delta})"
+            ), warnings
+
+    result_solid_count = int(result_info.get("solid_count", 0) or 0)
+    if result_solid_count <= 0:
+        return False, _BOOLEAN_EMPTY_RESULT, (
+            f"{op} produced a result with no solids"
+        ), warnings
+    if result_solid_count > 1:
+        if require_single_solid or validation_mode == "strict":
+            return False, _BOOLEAN_UNEXPECTED_SOLID_COUNT, (
+                f"{op} produced {result_solid_count} solids; expected a single solid result"
+            ), warnings
+        warnings.append(
+            f"{op} produced {result_solid_count} solids; single-solid result was not required"
+        )
+
+    no_effect = abs(vol_delta) <= tolerance * ref_vol
+    if require_geometry_change and no_effect:
+        return False, _BOOLEAN_NO_EFFECT, (
+            f"{op} produced no meaningful geometry change (volume delta {vol_delta})"
+        ), warnings
+    if op == "boolean_cut" and no_effect and validation_mode == "strict":
+        return False, _BOOLEAN_NO_EFFECT, (
+            f"boolean_cut removed no material (volume unchanged at {result_vol})"
+        ), warnings
+    if no_effect:
+        warnings.append(
+            f"{op} produced no effective volume change (volume delta {vol_delta})"
+        )
+
+    return True, None, None, warnings
+
+
+def _validate_boolean_postcondition(
+    op: str,
+    base_info: dict[str, Any],
+    tool_info: dict[str, Any],
+    result_info: dict[str, Any],
+    validation_mode: str = "default",
+    require_geometry_change: bool = False,
+    require_single_solid: bool = False,
+    expected_volume_delta: float | None = None,
+    volume_tolerance: float | None = None,
+) -> tuple[bool, str | None, str | None]:
+    """Evaluate geometric postconditions and return ``(ok, code, message)``."""
+    ok, code, message, _ = _evaluate_boolean_postcondition(
+        op,
+        base_info,
+        tool_info,
+        result_info,
+        validation_mode=validation_mode,
+        require_geometry_change=require_geometry_change,
+        require_single_solid=require_single_solid,
+        expected_volume_delta=expected_volume_delta,
+        volume_tolerance=volume_tolerance,
+    )
+    return ok, code, message
+
 
 def _collect_compound_children(shape: Any, label: str) -> tuple[list, list, str | None, str | None]:
     """Recursively collect direct children of a Compound shape.
@@ -2616,6 +2883,13 @@ def _collect_compound_children(shape: Any, label: str) -> tuple[list, list, str 
         if child_type == "Solid":
             solids.append(child)
         elif child_type == "Compound":
+            try:
+                if bool(child.isNull()):
+                    return solids, others, _NULL_SHAPE, f"{label} contains a null nested compound"
+                if not bool(child.isValid()):
+                    return solids, others, _INVALID_SHAPE, f"{label} contains an invalid nested compound"
+            except Exception:
+                return solids, others, _INVALID_SHAPE, f"{label} contains an unusable nested compound"
             nested_solids, nested_others, code, msg = _collect_compound_children(child, label)
             solids.extend(nested_solids)
             others.extend(nested_others)
@@ -2717,6 +2991,198 @@ def _resolve_single_solid(shape: Any, label: str) -> tuple[Any, str | None, str 
     return None, _UNSUPPORTED_SHAPE_TYPE, f"{label} object is not a Solid (type: {shape_type})"
 
 
+def _normalize_boolean_result(
+    result_shape: Any,
+    op: str,
+    require_single_solid: bool,
+    validation_mode: str,
+) -> tuple[Any, str | None, str | None, list[str]]:
+    """Validate and normalize a Boolean result before it is committed.
+
+    Only a ``Solid`` or a ``Compound`` result is accepted; any other shape
+    type (including ``CompSolid``) is rejected with
+    ``_UNSUPPORTED_SHAPE_TYPE``.  A Compound is accepted only when it
+    contains exactly one solid and no independent geometry; nested Compounds
+    are traversed with the same rules as inputs.  Multi-solid Compounds are
+    kept as the native Compound and reported through postcondition warnings,
+    or rejected when a single solid was explicitly required or the mode is
+    strict.
+    """
+    if result_shape is None:
+        return None, _BOOLEAN_EMPTY_RESULT, f"{op} returned no shape", []
+
+    try:
+        is_null = bool(result_shape.isNull())
+    except Exception as exc:
+        return None, _GEOMETRIC_POSTCONDITION_FAILED, f"{op} could not inspect result shape: {exc}", []
+    if is_null:
+        return None, _BOOLEAN_EMPTY_RESULT, f"{op} returned a null shape", []
+
+    try:
+        if not bool(result_shape.isValid()):
+            return None, _BOOLEAN_INVALID_RESULT, f"{op} produced an invalid shape", []
+    except Exception:
+        return None, _GEOMETRIC_POSTCONDITION_FAILED, f"{op} could not validate result shape", []
+
+    shape_type = getattr(result_shape, "ShapeType", "")
+    if shape_type not in ("Solid", "Compound"):
+        return None, _UNSUPPORTED_SHAPE_TYPE, (
+            f"{op} returned an unsupported result shape type '{shape_type}'"
+        ), []
+    if shape_type == "Solid":
+        return result_shape, None, None, []
+
+    solids, others, code, msg = _collect_compound_children(result_shape, "result")
+    if code:
+        return None, code, msg, []
+    if not solids:
+        return None, _BOOLEAN_EMPTY_RESULT, f"{op} produced an empty result (no solid geometry)", []
+    if others:
+        extra_types = sorted({getattr(other, "ShapeType", "unknown") for other in others})
+        return None, _MIXED_TOPOLOGY, (
+            f"{op} result compound contains {len(solids)} solid(s) plus {len(others)} "
+            f"independent geometry object(s) ({', '.join(extra_types)})"
+        ), []
+    if len(solids) == 1:
+        return solids[0], None, None, []
+
+    if require_single_solid or validation_mode == "strict":
+        return None, _BOOLEAN_UNEXPECTED_SOLID_COUNT, (
+            f"{op} produced {len(solids)} solids; expected a single solid result"
+        ), []
+    # The postcondition validator reports the multi-solid warning exactly once.
+    return result_shape, None, None, []
+
+
+def _build_boolean_success(
+    op: str,
+    document_id: str,
+    base_object: str,
+    tool_object: str,
+    actual_name: str,
+    result_shape_type: str,
+    result_info: dict[str, Any],
+    meta_before: dict[str, Any],
+    warnings: list[str],
+) -> dict[str, Any]:
+    """Build the canonical success payload before the document is saved."""
+    bbox = result_info.get("bounding_box") or {}
+    if bbox:
+        length = float(bbox["xmax"]) - float(bbox["xmin"])
+        width = float(bbox["ymax"]) - float(bbox["ymin"])
+        height = float(bbox["zmax"]) - float(bbox["zmin"])
+    else:
+        length = width = height = None
+
+    result_meta: dict[str, Any] = {"geometry": result_info}
+    if warnings:
+        result_meta["warnings"] = list(warnings)
+
+    return {
+        "ok": True,
+        "op": op,
+        "result": {
+            "document_id": document_id,
+            "object_name": actual_name,
+            "base_object": base_object,
+            "tool_object": tool_object,
+            "type": "Part::Feature",
+            "shape_type": result_shape_type,
+            "volume": result_info.get("volume"),
+            "length": length,
+            "width": width,
+            "height": height,
+            "volume_delta_abs": result_info.get("volume_delta_abs"),
+            "volume_delta_pct": result_info.get("volume_delta_pct"),
+            **result_meta,
+        },
+        "meta_before": meta_before,
+    }
+
+
+def _commit_boolean_document(
+    doc: Any,
+    wks: Any,
+    document_id: str,
+    meta_before: dict[str, Any],
+    pid: int,
+    lock_path: Any,
+    op: str,
+    fail,
+) -> dict[str, Any] | None:
+    """Commit a Boolean result by advancing metadata and then saving.
+
+    Metadata is written before the atomic save so a failed save cannot leave
+    a committed document behind stale metadata.  When the save fails, the
+    metadata is restored to ``meta_before``; if that restore also fails, the
+    returned error carries ``meta_restore_failed`` so callers can distinguish
+    an unrecoverable rollback from a clean failure.
+    """
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+
+    meta = dict(meta_before or {})
+    meta["revision"] = int(meta.get("revision", 0) or 0) + 1
+    meta["last_modified_at"] = datetime.now(timezone.utc).isoformat()
+    meta_path = wks.meta_path(document_id)
+
+    try:
+        ws_mod.write_meta(meta_path, meta)
+    except Exception as exc:
+        try:
+            ws_mod.write_meta(meta_path, meta_before)
+        except Exception:
+            ws_mod.release_lock(lock_path, pid)
+            return {
+                "ok": False,
+                "op": op,
+                "error": {
+                    "message": f"Boolean result was not saved; metadata restore failed: {exc}",
+                    "meta_restore_failed": True,
+                },
+            }
+        return fail(f"Boolean result was not saved; metadata restored: {exc}")
+
+    fcstd_path = wks.document_path(document_id)
+
+    def _write_tmp(tmp_path: str) -> None:
+        doc.saveAs(str(tmp_path))
+
+    try:
+        ws_mod.atomic_save(fcstd_path, _write_tmp)
+    except Exception as exc:
+        try:
+            ws_mod.write_meta(meta_path, meta_before)
+        except Exception as restore_exc:
+            ws_mod.release_lock(lock_path, pid)
+            return {
+                "ok": False,
+                "op": op,
+                "error": {
+                    "message": (
+                        f"Boolean result was not saved and metadata restore failed: "
+                        f"{exc}; {restore_exc}"
+                    ),
+                    "meta_restore_failed": True,
+                },
+            }
+        return fail(f"Boolean result was not saved; metadata restored: {exc}")
+
+    return None
+
+
+def _boolean_param_validation_error(
+    op: str, base_object: str, tool_object: str
+) -> dict[str, Any] | None:
+    """Reject missing/identical Boolean inputs before touching FreeCAD or the document."""
+    if not base_object:
+        return {"ok": False, "op": op, "error": "base_object is required"}
+    if not tool_object:
+        return {"ok": False, "op": op, "error": "tool_object is required"}
+    if base_object == tool_object:
+        return {"ok": False, "op": op, "error": "base_object and tool_object must be different"}
+    return None
+
+
 def _op_boolean_cut(params: dict[str, Any]) -> dict[str, Any]:
     """Subtract one Part shape from another using a native Boolean cut."""
     from freecad_mcp.freecad_bridge import workspace as ws_mod
@@ -2726,17 +3192,18 @@ def _op_boolean_cut(params: dict[str, Any]) -> dict[str, Any]:
     tool_object = params.get("tool_object") or ""
     result_name = params.get("result_name") or "Cut1"
     workspace_str = params.get("workspace") or ""
+    validation_mode = params.get("validation_mode") or "default"
+    require_geometry_change = params.get("require_geometry_change") or False
+    require_single_solid = params.get("require_single_solid") or False
+    expected_volume_delta = params.get("expected_volume_delta")
+    volume_tolerance = params.get("volume_tolerance")
 
-    if not base_object:
-        return {"ok": False, "op": "boolean_cut", "error": "base_object is required"}
-    if not tool_object:
-        return {"ok": False, "op": "boolean_cut", "error": "tool_object is required"}
-    if base_object == tool_object:
-        return {
-            "ok": False,
-            "op": "boolean_cut",
-            "error": "base_object and tool_object must be different",
-        }
+    if validation_mode not in ("default", "warn", "strict"):
+        return {"ok": False, "op": "boolean_cut", "error": "validation_mode must be 'default', 'warn', or 'strict'"}
+
+    param_error = _boolean_param_validation_error("boolean_cut", base_object, tool_object)
+    if param_error is not None:
+        return param_error
 
     try:
         normalized = ws_mod.validate_document_id(document_id)
@@ -2756,14 +3223,17 @@ def _op_boolean_cut(params: dict[str, Any]) -> dict[str, Any]:
     if lock_status.get("status") != "acquired" and lock_status.get("status") != "reacquired":
         return {"ok": False, "op": "boolean_cut", "error": lock_status.get("error", "lock failed")}
 
-    meta_before = ws_mod.read_meta(wks.meta_path(normalized))
-
-    def _fail(message: str, error_code: str | None = None) -> dict[str, Any]:
+    def _fail(message: str | None = None, error_code: str | None = None) -> dict[str, Any]:
         ws_mod.release_lock(lock_path, pid)
-        error: dict[str, Any] = {"message": message}
+        error: dict[str, Any] = {"message": message or "Boolean operation failed"}
         if error_code is not None:
             error["error_code"] = error_code
         return {"ok": False, "op": "boolean_cut", "error": error}
+
+    try:
+        meta_before = ws_mod.read_meta(wks.meta_path(normalized))
+    except Exception as exc:
+        return _fail(f"could not read document metadata: {exc}")
 
     try:
         import FreeCAD as _FC
@@ -2792,88 +3262,73 @@ def _op_boolean_cut(params: dict[str, Any]) -> dict[str, Any]:
             else:
                 tool_shape = resolved
 
+        # Phase 3 / FIX-03: capture pre-operation geometry for postcondition validation.
+        base_info = _capture_geometry_info(base_shape, "base")
+        tool_info = _capture_geometry_info(tool_shape, "tool")
+
         try:
             result_shape = base_shape.cut(tool_shape)
         except Exception as exc:
             return _fail(f"Boolean cut failed: {exc}")
 
         if result_shape is None:
-            return _fail("Boolean cut returned no shape")
+            return _fail("Boolean cut returned no shape", _BOOLEAN_EMPTY_RESULT)
 
-        # FreeCAD/OCC often wraps a Boolean result in a Compound even when it
-        # contains a single solid.  Store the solid itself so the result is one
-        # valid hollow solid rather than a compound wrapper.
-        try:
-            if getattr(result_shape, "ShapeType", "") == "Compound":
-                solids = list(getattr(result_shape, "Solids", []) or [])
-                if len(solids) == 1:
-                    result_shape = solids[0]
-                elif not solids:
-                    return _fail("Boolean cut produced an empty result (no solids)")
-        except Exception as exc:
-            return _fail(f"could not inspect cut result: {exc}")
+        # Validate the native result wrapper before unwrapping: a Compound must
+        # contain exactly one solid and no independent geometry.
+        result_shape, norm_err_code, norm_err_msg, norm_warnings = _normalize_boolean_result(
+            result_shape, "boolean_cut", require_single_solid, validation_mode
+        )
+        if norm_err_code is not None:
+            return _fail(norm_err_msg, norm_err_code)
 
-        try:
-            result_valid = bool(result_shape.isValid())
-        except Exception as exc:
-            return _fail(f"could not validate cut result: {exc}")
-        if not result_valid:
-            return _fail("Boolean cut produced an invalid shape")
-        result_volume = float(getattr(result_shape, "Volume", 0.0) or 0.0)
-        if result_volume <= 0:
-            return _fail("Boolean cut produced an empty result (zero volume)")
+        # Phase 3 / FIX-03: validate geometric postconditions.
+        result_info = _capture_geometry_info(result_shape, "result")
+        base_vol = float(base_info.get("volume", 0.0) or 0.0)
+        result_vol = float(result_info.get("volume", 0.0) or 0.0) if result_info.get("volume_available", True) else None
+        result_info["volume_delta_abs"] = result_vol - base_vol if result_vol is not None else None
+        if base_vol and result_vol is not None:
+            result_info["volume_delta_pct"] = (result_vol - base_vol) / abs(base_vol) * 100.0
+        else:
+            result_info["volume_delta_pct"] = None
+        ok, post_err_code, post_err_msg, post_warnings = _evaluate_boolean_postcondition(
+            "boolean_cut", base_info, tool_info, result_info,
+            validation_mode=validation_mode,
+            require_geometry_change=require_geometry_change,
+            require_single_solid=require_single_solid,
+            expected_volume_delta=expected_volume_delta,
+            volume_tolerance=volume_tolerance,
+        )
+        if not ok:
+            return _fail(post_err_msg, post_err_code)
+
         result_shape_type = getattr(result_shape, "ShapeType", "")
-        if result_shape_type not in ("Solid", "Compound"):
-            return _fail(f"Boolean cut result is not a usable Part shape (type: {result_shape_type})")
+        post_warnings = list(norm_warnings) + list(post_warnings)
 
-        # Allocate the result object name without touching existing objects.
         actual_name = result_name
         counter = 0
         while doc.getObject(actual_name) is not None:
             counter += 1
             actual_name = f"{result_name}_{counter}"
 
+        success = _build_boolean_success(
+            "boolean_cut", normalized, base_object, tool_object, actual_name,
+            result_shape_type, result_info, meta_before, post_warnings,
+        )
+
         result_obj = doc.addObject("Part::Feature", actual_name)
         result_obj.Shape = result_shape
         doc.recompute()
 
-        fcstd_path = wks.document_path(normalized)
-
-        def _write_tmp(tmp_path: str) -> None:
-            doc.saveAs(str(tmp_path))
-
-        ws_mod.atomic_save(fcstd_path, _write_tmp)
-
-        meta = ws_mod.read_meta(wks.meta_path(normalized))
-        meta["revision"] = meta.get("revision", 0) + 1
-        meta["last_modified_at"] = datetime.now(timezone.utc).isoformat()
-        ws_mod.write_meta(wks.meta_path(normalized), meta)
-
-        bbox = result_shape.BoundBox
-        length = float(bbox.XLength)
-        width = float(bbox.YLength)
-        height = float(bbox.ZLength)
+        commit_error = _commit_boolean_document(
+            doc, wks, normalized, meta_before, pid, lock_path, "boolean_cut", _fail
+        )
+        if commit_error is not None:
+            return commit_error
+        ws_mod.release_lock(lock_path, pid)
+        return success
     except Exception as exc:
         return _fail(f"FreeCAD error: {exc}")
-
-    ws_mod.release_lock(lock_path, pid)
-    return {
-        "ok": True,
-        "op": "boolean_cut",
-        "result": {
-            "document_id": normalized,
-            "object_name": actual_name,
-            "base_object": base_object,
-            "tool_object": tool_object,
-            "type": result_obj.TypeId,
-            "shape_type": result_shape_type,
-            "volume": result_volume,
-            "length": length,
-            "width": width,
-            "height": height,
-            "meta_before": meta_before,
-        },
-    }
 
 
 def _op_boolean_fuse(params: dict[str, Any]) -> dict[str, Any]:
@@ -2885,17 +3340,18 @@ def _op_boolean_fuse(params: dict[str, Any]) -> dict[str, Any]:
     tool_object = params.get("tool_object") or ""
     result_name = params.get("result_name") or "Fuse1"
     workspace_str = params.get("workspace") or ""
+    validation_mode = params.get("validation_mode") or "default"
+    require_geometry_change = params.get("require_geometry_change") or False
+    require_single_solid = params.get("require_single_solid") or False
+    expected_volume_delta = params.get("expected_volume_delta")
+    volume_tolerance = params.get("volume_tolerance")
 
-    if not base_object:
-        return {"ok": False, "op": "boolean_fuse", "error": "base_object is required"}
-    if not tool_object:
-        return {"ok": False, "op": "boolean_fuse", "error": "tool_object is required"}
-    if base_object == tool_object:
-        return {
-            "ok": False,
-            "op": "boolean_fuse",
-            "error": "base_object and tool_object must be different",
-        }
+    if validation_mode not in ("default", "warn", "strict"):
+        return {"ok": False, "op": "boolean_fuse", "error": "validation_mode must be 'default', 'warn', or 'strict'"}
+
+    param_error = _boolean_param_validation_error("boolean_fuse", base_object, tool_object)
+    if param_error is not None:
+        return param_error
 
     try:
         normalized = ws_mod.validate_document_id(document_id)
@@ -2915,14 +3371,17 @@ def _op_boolean_fuse(params: dict[str, Any]) -> dict[str, Any]:
     if lock_status.get("status") != "acquired" and lock_status.get("status") != "reacquired":
         return {"ok": False, "op": "boolean_fuse", "error": lock_status.get("error", "lock failed")}
 
-    meta_before = ws_mod.read_meta(wks.meta_path(normalized))
-
-    def _fail(message: str, error_code: str | None = None) -> dict[str, Any]:
+    def _fail(message: str | None = None, error_code: str | None = None) -> dict[str, Any]:
         ws_mod.release_lock(lock_path, pid)
-        error: dict[str, Any] = {"message": message}
+        error: dict[str, Any] = {"message": message or "Boolean operation failed"}
         if error_code is not None:
             error["error_code"] = error_code
         return {"ok": False, "op": "boolean_fuse", "error": error}
+
+    try:
+        meta_before = ws_mod.read_meta(wks.meta_path(normalized))
+    except Exception as exc:
+        return _fail(f"could not read document metadata: {exc}")
 
     try:
         import FreeCAD as _FC
@@ -2951,36 +3410,48 @@ def _op_boolean_fuse(params: dict[str, Any]) -> dict[str, Any]:
             else:
                 tool_shape = resolved
 
+        # Phase 3 / FIX-03: capture pre-operation geometry for postcondition validation.
+        base_info = _capture_geometry_info(base_shape, "base")
+        tool_info = _capture_geometry_info(tool_shape, "tool")
+
         try:
             result_shape = base_shape.fuse(tool_shape)
         except Exception as exc:
             return _fail(f"Boolean fuse failed: {exc}")
 
         if result_shape is None:
-            return _fail("Boolean fuse returned no shape")
+            return _fail("Boolean fuse returned no shape", _BOOLEAN_EMPTY_RESULT)
 
-        try:
-            if getattr(result_shape, "ShapeType", "") == "Compound":
-                solids = list(getattr(result_shape, "Solids", []) or [])
-                if len(solids) == 1:
-                    result_shape = solids[0]
-                elif not solids:
-                    return _fail("Boolean fuse produced an empty result (no solids)")
-        except Exception as exc:
-            return _fail(f"could not inspect fuse result: {exc}")
+        # Validate the native result wrapper before unwrapping: a Compound must
+        # contain exactly one solid and no independent geometry.
+        result_shape, norm_err_code, norm_err_msg, norm_warnings = _normalize_boolean_result(
+            result_shape, "boolean_fuse", require_single_solid, validation_mode
+        )
+        if norm_err_code is not None:
+            return _fail(norm_err_msg, norm_err_code)
 
-        try:
-            result_valid = bool(result_shape.isValid())
-        except Exception as exc:
-            return _fail(f"could not validate fuse result: {exc}")
-        if not result_valid:
-            return _fail("Boolean fuse produced an invalid shape")
-        result_volume = float(getattr(result_shape, "Volume", 0.0) or 0.0)
-        if result_volume <= 0:
-            return _fail("Boolean fuse produced an empty result (zero volume)")
+        # Phase 3 / FIX-03: validate geometric postconditions.
+        result_info = _capture_geometry_info(result_shape, "result")
+        base_vol = float(base_info.get("volume", 0.0) or 0.0)
+        result_vol = float(result_info.get("volume", 0.0) or 0.0) if result_info.get("volume_available", True) else None
+        result_info["volume_delta_abs"] = result_vol - base_vol if result_vol is not None else None
+        if base_vol and result_vol is not None:
+            result_info["volume_delta_pct"] = (result_vol - base_vol) / abs(base_vol) * 100.0
+        else:
+            result_info["volume_delta_pct"] = None
+        ok, post_err_code, post_err_msg, post_warnings = _evaluate_boolean_postcondition(
+            "boolean_fuse", base_info, tool_info, result_info,
+            validation_mode=validation_mode,
+            require_geometry_change=require_geometry_change,
+            require_single_solid=require_single_solid,
+            expected_volume_delta=expected_volume_delta,
+            volume_tolerance=volume_tolerance,
+        )
+        if not ok:
+            return _fail(post_err_msg, post_err_code)
+
         result_shape_type = getattr(result_shape, "ShapeType", "")
-        if result_shape_type not in ("Solid", "Compound"):
-            return _fail(f"Boolean fuse result is not a usable Part shape (type: {result_shape_type})")
+        post_warnings = list(norm_warnings) + list(post_warnings)
 
         actual_name = result_name
         counter = 0
@@ -2988,48 +3459,24 @@ def _op_boolean_fuse(params: dict[str, Any]) -> dict[str, Any]:
             counter += 1
             actual_name = f"{result_name}_{counter}"
 
+        success = _build_boolean_success(
+            "boolean_fuse", normalized, base_object, tool_object, actual_name,
+            result_shape_type, result_info, meta_before, post_warnings,
+        )
+
         result_obj = doc.addObject("Part::Feature", actual_name)
         result_obj.Shape = result_shape
         doc.recompute()
 
-        fcstd_path = wks.document_path(normalized)
-
-        def _write_tmp(tmp_path: str) -> None:
-            doc.saveAs(str(tmp_path))
-
-        ws_mod.atomic_save(fcstd_path, _write_tmp)
-
-        meta = ws_mod.read_meta(wks.meta_path(normalized))
-        meta["revision"] = meta.get("revision", 0) + 1
-        meta["last_modified_at"] = datetime.now(timezone.utc).isoformat()
-        ws_mod.write_meta(wks.meta_path(normalized), meta)
-
-        bbox = result_shape.BoundBox
-        length = float(bbox.XLength)
-        width = float(bbox.YLength)
-        height = float(bbox.ZLength)
+        commit_error = _commit_boolean_document(
+            doc, wks, normalized, meta_before, pid, lock_path, "boolean_fuse", _fail
+        )
+        if commit_error is not None:
+            return commit_error
+        ws_mod.release_lock(lock_path, pid)
+        return success
     except Exception as exc:
         return _fail(f"FreeCAD error: {exc}")
-
-    ws_mod.release_lock(lock_path, pid)
-    return {
-        "ok": True,
-        "op": "boolean_fuse",
-        "result": {
-            "document_id": normalized,
-            "object_name": actual_name,
-            "base_object": base_object,
-            "tool_object": tool_object,
-            "type": result_obj.TypeId,
-            "shape_type": result_shape_type,
-            "volume": result_volume,
-            "length": length,
-            "width": width,
-            "height": height,
-            "meta_before": meta_before,
-        },
-    }
-
 
 def _op_boolean_common(params: dict[str, Any]) -> dict[str, Any]:
     """Intersect two Part shapes using a native Boolean common."""
@@ -3040,17 +3487,18 @@ def _op_boolean_common(params: dict[str, Any]) -> dict[str, Any]:
     tool_object = params.get("tool_object") or ""
     result_name = params.get("result_name") or "Common1"
     workspace_str = params.get("workspace") or ""
+    validation_mode = params.get("validation_mode") or "default"
+    require_geometry_change = params.get("require_geometry_change") or False
+    require_single_solid = params.get("require_single_solid") or False
+    expected_volume_delta = params.get("expected_volume_delta")
+    volume_tolerance = params.get("volume_tolerance")
 
-    if not base_object:
-        return {"ok": False, "op": "boolean_common", "error": "base_object is required"}
-    if not tool_object:
-        return {"ok": False, "op": "boolean_common", "error": "tool_object is required"}
-    if base_object == tool_object:
-        return {
-            "ok": False,
-            "op": "boolean_common",
-            "error": "base_object and tool_object must be different",
-        }
+    if validation_mode not in ("default", "warn", "strict"):
+        return {"ok": False, "op": "boolean_common", "error": "validation_mode must be 'default', 'warn', or 'strict'"}
+
+    param_error = _boolean_param_validation_error("boolean_common", base_object, tool_object)
+    if param_error is not None:
+        return param_error
 
     try:
         normalized = ws_mod.validate_document_id(document_id)
@@ -3070,14 +3518,17 @@ def _op_boolean_common(params: dict[str, Any]) -> dict[str, Any]:
     if lock_status.get("status") != "acquired" and lock_status.get("status") != "reacquired":
         return {"ok": False, "op": "boolean_common", "error": lock_status.get("error", "lock failed")}
 
-    meta_before = ws_mod.read_meta(wks.meta_path(normalized))
-
-    def _fail(message: str, error_code: str | None = None) -> dict[str, Any]:
+    def _fail(message: str | None = None, error_code: str | None = None) -> dict[str, Any]:
         ws_mod.release_lock(lock_path, pid)
-        error: dict[str, Any] = {"message": message}
+        error: dict[str, Any] = {"message": message or "Boolean operation failed"}
         if error_code is not None:
             error["error_code"] = error_code
         return {"ok": False, "op": "boolean_common", "error": error}
+
+    try:
+        meta_before = ws_mod.read_meta(wks.meta_path(normalized))
+    except Exception as exc:
+        return _fail(f"could not read document metadata: {exc}")
 
     try:
         import FreeCAD as _FC
@@ -3106,36 +3557,48 @@ def _op_boolean_common(params: dict[str, Any]) -> dict[str, Any]:
             else:
                 tool_shape = resolved
 
+        # Phase 3 / FIX-03: capture pre-operation geometry for postcondition validation.
+        base_info = _capture_geometry_info(base_shape, "base")
+        tool_info = _capture_geometry_info(tool_shape, "tool")
+
         try:
             result_shape = base_shape.common(tool_shape)
         except Exception as exc:
             return _fail(f"Boolean common failed: {exc}")
 
         if result_shape is None:
-            return _fail("Boolean common returned no shape")
+            return _fail("Boolean common returned no shape", _BOOLEAN_EMPTY_RESULT)
 
-        try:
-            if getattr(result_shape, "ShapeType", "") == "Compound":
-                solids = list(getattr(result_shape, "Solids", []) or [])
-                if len(solids) == 1:
-                    result_shape = solids[0]
-                elif not solids:
-                    return _fail("Boolean common produced an empty result (no solids)")
-        except Exception as exc:
-            return _fail(f"could not inspect common result: {exc}")
+        # Validate the native result wrapper before unwrapping: a Compound must
+        # contain exactly one solid and no independent geometry.
+        result_shape, norm_err_code, norm_err_msg, norm_warnings = _normalize_boolean_result(
+            result_shape, "boolean_common", require_single_solid, validation_mode
+        )
+        if norm_err_code is not None:
+            return _fail(norm_err_msg, norm_err_code)
 
-        try:
-            result_valid = bool(result_shape.isValid())
-        except Exception as exc:
-            return _fail(f"could not validate common result: {exc}")
-        if not result_valid:
-            return _fail("Boolean common produced an invalid shape")
-        result_volume = float(getattr(result_shape, "Volume", 0.0) or 0.0)
-        if result_volume <= 0:
-            return _fail("Boolean common produced an empty result (zero volume)")
+        # Phase 3 / FIX-03: validate geometric postconditions.
+        result_info = _capture_geometry_info(result_shape, "result")
+        base_vol = float(base_info.get("volume", 0.0) or 0.0)
+        result_vol = float(result_info.get("volume", 0.0) or 0.0) if result_info.get("volume_available", True) else None
+        result_info["volume_delta_abs"] = result_vol - base_vol if result_vol is not None else None
+        if base_vol and result_vol is not None:
+            result_info["volume_delta_pct"] = (result_vol - base_vol) / abs(base_vol) * 100.0
+        else:
+            result_info["volume_delta_pct"] = None
+        ok, post_err_code, post_err_msg, post_warnings = _evaluate_boolean_postcondition(
+            "boolean_common", base_info, tool_info, result_info,
+            validation_mode=validation_mode,
+            require_geometry_change=require_geometry_change,
+            require_single_solid=require_single_solid,
+            expected_volume_delta=expected_volume_delta,
+            volume_tolerance=volume_tolerance,
+        )
+        if not ok:
+            return _fail(post_err_msg, post_err_code)
+
         result_shape_type = getattr(result_shape, "ShapeType", "")
-        if result_shape_type not in ("Solid", "Compound"):
-            return _fail(f"Boolean common result is not a usable Part shape (type: {result_shape_type})")
+        post_warnings = list(norm_warnings) + list(post_warnings)
 
         actual_name = result_name
         counter = 0
@@ -3143,47 +3606,24 @@ def _op_boolean_common(params: dict[str, Any]) -> dict[str, Any]:
             counter += 1
             actual_name = f"{result_name}_{counter}"
 
+        success = _build_boolean_success(
+            "boolean_common", normalized, base_object, tool_object, actual_name,
+            result_shape_type, result_info, meta_before, post_warnings,
+        )
+
         result_obj = doc.addObject("Part::Feature", actual_name)
         result_obj.Shape = result_shape
         doc.recompute()
 
-        fcstd_path = wks.document_path(normalized)
-
-        def _write_tmp(tmp_path: str) -> None:
-            doc.saveAs(str(tmp_path))
-
-        ws_mod.atomic_save(fcstd_path, _write_tmp)
-
-        meta = ws_mod.read_meta(wks.meta_path(normalized))
-        meta["revision"] = meta.get("revision", 0) + 1
-        meta["last_modified_at"] = datetime.now(timezone.utc).isoformat()
-        ws_mod.write_meta(wks.meta_path(normalized), meta)
-
-        bbox = result_shape.BoundBox
-        length = float(bbox.XLength)
-        width = float(bbox.YLength)
-        height = float(bbox.ZLength)
+        commit_error = _commit_boolean_document(
+            doc, wks, normalized, meta_before, pid, lock_path, "boolean_common", _fail
+        )
+        if commit_error is not None:
+            return commit_error
+        ws_mod.release_lock(lock_path, pid)
+        return success
     except Exception as exc:
         return _fail(f"FreeCAD error: {exc}")
-
-    ws_mod.release_lock(lock_path, pid)
-    return {
-        "ok": True,
-        "op": "boolean_common",
-        "result": {
-            "document_id": normalized,
-            "object_name": actual_name,
-            "base_object": base_object,
-            "tool_object": tool_object,
-            "type": result_obj.TypeId,
-            "shape_type": result_shape_type,
-            "volume": result_volume,
-            "length": length,
-            "width": width,
-            "height": height,
-            "meta_before": meta_before,
-        },
-    }
 
 
 def _op_set_placement(params: dict[str, Any]) -> dict[str, Any]:
