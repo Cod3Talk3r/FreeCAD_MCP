@@ -10,6 +10,15 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+WorkflowFailureKind = Literal[
+    "execution",
+    "geometry",
+    "validation",
+    "inspection",
+    "recovery",
+    "pre_step",
+]
+
 
 class OperationCapability(BaseModel):
     """Discovery metadata for one registered MCP tool/capability."""
@@ -180,10 +189,34 @@ class WorkflowStepResult(BaseModel):
     recovery: Optional[dict[str, Any]] = Field(
         default=None,
         description=(
-            "Recovery attempt details when recover_on_failure was True and recovery "
+"Recovery attempt details when recover_on_failure was True and recovery "
             "was attempted. Contains: attempted (bool), target_revision (int), "
             "restoration_ok (bool), validation_ok (bool), "
-            "preservation_snapshot_revision (int | None), error (str | None)."
+            "preservation_snapshot_revision (int | None), error (str | None), "
+            "failure_kind (str), and original_error_code (str | None)."
+        )
+    )
+    failure_kind: WorkflowFailureKind | None = Field(
+        default=None,
+        description=(
+            "Classifies the step failure: 'execution' for a non-geometric operation "
+            "failure, 'geometry' for a Boolean postcondition/geometry rejection, "
+            "'validation'/'inspection' for post-step check failures, 'recovery' reserved "
+            "for workflow-internal recovery orchestration failures (not currently "
+            "produced; a failed recovery preserves the original failure kind and "
+            "records details under recovery/error), and 'pre_step' for pre-step "
+            "save/snapshot or request-preparation failures. None for completed/"
+            "skipped steps."
+        ),
+    )
+    geometry: Optional[dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "Normalized geometry information and warnings captured from the "
+            "operation result when available (for example Boolean result volume, "
+            "solid/face/edge counts, bounding box, volume deltas, and warnings "
+            "such as 'no effective volume change' or multi-solid warnings). "
+            "None when the operation did not report geometry information."
         ),
     )
 
@@ -219,6 +252,60 @@ class WorkflowResult(BaseModel):
             "Number of steps with status 'completed' (operation and all requested "
             "post-step checks succeeded). Recovered, failed, and skipped steps are not counted."
         )
+    )
+    executed_steps: int = Field(
+        default=0,
+        description=(
+            "Number of steps that were reached and processed, excluding steps "
+            "skipped after an earlier failure. Includes completed, failed, and "
+            "recovered steps."
+        ),
+    )
+    skipped_steps: int = Field(
+        default=0,
+        description="Number of steps not executed because an earlier step failed.",
+    )
+    recovered_steps: int = Field(
+        default=0,
+        description="Number of steps that failed but were successfully restored from a pre-step snapshot.",
+    )
+    operation_failures: int = Field(
+        default=0,
+        description=(
+            "Number of steps whose selected operation was invoked and returned a "
+            "failure, including original failures that were later recovered."
+        ),
+    )
+    execution_failures: int = Field(
+        default=0,
+        description="Number of operation failures that were not geometric postcondition failures.",
+    )
+    geometry_failures: int = Field(
+        default=0,
+        description=(
+            "Number of operation failures caused by geometric postconditions "
+            "(Boolean no-effect, invalid/empty/unexpected volume or solid count, "
+            "or geometric postcondition failure)."
+        ),
+    )
+    warning_steps: int = Field(
+        default=0,
+        description=(
+            "Number of executed steps whose reported geometry included warnings "
+            "(for example multi-solid results without the single-solid requirement). "
+            "Counts apply to every executed step (completed, recovered, or failed "
+            "with an operation result carrying geometry/warnings), not only "
+            "completed steps."
+        ),
+    )
+    no_effect_steps: int = Field(
+        default=0,
+        description=(
+            "Number of executed steps whose reported geometry explicitly indicated "
+            "no effective volume change. Counts apply to every executed step "
+            "(completed, recovered, or failed with an operation result carrying "
+            "the warning), not only completed steps."
+        ),
     )
     steps: list[WorkflowStepResult] = Field(
         default_factory=list, description="Per-step results in execution order."

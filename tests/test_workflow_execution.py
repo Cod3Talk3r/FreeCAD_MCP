@@ -408,6 +408,85 @@ def test_run_workflow_mcp_registration_schema_and_execution(monkeypatch: pytest.
     assert "validate" in [c[0] for c in calls[1:]]
 
 
+def test_run_workflow_mcp_preserves_structured_geometry_error_code(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Production run_workflow path must classify raised boolean failures as geometry."""
+
+    def fake_run(self, op: str, params: dict[str, Any], *, timeout=None):
+        if op == "create_document":
+            return {"ok": True, "op": op, "result": {"document_id": "doc1", "revision": 1}}
+        if op == "boolean_cut":
+            return {
+                "ok": False,
+                "op": op,
+                "error": {
+                    "message": "boolean_cut removed no material",
+                    "type": "BOOLEAN_NO_EFFECT",
+                    "error_code": "BOOLEAN_NO_EFFECT",
+                },
+            }
+        if op in ("list_objects", "get_document_hierarchy"):
+            return {
+                "ok": True,
+                "op": op,
+                "result": {
+                    "document_id": "doc1",
+                    "objects": [{"name": "Box1", "type": "Part::Box"}],
+                    "hierarchy": [{"name": "Box1"}],
+                    "meta": {},
+                },
+            }
+        if op == "validate":
+            return {
+                "ok": True,
+                "op": op,
+                "result": {"document_id": "doc1", "all_valid": True, "objects": []},
+            }
+        raise AssertionError(op)
+
+    monkeypatch.setattr("freecad_mcp.freecad_bridge.bridge.FreeCadBridge.run", fake_run)
+    monkeypatch.setattr("freecad_mcp.freecad_bridge.bridge.FreeCadBridge.__init__", lambda self, *a, **k: None)
+
+    steps = [
+        {"operation": "create_document", "parameters": {}},
+        {
+            "operation": "boolean_cut",
+            "parameters": {
+                "base_object": "Box1",
+                "tool_object": "Tool1",
+                "validation_mode": "strict",
+            },
+        },
+    ]
+
+    async def _run() -> dict[str, Any]:
+        async with Client(create_server(Settings())) as client:
+            result = await client.call_tool(
+                "run_workflow",
+                {"document_id": "doc1", "workspace": str(tmp_path), "steps": steps},
+            )
+            data = getattr(result, "structured_content", None)
+            if data is None and getattr(result, "content", None):
+                text = "".join(
+                    getattr(c, "text", "") for c in result.content if getattr(c, "text", None)
+                )
+                data = json.loads(text) if text else None
+            assert isinstance(data, dict)
+            return data
+
+    data = asyncio.run(_run())
+    assert data["ok"] is False and data["status"] == "failed"
+    assert data["geometry_failures"] == 1
+    assert data["execution_failures"] == 0
+    assert data["operation_failures"] == 1
+    step = data["steps"][1]
+    assert step["status"] == "failed"
+    assert step["failure_kind"] == "geometry"
+    assert step["error"]["error_code"] == "BOOLEAN_NO_EFFECT"
+    assert step["error"]["failure_kind"] == "geometry"
+
+
 def test_workflow_execution_modules_remain_freecad_free() -> None:
     before = {m for m in sys.modules if "FreeCAD" in m or m == "Part" or m == "FreeCADGui"}
     import importlib

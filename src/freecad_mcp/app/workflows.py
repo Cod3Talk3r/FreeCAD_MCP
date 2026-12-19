@@ -7,12 +7,14 @@ This module must remain FreeCAD-free (no FreeCAD/Part/FreeCADGui imports).
 """
 
 import os
+import re
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from freecad_mcp.freecad_bridge import workspace as ws_mod
+from freecad_mcp.freecad_bridge.errors import resolve_error_code
 from freecad_mcp.freecad_bridge.runner import OPERATIONS
 
 from .workflow_contracts import (
@@ -21,6 +23,7 @@ from .workflow_contracts import (
     ModelStateSnapshot,
     ModelStateSummary,
     ObjectStateSummary,
+    WorkflowFailureKind,
     WorkflowResult,
     WorkflowStepRequest,
     WorkflowStepResult,
@@ -39,6 +42,248 @@ def _result_ok(result: Any) -> bool:
     if "ok" in result:
         return bool(result.get("ok"))
     return "error" not in result
+
+
+#: Runner error codes that indicate a geometric postcondition rejection rather
+#: than an execution failure.  They are used to classify workflow step failures
+#: and to separate execution failures from geometry failures in counters.
+_GEOMETRY_ERROR_CODES = frozenset(
+    {
+        "BOOLEAN_NO_EFFECT",
+        "BOOLEAN_INVALID_RESULT",
+        "BOOLEAN_UNEXPECTED_VOLUME",
+        "BOOLEAN_UNEXPECTED_SOLID_COUNT",
+        "BOOLEAN_EMPTY_RESULT",
+        "GEOMETRIC_POSTCONDITION_FAILED",
+    }
+)
+
+
+def _error_code(error: Mapping[str, Any] | None) -> str | None:
+    """Return an error code from a structured error payload, if present."""
+    if not isinstance(error, Mapping):
+        return None
+    code = error.get("error_code")
+    return code if isinstance(code, str) else None
+
+
+def _is_geometry_error(error: Mapping[str, Any] | None) -> bool:
+    """Return True when a structured error denotes a geometric postcondition failure.
+
+    Classification is strict: an explicit ``error_code`` is authoritative
+    (geometry only when it is one of :data:`_GEOMETRY_ERROR_CODES`). When no
+    code is present, ``error_type`` must exactly equal a known geometry code,
+    or the message must contain a known geometry code as a standalone token.
+
+    Loose ``BOOLEAN_``/``GEOMETRIC`` substring matching is intentionally not
+    used so execution-only errors such as ``BOOLEAN_EXECUTION_FAILED`` are
+    classified as execution failures instead of geometry failures.
+    """
+    if not isinstance(error, Mapping):
+        return False
+    code = _error_code(error)
+    if code is not None:
+        return code in _GEOMETRY_ERROR_CODES
+    error_type = error.get("error_type")
+    if isinstance(error_type, str) and error_type in _GEOMETRY_ERROR_CODES:
+        return True
+    message = error.get("message")
+    if isinstance(message, str) and any(
+        re.search(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", message)
+        for token in _GEOMETRY_ERROR_CODES
+    ):
+        return True
+    return False
+
+
+def _extract_geometry_payload(
+    op_result: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Extract normalized geometry information/warnings from an operation result."""
+    if not isinstance(op_result, Mapping):
+        return None
+    payload = op_result.get("result")
+    if not isinstance(payload, Mapping):
+        payload = op_result
+    if not isinstance(payload, Mapping):
+        return None
+
+    geometry = payload.get("geometry")
+    geometry = dict(geometry) if isinstance(geometry, Mapping) else {}
+
+    warnings = payload.get("warnings")
+    if isinstance(warnings, list) and warnings:
+        geometry["warnings"] = list(warnings)
+
+    # Also surface the scalar result fields directly for non-Boolean or older
+    # envelopes that do not nest them under "geometry".
+    for key in (
+        "volume",
+        "volume_delta_abs",
+        "volume_delta_pct",
+        "shape_type",
+        "solid_count",
+        "face_count",
+        "edge_count",
+        "is_valid",
+        "is_null",
+        "bounding_box",
+    ):
+        if key in payload and key not in geometry:
+            geometry[key] = payload[key]
+
+    return geometry or None
+
+
+def _geometry_warnings(geometry: Mapping[str, Any] | None) -> list[str]:
+    """Return string warnings from an extracted geometry payload."""
+    if not geometry:
+        return []
+    warnings = geometry.get("warnings")
+    return [str(w) for w in warnings] if isinstance(warnings, list) else []
+
+
+def _has_no_effect_warning(geometry: Mapping[str, Any] | None) -> bool:
+    """Return True when the geometry payload reports no effective volume change."""
+    return any("no effective volume change" in w.lower() for w in _geometry_warnings(geometry))
+
+
+def _has_geometry_warnings(geometry: Mapping[str, Any] | None) -> bool:
+    """Return True when the geometry payload includes any warnings."""
+    return bool(_geometry_warnings(geometry))
+
+
+def _classify_operation_failure(
+    error: Mapping[str, Any] | None,
+) -> WorkflowFailureKind:
+    """Classify an operation error as 'geometry' or 'execution'."""
+    return "geometry" if _is_geometry_error(error) else "execution"
+
+
+def _error_with_flags(
+    error: Mapping[str, Any] | None, **flags: Any
+) -> dict[str, Any] | None:
+    """Return a copy of a structured error with additional classification flags."""
+    base: dict[str, Any] = dict(error) if isinstance(error, Mapping) else {}
+    if not base:
+        base = {"message": "operation failed", "error_type": "OperationFailed"}
+    base.update(flags)
+    return base
+
+
+def _exception_to_error(exc: BaseException) -> dict[str, Any]:
+    """Build a structured error dict from an exception raised by the runner.
+
+    Preserves structured FreeCAD bridge error metadata (``error_type``,
+    ``error_code``, ``stage``, ``request_id`` and ``details``) so workflow
+    failure classification and counters are not degraded to a bare exception
+    message when the production execution path raises instead of returning an
+    ``ok=False`` envelope.
+    """
+    error: dict[str, Any] = {"message": str(exc)}
+    error_type = getattr(exc, "error_type", None)
+    if isinstance(error_type, str) and error_type:
+        error["error_type"] = error_type
+    else:
+        error["error_type"] = type(exc).__name__
+    for attr in ("error_code", "stage", "request_id"):
+        value = getattr(exc, attr, None)
+        if value is not None:
+            error[attr] = value
+    details = getattr(exc, "details", None)
+    if details is not None:
+        error["details"] = details
+    return error
+
+
+def _failure_error_payload(op_result: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a structured error payload for an ``ok=False`` operation result.
+
+    Merges a top-level ``error_code`` (some operations place it beside ``error``
+    rather than inside it) and normalizes non-mapping error values so workflow
+    classification always sees a consistent error shape.
+    """
+    raw_error = op_result.get("error")
+    # Mirror the production adapters: a nested code wins when it is a string,
+    # otherwise a valid top-level envelope code is used. Non-string nested
+    # codes (e.g. null/numeric metadata) must not block the fallback.
+    error_code = resolve_error_code(raw_error, op_result)
+    if isinstance(raw_error, Mapping):
+        error = dict(raw_error)
+        if error_code is not None:
+            error["error_code"] = error_code
+        return error
+    error: dict[str, Any] = {
+        "message": str(raw_error) if raw_error is not None else "operation failed",
+        "error_type": "OperationFailed",
+    }
+    if error_code is not None:
+        error["error_code"] = error_code
+    return error
+
+
+def _skipped_step_result(
+    step: WorkflowStepRequest, index: int, reason: str
+) -> WorkflowStepResult:
+    """Build the standard skipped-step result for *step* at *index*."""
+    return WorkflowStepResult(
+        step_index=index,
+        operation=step.operation,
+        label=step.label,
+        status="skipped",
+        ok=False,
+        result=None,
+        error={"message": reason, "error_type": "SkippedStep"},
+        inspection=None,
+        validation=None,
+        artifact_ref=None,
+        state_ref=None,
+        recovery=None,
+        failure_kind=None,
+        geometry=None,
+    )
+
+
+def _pre_step_failure(
+    step: WorkflowStepRequest,
+    index: int,
+    *,
+    message: str,
+    error_type: str,
+    cause: Mapping[str, Any] | None = None,
+) -> WorkflowStepResult:
+    """Build a failed step result for a pre-step save/snapshot failure."""
+    error: dict[str, Any] = {
+        "message": message,
+        "error_type": error_type,
+        "pre_step": True,
+        "failure_kind": "pre_step",
+    }
+    if isinstance(cause, Mapping):
+        if cause.get("error_code") is not None:
+            error["error_code"] = cause["error_code"]
+        if cause.get("error_type") is not None:
+            error["underlying_error_type"] = cause["error_type"]
+    return WorkflowStepResult(
+        step_index=index,
+        operation=step.operation,
+        label=step.label,
+        status="failed",
+        ok=False,
+        result=None,
+        error=error,
+        recovery={
+            "attempted": False,
+            "target_revision": None,
+            "restoration_ok": False,
+            "validation_ok": False,
+            "preservation_snapshot_revision": None,
+            "error": message,
+        },
+        failure_kind="pre_step",
+        geometry=None,
+    )
+
 
 #: Maximum number of per-object summaries included in a snapshot.
 MAX_SNAPSHOT_OBJECTS = 50
@@ -359,14 +604,43 @@ def execute_workflow(
     steps are recorded as skipped and not executed.
 
     When a step has ``recover_on_failure=True``, the step first saves the document
-    and creates a pre-step snapshot. If the operation then fails, that exact
-    snapshot is restored and verified. Recovery only triggers for operation
-    failures (not validation/inspection failures). A recovered step has
-    ``status="recovered"`` and ``ok=True`` but is not counted in
-    ``completed_steps``. The overall workflow status is ``"recovered"`` if at
-    least one step was recovered and no later steps failed; otherwise
-    ``"completed"`` if all steps completed, or ``"failed"`` if any step failed
-    without recovery.
+    and creates a pre-step snapshot. If the operation then fails, including a
+    strict geometric postcondition failure, that exact snapshot is restored and
+    verified. Recovery only triggers for operation failures (not validation or
+    inspection failures). A recovered step has ``status="recovered"`` and
+    ``ok=True`` but is not counted in ``completed_steps``. The overall workflow
+    status is ``"recovered"`` if at least one step was recovered and no later
+    steps failed; otherwise ``"completed"`` if all steps completed, or
+    ``"failed"`` if any step failed without recovery.
+
+    Operation results may be delivered either as ``ok=False`` envelopes or as
+    raised exceptions (the production ``DirectBackend`` path raises
+    ``FreeCadOperationError``). Both are normalized into structured errors that
+    preserve ``error_code``/``error_type``/``stage``/``request_id``/``details``,
+    so geometry failures keep their structured codes through the workflow and
+    through counters. Pre-step save/snapshot failures and restore failures are
+    captured as step failures instead of propagating.
+
+    Each step result includes ``failure_kind`` (``execution``, ``geometry``,
+    ``validation``, ``inspection``, or ``pre_step``; ``"recovery"`` is reserved
+    for workflow-internal recovery orchestration failures and is not currently
+    produced) and, when the operation reports it, normalized ``geometry``
+    information/warnings. The workflow result includes counters for
+    executed/skipped/recovered steps and separates operation failures into
+    execution and geometry failures, plus warning and no-effect step counts.
+    Warning/no-effect counts are based on the operation's reported geometry and
+    are applied to every executed step regardless of final status (completed,
+    recovered, or failed), so they stay consistent across paths. Recovery
+    restores the exact pre-step snapshot and never re-executes a step with
+    modified parameters; with ``recovery_action="stop"`` all remaining steps
+    are recorded as skipped (and counted) before the workflow ends.
+
+    Revision/persistence invariant: a rejected operation itself never saves,
+    recomputes, or writes workspace metadata, so without recovery the document
+    revision is unchanged. With recovery, the explicit pre-step save and the
+    existing ``restore_snapshot`` behavior (which preserves the current state
+    and advances the revision by one, per its contract) are the only revision
+    changes; they are attributable to recovery, not to the rejected operation.
     """
     try:
         normalized_doc = _normalized_document_id(document_id)
@@ -391,29 +665,28 @@ def execute_workflow(
     completed_steps = 0
     any_recovered = False
     actual_failure = False  # True if a step genuinely failed (not recovery stop)
+    executed_steps = 0
+    skipped_steps = 0
+    recovered_steps = 0
+    operation_failures = 0
+    execution_failures = 0
+    geometry_failures = 0
+    warning_steps = 0
+    no_effect_steps = 0
 
     for idx, step in enumerate(steps):
         if failed:
             step_results.append(
-                WorkflowStepResult(
-                    step_index=idx,
-                    operation=step.operation,
-                    label=step.label,
-                    status="skipped",
-                    ok=False,
-                    result=None,
-                    error={
-                        "message": "skipped due to earlier workflow step failure",
-                        "error_type": "SkippedStep",
-                    },
-                    inspection=None,
-                    validation=None,
-                    artifact_ref=None,
-                    state_ref=None,
-                    recovery=None,
+                _skipped_step_result(
+                    step,
+                    idx,
+                    reason="skipped due to earlier workflow step failure",
                 )
             )
+            skipped_steps += 1
             continue
+
+        executed_steps += 1
 
         # Build effective params with consistent workflow document/workspace context.
         params = dict(step.parameters or {})
@@ -430,8 +703,15 @@ def execute_workflow(
                     status="failed",
                     ok=False,
                     result=None,
-                    error={"message": msg, "error_type": "ValueError"},
+                    error={
+                        "message": msg,
+                        "error_type": "ValueError",
+                        "pre_step": True,
+                        "failure_kind": "pre_step",
+                    },
                     recovery=None,
+                    failure_kind="pre_step",
+                    geometry=None,
                 )
             )
             failed = True
@@ -462,8 +742,12 @@ def execute_workflow(
                     error={
                         "message": f"unknown or non-allowlisted operation: {step.operation!r}",
                         "error_type": "UnknownOperation",
+                        "pre_step": True,
+                        "failure_kind": "pre_step",
                     },
                     recovery=None,
+                    failure_kind="pre_step",
+                    geometry=None,
                 )
             )
             failed = True
@@ -474,28 +758,26 @@ def execute_workflow(
         pre_step_snapshot_revision: int | None = None
         if step.recover_on_failure:
             # 1. Save the document to ensure current live state is persisted.
-            save_result = op_runner("save_document", {"document_id": normalized_doc, "workspace": ws_arg})
+            save_error: dict[str, Any] | None = None
+            try:
+                save_result: Any = op_runner(
+                    "save_document", {"document_id": normalized_doc, "workspace": ws_arg}
+                )
+            except Exception as exc:  # noqa: BLE001
+                save_result = None
+                save_error = _exception_to_error(exc)
             if not _result_ok(save_result):
+                cause = save_error if isinstance(save_error, Mapping) else None
+                message = "pre-step save failed"
+                if cause is not None:
+                    message = f"pre-step save failed: {cause.get('message', 'unknown error')}"
                 step_results.append(
-                    WorkflowStepResult(
-                        step_index=idx,
-                        operation=step.operation,
-                        label=step.label,
-                        status="failed",
-                        ok=False,
-                        result=None,
-                        error={
-                            "message": f"pre-step save failed: {save_result.get('error', 'unknown error')}",
-                            "error_type": "PreStepSaveFailed",
-                        },
-                        recovery={
-                            "attempted": False,
-                            "target_revision": None,
-                            "restoration_ok": False,
-                            "validation_ok": False,
-                            "preservation_snapshot_revision": None,
-                            "error": "pre-step save failed",
-                        },
+                    _pre_step_failure(
+                        step,
+                        idx,
+                        message=message,
+                        error_type="PreStepSaveFailed",
+                        cause=cause,
                     )
                 )
                 failed = True
@@ -503,28 +785,26 @@ def execute_workflow(
                 continue
 
             # 2. Create a snapshot at the new persisted revision.
-            snapshot_result = op_runner("create_snapshot", {"document_id": normalized_doc, "workspace": ws_arg})
+            snapshot_error: dict[str, Any] | None = None
+            try:
+                snapshot_result: Any = op_runner(
+                    "create_snapshot", {"document_id": normalized_doc, "workspace": ws_arg}
+                )
+            except Exception as exc:  # noqa: BLE001
+                snapshot_result = None
+                snapshot_error = _exception_to_error(exc)
             if not _result_ok(snapshot_result):
+                cause = snapshot_error if isinstance(snapshot_error, Mapping) else None
+                message = "pre-step snapshot failed"
+                if cause is not None:
+                    message = f"pre-step snapshot failed: {cause.get('message', 'unknown error')}"
                 step_results.append(
-                    WorkflowStepResult(
-                        step_index=idx,
-                        operation=step.operation,
-                        label=step.label,
-                        status="failed",
-                        ok=False,
-                        result=None,
-                        error={
-                            "message": f"pre-step snapshot failed: {snapshot_result.get('error', 'unknown error')}",
-                            "error_type": "PreStepSnapshotFailed",
-                        },
-                        recovery={
-                            "attempted": False,
-                            "target_revision": None,
-                            "restoration_ok": False,
-                            "validation_ok": False,
-                            "preservation_snapshot_revision": None,
-                            "error": "pre-step snapshot failed",
-                        },
+                    _pre_step_failure(
+                        step,
+                        idx,
+                        message=message,
+                        error_type="PreStepSnapshotFailed",
+                        cause=cause,
                     )
                 )
                 failed = True
@@ -532,10 +812,54 @@ def execute_workflow(
                 continue
 
             # 3. Capture the exact revision from the snapshot creation response.
-            pre_step_snapshot_revision = snapshot_result.get("result", {}).get("revision")
-            if pre_step_snapshot_revision is None:
-                # Fallback: try to get from top-level if structure differs
-                pre_step_snapshot_revision = snapshot_result.get("revision")
+            snapshot_payload = (
+                snapshot_result.get("result")
+                if isinstance(snapshot_result, Mapping)
+                else None
+            )
+            raw_revision: Any = None
+            if isinstance(snapshot_payload, Mapping):
+                raw_revision = snapshot_payload.get("revision")
+            if raw_revision is None and isinstance(snapshot_result, Mapping):
+                raw_revision = snapshot_result.get("revision")
+
+            # Accept only a non-bool, non-negative integer revision. Float,
+            # boolean, string, and other invalid types fail closed so a
+            # mutating operation cannot execute without a restoration target
+            # accepted by the restore runner.
+            if isinstance(raw_revision, bool) or not isinstance(raw_revision, int):
+                pre_step_snapshot_revision: int | None = None
+            elif raw_revision < 0:
+                pre_step_snapshot_revision = raw_revision
+            else:
+                pre_step_snapshot_revision = raw_revision
+
+            if pre_step_snapshot_revision is None or pre_step_snapshot_revision < 0:
+                # A successful snapshot without a usable (non-negative integer)
+                # revision cannot provide the exact restoration target, so fail
+                # closed instead of executing without recovery.
+                if pre_step_snapshot_revision is None:
+                    message = (
+                        "pre-step snapshot failed: snapshot response did not "
+                        "include a revision"
+                    )
+                else:
+                    message = (
+                        "pre-step snapshot failed: snapshot response reported a "
+                        f"negative revision ({pre_step_snapshot_revision})"
+                    )
+                step_results.append(
+                    _pre_step_failure(
+                        step,
+                        idx,
+                        message=message,
+                        error_type="PreStepSnapshotFailed",
+                        cause=snapshot_result if isinstance(snapshot_result, Mapping) else None,
+                    )
+                )
+                failed = True
+                actual_failure = True
+                continue
 
         # Execute operation via existing execution path.
         op_result: dict[str, Any] | None = None
@@ -548,24 +872,39 @@ def execute_workflow(
             if "ok" in op_result:
                 operation_succeeded = bool(op_result.get("ok"))
                 if not operation_succeeded:
-                    op_error = op_result.get("error", {"message": "operation failed", "error_type": "OperationFailed"})
+                    op_error = _failure_error_payload(op_result)
         except Exception as exc:  # noqa: BLE001
             operation_succeeded = False
-            op_error = {"message": str(exc), "error_type": type(exc).__name__}
+            op_error = _exception_to_error(exc)
             op_result = None
+
+        # Central warning/no-effect accounting for every step that actually
+        # executed the operation (completed, recovered, or failed).  Counts are
+        # based on the operation's reported geometry payload, independent of
+        # the step's final status, so counters stay consistent across paths.
+        step_geometry = _extract_geometry_payload(op_result)
+        if _has_no_effect_warning(step_geometry):
+            no_effect_steps += 1
+        if _has_geometry_warnings(step_geometry):
+            warning_steps += 1
 
         # Recovery path: only for operation failures when recover_on_failure is True.
         recovery_info: dict[str, Any] | None = None
         if not operation_succeeded and step.recover_on_failure and pre_step_snapshot_revision is not None:
             # Attempt recovery by restoring the pre-step snapshot.
-            restore_result = op_runner(
-                "restore_snapshot",
-                {"document_id": normalized_doc, "revision": pre_step_snapshot_revision, "workspace": ws_arg},
-            )
+            restore_error: dict[str, Any] | None = None
+            try:
+                restore_result: Any = op_runner(
+                    "restore_snapshot",
+                    {"document_id": normalized_doc, "revision": pre_step_snapshot_revision, "workspace": ws_arg},
+                )
+            except Exception as exc:  # noqa: BLE001
+                restore_result = None
+                restore_error = _exception_to_error(exc)
             restoration_ok = _result_ok(restore_result)
             validation_ok = False
             preservation_rev = None
-            recovery_error = None
+            recovery_error: str | None = None
 
             if restoration_ok:
                 # restore_snapshot already performs internal reopen validation.
@@ -599,12 +938,24 @@ def execute_workflow(
                     validation_ok = False
                     recovery_error = f"post-recovery verification error: {exc}"
 
-                preservation_snapshot = restore_result.get("result", {}).get("preservation_snapshot")
-                if preservation_snapshot:
-                    preservation_rev = preservation_snapshot.get("revision")
+                if isinstance(restore_result, Mapping):
+                    preservation_snapshot = None
+                    for candidate in (restore_result.get("result"), restore_result):
+                        if isinstance(candidate, Mapping) and isinstance(
+                            candidate.get("preservation_snapshot"), Mapping
+                        ):
+                            preservation_snapshot = candidate["preservation_snapshot"]
+                            break
+                    if isinstance(preservation_snapshot, Mapping):
+                        preservation_rev = _to_int(preservation_snapshot.get("revision"))
 
             if not restoration_ok:
-                recovery_error = restore_result.get("error", "restore failed")
+                if restore_error is not None:
+                    recovery_error = restore_error.get("message", "restore failed")
+                elif isinstance(restore_result, Mapping):
+                    recovery_error = restore_result.get("error", "restore failed")
+                else:
+                    recovery_error = "restore failed"
 
             recovery_info = {
                 "attempted": True,
@@ -613,11 +964,19 @@ def execute_workflow(
                 "validation_ok": validation_ok,
                 "preservation_snapshot_revision": preservation_rev,
                 "error": recovery_error,
+                "failure_kind": _classify_operation_failure(op_error),
+                "original_error_code": _error_code(op_error),
             }
 
             if restoration_ok and validation_ok:
                 # Recovery successful: mark as recovered, do not count as completed.
                 any_recovered = True
+                recovered_steps += 1
+                operation_failures += 1
+                if recovery_info["failure_kind"] == "geometry":
+                    geometry_failures += 1
+                else:
+                    execution_failures += 1
                 step_results.append(
                     WorkflowStepResult(
                         step_index=idx,
@@ -626,49 +985,44 @@ def execute_workflow(
                         status="recovered",
                         ok=True,
                         result=op_result,  # Original failed operation result
-                        error=op_error,    # Preserve original operation error
+                        error=_error_with_flags(
+                            op_error,
+                            operation_succeeded=False,
+                            failure_kind=recovery_info["failure_kind"],
+                        ),
                         inspection=None,
                         validation=None,
                         artifact_ref=None,
                         state_ref=None,
                         recovery=recovery_info,
+                        failure_kind=recovery_info["failure_kind"],
+                        geometry=step_geometry,
                     )
                 )
                 # Handle recovery_action: stop (default) or continue to next step.
                 if step.recovery_action == "stop":
                     # Stop workflow after successful recovery; do not mark as actual failure.
-                    # Subsequent steps will be skipped.
+                    # Remaining steps are skipped and not executed.
                     failed = True
-                    stop_after_recovery = True
-                else:
-                    stop_after_recovery = False
-                if stop_after_recovery:
-                    # Mark remaining steps as skipped
                     for remaining_idx in range(idx + 1, len(steps)):
                         remaining_step = steps[remaining_idx]
                         step_results.append(
-                            WorkflowStepResult(
-                                step_index=remaining_idx,
-                                operation=remaining_step.operation,
-                                label=remaining_step.label,
-                                status="skipped",
-                                ok=False,
-                                result=None,
-                                error={
-                                    "message": "skipped due to earlier workflow step recovery (stop)",
-                                    "error_type": "SkippedStep",
-                                },
-                                inspection=None,
-                                validation=None,
-                                artifact_ref=None,
-                                state_ref=None,
-                                recovery=None,
+                            _skipped_step_result(
+                                remaining_step,
+                                remaining_idx,
+                                reason="skipped due to earlier workflow step recovery (stop)",
                             )
                         )
+                        skipped_steps += 1
                     break
                 continue
             else:
                 # Recovery failed: mark step as failed with recovery details.
+                operation_failures += 1
+                if recovery_info["failure_kind"] == "geometry":
+                    geometry_failures += 1
+                else:
+                    execution_failures += 1
                 step_results.append(
                     WorkflowStepResult(
                         step_index=idx,
@@ -677,17 +1031,21 @@ def execute_workflow(
                         status="failed",
                         ok=False,
                         result=op_result,
-                        error={
-                            "message": op_error.get("message", "operation failed") if op_error else "operation failed",
-                            "error_type": op_error.get("error_type", "OperationFailed") if op_error else "OperationFailed",
-                            "recovery_failed": True,
-                            "recovery_error": recovery_error,
-                        },
+                        error=_error_with_flags(
+                            op_error,
+                            operation_succeeded=False,
+                            recovery_failed=True,
+                            recovery_error=recovery_error,
+                            failure_kind=recovery_info["failure_kind"],
+                            original_failure_kind=recovery_info["failure_kind"],
+                        ),
                         inspection=None,
                         validation=None,
                         artifact_ref=None,
                         state_ref=None,
                         recovery=recovery_info,
+                        failure_kind=recovery_info["failure_kind"],
+                        geometry=step_geometry,
                     )
                 )
                 failed = True
@@ -802,6 +1160,12 @@ def execute_workflow(
         # Determine step outcome.
         if not operation_succeeded:
             # Operation failed and no recovery (or recovery not enabled).
+            failure_kind: WorkflowFailureKind = _classify_operation_failure(op_error)
+            operation_failures += 1
+            if failure_kind == "geometry":
+                geometry_failures += 1
+            else:
+                execution_failures += 1
             step_results.append(
                 WorkflowStepResult(
                     step_index=idx,
@@ -810,15 +1174,18 @@ def execute_workflow(
                     status="failed",
                     ok=False,
                     result=op_result,
-                    error={
-                        "message": op_error.get("message", "operation failed") if op_error else "operation failed",
-                        "error_type": op_error.get("error_type", "OperationFailed") if op_error else "OperationFailed",
-                    },
+                    error=_error_with_flags(
+                        op_error,
+                        operation_succeeded=False,
+                        failure_kind=failure_kind,
+                    ),
                     inspection=None,
                     validation=None,
                     artifact_ref=None,
                     state_ref=None,
                     recovery=recovery_info,
+                    failure_kind=failure_kind,
+                    geometry=step_geometry,
                 )
             )
             failed = True
@@ -832,6 +1199,8 @@ def execute_workflow(
                 if validation_failed
                 else (inspection_payload or {}).get("error")
             )
+            failure_kind: WorkflowFailureKind = "validation" if validation_failed else "inspection"
+            geometry = step_geometry
             step_results.append(
                 WorkflowStepResult(
                     step_index=idx,
@@ -847,14 +1216,17 @@ def execute_workflow(
                             "ValidationAfterError" if validation_failed else "InspectionAfterError",
                         ),
                         "operation_succeeded": operation_succeeded,
-"validation_failed": validation_failed,
+                        "validation_failed": validation_failed,
                         "inspection_failed": inspection_failed,
+                        "failure_kind": failure_kind,
                     },
                     inspection=inspection_payload,
                     validation=validation_payload,
                     artifact_ref=artifact_ref,
                     state_ref=state_ref,
                     recovery=None,
+                    failure_kind=failure_kind,
+                    geometry=geometry,
                 )
             )
             failed = True
@@ -862,6 +1234,7 @@ def execute_workflow(
             continue
 
         # Step completed successfully.
+        geometry = step_geometry
         step_results.append(
             WorkflowStepResult(
                 step_index=idx,
@@ -876,6 +1249,8 @@ def execute_workflow(
                 artifact_ref=artifact_ref,
                 state_ref=state_ref,
                 recovery=None,
+                failure_kind=None,
+                geometry=geometry,
             )
         )
         completed_steps += 1
@@ -916,6 +1291,14 @@ def execute_workflow(
         workspace_root=workspace_root,
         total_steps=len(steps),
         completed_steps=completed_steps,
+        executed_steps=executed_steps,
+        skipped_steps=skipped_steps,
+        recovered_steps=recovered_steps,
+        operation_failures=operation_failures,
+        execution_failures=execution_failures,
+        geometry_failures=geometry_failures,
+        warning_steps=warning_steps,
+        no_effect_steps=no_effect_steps,
         steps=step_results,
         error=top_error,
         artifact_ref=final_artifact,

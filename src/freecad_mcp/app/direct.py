@@ -6,6 +6,7 @@ import math
 from typing import Any
 
 from freecad_mcp.freecad_bridge import FreeCadOperationError
+from freecad_mcp.freecad_bridge.errors import resolve_error_code
 from freecad_mcp.freecad_bridge.runner import MAX_POLYGON_SIDES
 
 from .contracts import BackendStatus, BuildRequest, BuildResult
@@ -1178,9 +1179,13 @@ class DirectBackend:
                         req_id = None
                         stage = None
                         details = None
+                    # A top-level envelope error_code is authoritative when the
+                    # nested error object omits it (alternate envelope producers).
+                    error_code = resolve_error_code(error, result)
                     raise FreeCadOperationError(
                         message,
                         error_type=error_type,
+                        error_code=error_code,
                         request_id=req_id,
                         stage=stage,
                         details=details,

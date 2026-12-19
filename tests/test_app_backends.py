@@ -60,6 +60,48 @@ def test_direct_rejects_bridge_failures(payload: object, error_type: str) -> Non
     assert str(excinfo.value)
 
 
+def test_direct_uses_top_level_error_code_when_nested_error_omits_it() -> None:
+    executor = Mock()
+    executor.run.return_value = {
+        "ok": False,
+        "error": {"type": "BooleanHandler", "message": "boolean_cut removed no material"},
+        "error_code": "BOOLEAN_NO_EFFECT",
+    }
+    with pytest.raises(FreeCadOperationError) as excinfo:
+        DirectBackend(executor).execute(BuildRequest("boolean_cut"))
+    assert excinfo.value.error_code == "BOOLEAN_NO_EFFECT"
+
+
+def test_direct_prefers_nested_error_code_over_top_level() -> None:
+    executor = Mock()
+    executor.run.return_value = {
+        "ok": False,
+        "error": {
+            "type": "BooleanHandler",
+            "message": "empty result",
+            "error_code": "BOOLEAN_EMPTY_RESULT",
+        },
+        "error_code": "BOOLEAN_NO_EFFECT",
+    }
+    with pytest.raises(FreeCadOperationError) as excinfo:
+        DirectBackend(executor).execute(BuildRequest("boolean_cut"))
+    assert excinfo.value.error_code == "BOOLEAN_EMPTY_RESULT"
+
+
+def test_resolve_error_code_falls_back_to_top_level_envelope() -> None:
+    from freecad_mcp.freecad_bridge.errors import resolve_error_code
+
+    assert resolve_error_code(None, {"error_code": "BOOLEAN_NO_EFFECT"}) == "BOOLEAN_NO_EFFECT"
+    assert resolve_error_code({"message": "x"}, {"error_code": "BOOLEAN_NO_EFFECT"}) == "BOOLEAN_NO_EFFECT"
+    assert resolve_error_code(
+        {"error_code": "BOOLEAN_EMPTY_RESULT"},
+        {"error_code": "BOOLEAN_NO_EFFECT"},
+    ) == "BOOLEAN_EMPTY_RESULT"
+    assert resolve_error_code(None, None) is None
+    # Non-string nested codes are ignored; a valid top-level code still applies.
+    assert resolve_error_code({"error_code": 123}, {"error_code": "BOOLEAN_NO_EFFECT"}) == "BOOLEAN_NO_EFFECT"
+
+
 def test_direct_wraps_unexpected_executor_error() -> None:
     executor = Mock()
     executor.run.side_effect = RuntimeError("disconnected")

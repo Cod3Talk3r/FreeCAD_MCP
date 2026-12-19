@@ -32,6 +32,7 @@ from .errors import (
     FreeCadOperationError,
     FreeCadResponseError,
     FreeCadTimeoutError,
+    resolve_error_code,
 )
 from .process_tree import run_with_job_object, solver_cancel_signal_name, win32_available
 from .runner import OP_GET_VERSION, OP_PING
@@ -470,9 +471,13 @@ class FreeCadBridge:
                 env_request_id = request_id
                 stage = None
                 details = _bound_details(None, stdout_tail=stdout_tail, stderr_tail=stderr_tail)
+            # A top-level envelope error_code is authoritative when the nested
+            # error object omits it (alternate envelope producers).
+            error_code = resolve_error_code(error, envelope)
             raise FreeCadOperationError(
                 message,
                 error_type=error_type,
+                error_code=error_code,
                 request_id=env_request_id,
                 stage=stage,
                 details=details,

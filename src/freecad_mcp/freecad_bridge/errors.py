@@ -64,6 +64,27 @@ class FreeCadResponseError(FreeCadBridgeError):
         self.stderr = stderr
 
 
+def resolve_error_code(
+    error: Mapping[str, Any] | None,
+    envelope: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return the most specific structured error code for a failed operation.
+
+    Prefers the code nested in ``error`` and falls back to a top-level
+    ``error_code`` on the response envelope. Non-string values are ignored so
+    malformed metadata cannot overwrite a valid code.
+    """
+    if isinstance(error, Mapping):
+        code = error.get("error_code")
+        if isinstance(code, str):
+            return code
+    if isinstance(envelope, Mapping):
+        top = envelope.get("error_code")
+        if isinstance(top, str):
+            return top
+    return None
+
+
 class FreeCadOperationError(FreeCadBridgeError):
     """FreeCAD reported a structured failure for the requested operation."""
 
@@ -72,12 +93,14 @@ class FreeCadOperationError(FreeCadBridgeError):
         message: str,
         *,
         error_type: str = "Error",
+        error_code: str | None = None,
         request_id: str | None = None,
         stage: str | None = None,
         details: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.error_type = error_type
+        self.error_code = error_code
         self.request_id = request_id
         self.stage = stage
         self.details = details
