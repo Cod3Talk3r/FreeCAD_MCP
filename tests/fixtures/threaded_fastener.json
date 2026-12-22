@@ -1,0 +1,35 @@
+{
+  "goals": {
+    "Head": {"features": [{"kind": "base_hex", "params": {"r": 9, "h": 8}}], "scale": 18},
+    "Shaft": {"features": [{"kind": "base_cyl", "params": {"r": 4.4, "h": 28}}], "scale": 28},
+    "DrilledNut": {"features": [{"kind": "base_hex", "params": {"r": 9, "h": 8}}, {"kind": "hole", "params": {"r": 4.6, "x": 0, "y": 0}}], "scale": 18}
+  },
+  "method_a": [
+    {"operation": "create_sketch", "parameters": {"sketch_name": "HeadSketch"}},
+    {"operation": "sketch_add_regular_polygon", "parameters": {"sketch_name": "HeadSketch", "radius": 9, "sides": 6}},
+    {"operation": "sketch_pad", "parameters": {"sketch_name": "HeadSketch", "length": 8, "body_name": "Head", "pad_name": "HeadPad"}},
+    {"operation": "create_cylinder", "parameters": {"object_name": "Shaft", "radius": 4.4, "height": 28}},
+    {"operation": "create_sketch", "parameters": {"sketch_name": "NutSketch"}},
+    {"operation": "sketch_add_regular_polygon", "parameters": {"sketch_name": "NutSketch", "radius": 9, "sides": 6}},
+    {"operation": "sketch_pad", "parameters": {"sketch_name": "NutSketch", "length": 8, "body_name": "NutBlank", "pad_name": "NutPad"}},
+    {"operation": "create_cylinder", "parameters": {"object_name": "Bore", "radius": 4.6, "height": 8}},
+    {"operation": "boolean_cut", "parameters": {"base_object": "NutBlank", "tool_object": "Bore", "result_name": "DrilledNut", "validation_mode": "strict"}}
+  ],
+  "finish": [
+    {"operation": "boolean_fuse", "parameters": {"base_object": "HeadPad", "tool_object": "Shaft", "result_name": "BoltCore", "validation_mode": "strict"}},
+    {"operation": "tubular_coil", "parameters": {"object_name": "ExternalRidge", "coil_radius": 4.45, "tube_radius": 0.08, "num_turns": 14, "pitch": 2}},
+    {"operation": "boolean_fuse", "parameters": {"base_object": "Shaft", "tool_object": "ExternalRidge", "result_name": "ShaftThreaded", "validation_mode": "strict"}},
+    {"operation": "boolean_fuse", "parameters": {"base_object": "HeadPad", "tool_object": "ShaftThreaded", "result_name": "Bolt", "validation_mode": "strict"}},
+    {"operation": "freecad_sweep_wire", "parameters": {"spine_type": "helix", "helix_radius": 4.7, "helix_pitch": 3, "helix_height": 9, "diameter": 1.0, "object_name": "InternalGrooveTool"}},
+    {"operation": "boolean_cut", "parameters": {"base_object": "DrilledNut", "tool_object": "InternalGrooveTool", "result_name": "Nut", "validation_mode": "strict"}},
+    {"operation": "set_placement", "parameters": {"object_name": "Nut", "x": 0, "y": 0, "z": 20}}
+  ],
+  "baseline": {
+    "volumes_mm3": {"BoltCore": 2899.978060, "DrilledNut": 1151.744581, "Bolt": 2904.935223, "Nut": 1112.037036},
+    "volume_abs_tol_mm3": 0.001,
+    "interference_mm3": [0.0, 0.0, 0.0, 0.0, 0.0],
+    "interference_abs_tol_mm3": 0.001,
+    "motion_angles_deg": [0, 90, 180, 270, 360],
+    "assembly_accepted": true
+  }
+}
