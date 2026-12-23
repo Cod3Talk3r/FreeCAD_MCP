@@ -1,14 +1,30 @@
-# Taiga-S1 integration (historical M5–M7 work)
+# Taiga-S1 integration
 
-This note records what was verified about **Taiga-S1**, how it relates to this
-project, and the isolated runtime integrated in Milestone 6.
+This document describes the current Taiga-S1 integration in FreeCAD_MCP: what
+tools exist, how they behave, which environment variables they need, and where
+the external Taiga-S1 runtime boundary lies.
 
-**Decision:** Taiga-S1 is optional and isolated. The project has isolated status,
-scoring, and an Expert-driven `taiga_build` FreeCAD child workflow. A general
-interactive Method B loop that captures live state, enumerates actions, executes
-each selected action through typed MCP operations and feeds back fresh state
-remains deferred. Do not adopt Taiga's persistent worker or socket server as a
-shortcut around the project's explicit operation and process boundaries.
+## Overview
+
+Taiga-S1 is an external, optional integration. FreeCAD_MCP does **not** host,
+bundle, install, or implement the Taiga-S1 runtime. The Taiga-S1 package
+(`freecad_s1`), PyTorch, model weights, and a separate Python interpreter must
+be obtained and installed locally by the user. FreeCAD_MCP only invokes them
+through isolated child processes, never importing FreeCAD, Torch, or Taiga in
+the MCP server process.
+
+Five MCP tools are registered:
+
+| Tool | Local model required? | What it does |
+| --- | --- | --- |
+| `taiga_status` | No | Reports whether the isolated Taiga runtime is importable, plus interpreter, Python/Torch versions, and local-model directory state. Never loads weights or touches the network. |
+| `taiga_score_actions` | Yes | Scores a non-empty list of candidate FreeCAD action ids for a supplied state and goal using `freecad_s1.Policy.score`. Returns calibrated probabilities. Never executes any action and never fabricates a plan. |
+| `taiga_build` | No | Builds a Taiga-S1 goal in an isolated FreeCAD child process using the verified Expert-driven execution pipeline (feasibility, execution, atomic save, metadata, post-save validation). Requires `FREECAD_MCP_FREECAD_EXECUTABLE` and `FREECAD_MCP_TAIGA_SOURCE`. |
+| `taiga_episode` | Yes | Runs one native Taiga-S1 closed-loop episode (Policy → Action → Executor) through the pinned native runtime. Requires `FREECAD_MCP_FREECAD_EXECUTABLE`, `FREECAD_MCP_TAIGA_SOURCE`, `FREECAD_MCP_TAIGA_PYTHON`, and `FREECAD_MCP_TAIGA_MODEL`. |
+| `taiga_benchmark` | Yes | Runs one native Taiga-S1 benchmark scenario: episode + independent geometry validation (volume/bbox) + save/reopen verification in a fresh FreeCAD process. Same configuration as `taiga_episode`. |
+
+The standard FreeCAD MCP tools work without Taiga-S1. Taiga is optional and its
+absence must not affect Method A (direct agent-to-MCP operation) workflows.
 
 ## Upstream sources
 
@@ -76,7 +92,7 @@ library API above, executed in a single isolated child process per request. The
 FreeCAD bridge and Taiga runtime remain separate; neither is a persistent
 service and neither uses sockets.
 
-## Implemented architecture (Milestone 6)
+## Implemented architecture
 
 ```
 MCP tool (taiga_status / taiga_score_actions)
@@ -84,10 +100,28 @@ MCP tool (taiga_status / taiga_score_actions)
   -> TaigaRuntime (integrations/taiga/runtime.py)
        |  writes request.json, sets FREECAD_MCP_TAIGA_REQUEST / _RESPONSE
        v
-     configured Taiga Python + integrations/taiga/runner.py
+  configured Taiga Python + integrations/taiga/runner.py
        |  lazily imports freecad_s1 and torch, writes response.json
        v
-     TaigaRuntime -> validated result -> typed MCP result
+  TaigaRuntime -> validated result -> typed MCP result
+```
+
+```
+MCP tool (taiga_build)
+  -> TaigaBuildBackend (app/taiga.py)
+  -> BuildRuntime (integrations/taiga/build.py)
+       -> TaigaChildRunner (integrations/taiga/child.py)
+            -> FreeCAD child (freecadcmd) with freecad_s1 importable
+                 |  Expert-driven build: feasibility + execution + save + validate
+```
+
+```
+MCP tool (taiga_episode / taiga_benchmark)
+  -> EpisodeRuntime (integrations/taiga/episode.py)
+  -> TaigaRuntime (integrations/taiga/runtime.py)
+       -> configured Taiga Python + integrations/taiga/runner.py
+            -> freecad_s1 Policy + native Worker/HeadlessSession
+                 |  Policy → Action → Executor closed-loop episode
 ```
 
 Key properties:
@@ -104,7 +138,9 @@ Key properties:
   `model.safetensors`. A Hugging Face repository id is rejected; nothing is
   downloaded.
 - **Bounded.** Each operation has a timeout (default 120 s,
-  `FREECAD_MCP_TAIGA_TIMEOUT_SECONDS`); the child is killed on expiry.
+  `FREECAD_MCP_TAIGA_TIMEOUT_SECONDS`; build `FREECAD_MCP_TAIGA_BUILD_TIMEOUT_SECONDS`
+  default 120 s; episode `FREECAD_MCP_TAIGA_EPISODE_TIMEOUT_SECONDS` default 300 s);
+  the child is killed on expiry.
 - **Structured results.** Timeouts, crashes, malformed responses, structured
   child errors, and invalid input all map to `UnavailableReason` values instead
   of raw tracebacks.
@@ -122,8 +158,8 @@ Key properties:
 - `PlanningBackend` — a small abstract contract with `status()` and `plan()`.
 
 `UnavailableReason` includes `NOT_INSTALLED`, `MISSING_DEPENDENCY`,
-`INCOMPATIBLE`, `INVALID_REQUEST`, `RUNTIME_CONTEXT_REQUIRED`, plus the M6
-additions `TIMEOUT` and `RUNTIME_ERROR`.
+`INCOMPATIBLE`, `INVALID_REQUEST`, `RUNTIME_CONTEXT_REQUIRED`, plus `TIMEOUT`
+and `RUNTIME_ERROR`.
 
 The module imports only the standard library. It never imports FreeCAD, Torch,
 or Taiga.
@@ -167,14 +203,53 @@ functions map those errors to `UnavailableReason`.
    the runtime is available. It never fabricates a plan or claims that one was
    generated.
 
+### `integrations/taiga/build.py`
+
+Parent-side Build Runtime contract for `taiga_build`. Validates the goal,
+orchestrates an injected child runner (`TaigaChildRunner`), and maps the child
+response to a structured `BuildResult` (`ok`, `status`, `result`, `error`,
+`error_type`). The child performs Expert-driven feasibility, execution, atomic
+save, metadata writing, and in-child post-save validation.
+
+### `integrations/taiga/child.py`
+
+`TaigaChildRunner` launches an isolated FreeCAD console child (`freecadcmd`)
+with `FREECAD_MCP_TAIGA_SOURCE` on `PYTHONPATH` so `freecad_s1` is importable.
+It writes a request payload, runs the child, reads the response, and tears down
+the process tree on completion or timeout.
+
+### `integrations/taiga/episode.py`
+
+`EpisodeRuntime` wraps `TaigaRuntime.run` to execute one native Taiga-S1
+closed-loop episode. It passes `freecad_executable`, `taiga_source`,
+`taiga_model`, `device`, and optional `save_path` to the child. The native step
+budget is authoritative; the child runs Policy → Action → Executor through
+`freecad_s1` `Worker`/`HeadlessSession` and returns a structured `EpisodeResult`.
+
+### `integrations/taiga/benchmark.py`
+
+`run_benchmark_scenario` orchestrates one `taiga_benchmark` scenario:
+
+1. Resolve an isolated artifact path inside the workspace.
+2. Run the native episode via `taiga_episode` with `save_path` set.
+3. Independently validate the final-state geometry against expected
+   volume/bounding-box values.
+4. If the artifact was written, run `validate_reopen` in a fresh FreeCAD process
+   via the existing bridge.
+5. Classify the result: `geometry_success`, `geometry_quality_failure`,
+   `model_failure`, `runtime_failure`, `invalid_goal`, or `save_reopen_failure`.
+
 ## Configuration
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `FREECAD_MCP_TAIGA_PYTHON` | unset | Explicit Python interpreter containing `freecad_s1` and its dependencies. No fallback. |
-| `FREECAD_MCP_TAIGA_TIMEOUT_SECONDS` | `120` | Per-operation timeout in seconds; must be positive. |
-| `FREECAD_MCP_TAIGA_MODEL` | unset | Local model directory containing `config.json` and `model.safetensors`. Required for scoring. |
+| `FREECAD_MCP_TAIGA_PYTHON` | unset | Explicit Python interpreter containing `freecad_s1` and its dependencies. Required for `taiga_score_actions`, `taiga_episode`, `taiga_benchmark`. No fallback. |
+| `FREECAD_MCP_TAIGA_SOURCE` | unset | Directory that makes `freecad_s1` importable (source checkout or installed package directory). Required for `taiga_build`, `taiga_episode`, `taiga_benchmark`. No fallback. |
+| `FREECAD_MCP_TAIGA_MODEL` | unset | Local model directory containing `config.json` and `model.safetensors`. Required for scoring (`taiga_score_actions`, `taiga_episode`, `taiga_benchmark`). No fallback. |
 | `FREECAD_MCP_TAIGA_DEVICE` | `cpu` | Device string passed to Taiga's model loader. |
+| `FREECAD_MCP_TAIGA_TIMEOUT_SECONDS` | `120` | Per-operation timeout for `taiga_status`/`taiga_score_actions`. Must be positive. |
+| `FREECAD_MCP_TAIGA_BUILD_TIMEOUT_SECONDS` | `120` | Per-build timeout for `taiga_build`. Must be positive. |
+| `FREECAD_MCP_TAIGA_EPISODE_TIMEOUT_SECONDS` | `300` | Per-episode timeout for `taiga_episode`/`taiga_benchmark`. Must be positive. |
 
 Taiga and Torch are **not** project dependencies, and `uv sync` does not install
 them. Set `FREECAD_MCP_TAIGA_PYTHON` to a separate environment where they are
@@ -183,15 +258,47 @@ local directory; this project never downloads them.
 
 ## MCP tools
 
-- **`taiga_status`** — reports runtime availability, installed versions,
-  configured interpreter/model, and local-model validation. It never loads
-  weights or touches the network. When Taiga is absent it returns
-  `available=false` with an actionable reason.
-- **`taiga_score_actions`** — accepts JSON `state`, JSON `goal`, and a non-empty
-  list of distinct action ids, then returns validated action/probability pairs.
-  It requires a configured local model and never executes any action.
+### `taiga_status`
 
-Both tools remain usable when Taiga is not installed. Method A is unaffected.
+Reports runtime availability, installed versions, configured interpreter/model,
+and local-model validation. It never loads weights or touches the network. When
+Taiga is absent it returns `available=false` with an actionable reason.
+
+### `taiga_score_actions`
+
+Accepts JSON `state`, JSON `goal`, and a non-empty list of distinct action ids,
+then returns validated action/probability pairs. It requires a configured local
+model and never executes any action.
+
+### `taiga_build`
+
+Builds a Taiga-S1 goal in an isolated FreeCAD child process using the verified
+Expert-driven execution pipeline. Runs feasibility, execution, atomic save,
+metadata, and in-child post-save validation. Requires
+`FREECAD_MCP_FREECAD_EXECUTABLE` and `FREECAD_MCP_TAIGA_SOURCE`. Never imports
+FreeCAD or Torch in the server process. PyTorch, Policy, model weights, and
+scoring are not used.
+
+### `taiga_episode`
+
+Runs one native Taiga-S1 closed-loop episode (Policy → Action → Executor)
+through the pinned native runtime. Requires
+`FREECAD_MCP_FREECAD_EXECUTABLE`, `FREECAD_MCP_TAIGA_SOURCE`,
+`FREECAD_MCP_TAIGA_PYTHON`, and `FREECAD_MCP_TAIGA_MODEL` (local directory).
+Loads the model offline; nothing is downloaded. Never imports FreeCAD or Torch
+in the server process.
+
+### `taiga_benchmark`
+
+Runs one native Taiga-S1 closed-loop episode as a benchmark scenario with
+independent geometry validation and save/reopen verification. Saves the artifact
+to an isolated per-run path inside the workspace, validates the final-state
+geometry against analytically-expected volume/bounding-box values, then reopens
+the saved artifact in a fresh FreeCAD process via the existing `validate_reopen`
+mechanism. Returns a structured result with a classification separating
+model/runtime failures from geometry-quality failures. Requires the same Taiga
+configuration as `taiga_episode`. Never imports FreeCAD or Torch in the server
+process.
 
 ## General interactive Method B: not implemented
 
@@ -209,8 +316,7 @@ The implemented `taiga_build` is a separate, isolated Expert-driven goal build:
 its child performs feasibility and execution, atomically saves an FCStd artifact,
 writes metadata, and reopens/validates the saved artifact. This proves that
 specific build path, not general interactive live-state control or a fair Method
-A/B comparison. The forward roadmap starts at M12; see
-[`docs/ROADMAP.md`](../docs/ROADMAP.md).
+A/B comparison.
 
 ## Guarded iterative skeleton (`integrations/taiga/workflow.py`)
 
@@ -233,6 +339,36 @@ executed. It is a **guarded skeleton**, not a working Method B pipeline:
 It has never been run against real Taiga-S1 weights or FreeCAD. Its tests use
 injected fakes and prove loop mechanics only.
 
+## Direct and Hybrid workflows
+
+The threaded-fastener rebuild test (`tests/test_threaded_fastener.py`) verifies
+two workflows end-to-end through real MCP tools:
+
+- **Direct (Method A):** Build all parts using `run_workflow` with allowlisted
+  operations (`create_sketch`, `sketch_add_regular_polygon`, `sketch_pad`,
+  `create_cylinder`, `boolean_cut`, `boolean_fuse`, `tubular_coil`,
+  `freecad_sweep_wire`, `set_placement`). No Taiga involved.
+- **Hybrid:** Build each part (Head, Shaft, DrilledNut) with `taiga_build`,
+  copy the resulting solid into the main document with `copy_shape`, then run
+  the Method A `finish` steps (fuse, tube/thread, cut, place).
+
+Both workflows conclude with:
+
+- Volume checks against analytically expected values (`inspect_object`).
+- Shape validity and single-solid checks (`shape_diagnostics`).
+- Save/reopen validation (`validate_reopen`).
+- Collision-free sampled-pose checks: the Nut is placed at motion angles
+  0/90/180/270/360 degrees around the bolt axis; `shape_to_shape` reports
+  `intersection_volume_mm3` between Bolt and Nut at each pose, and assembly is
+  accepted only when every interference value is at or below tolerance.
+- A rejected-operation check: an out-of-range boolean cut returns
+  `geometry_failures == 1` and `BOOLEAN_NO_EFFECT`, with no orphaned object
+  left in the document.
+
+This establishes collision-free sampled-pose assembly acceptance only. It does
+**not** establish actual thread engagement, mechanical load-bearing, or any
+engineering-certified fastener validation.
+
 ## Verification in this repository
 
 The default test suite needs no Taiga, Torch, model weights, or network:
@@ -250,9 +386,16 @@ The default test suite needs no Taiga, Torch, model weights, or network:
   state provider, and executor: `Done` termination without execution, fresh
   state capture, partial/malformed score envelopes, timeout mapping, and
   iteration caps. It does not exercise real Taiga or FreeCAD.
+- `tests/test_taiga_build.py` and `tests/test_taiga_build_tool.py` cover the
+  `taiga_build` path.
+- `tests/test_taiga_episode.py` covers the `taiga_episode` path.
+- `tests/test_taiga_benchmark.py` covers the `taiga_benchmark` path.
 - `tests/test_server.py` checks tool registration and structured
   unavailable behaviour.
 - `tests/test_config.py` covers the Taiga settings and invalid values.
+- `tests/test_threaded_fastener.py` covers Direct and Hybrid threaded-fastener
+  rebuilds through real MCP tools (requires FreeCAD console executable;
+  hybrid also requires `FREECAD_MCP_TAIGA_SOURCE`).
 
 `tests/test_taiga_integration.py` is an **optional real-runtime** test. It skips
 unless all of the following hold:

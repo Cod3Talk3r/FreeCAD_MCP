@@ -21,9 +21,13 @@ are historical and are not a second forward roadmap.
 
 Build an extensible CAD automation platform for agents to construct, inspect,
 modify, validate, and manage complex parametric models in FreeCAD 1.1.4. The
-product supports two independent workflows: direct agent-to-MCP operation
-(Method A) and optional Taiga-S1-assisted iterative action selection (Method B).
-The GUI Workbench and dockable panel are deprecated and out of scope.
+product supports direct agent-to-MCP operation (Method A) and optional Taiga-S1
+integration including action scoring (`taiga_score_actions`), Expert-driven
+building (`taiga_build`), and native episode/benchmark execution
+(`taiga_episode`, `taiga_benchmark`). The generic `workflow.py` interactive
+Method B loop is not implemented. The GUI Workbench and dockable panel are
+deprecated and out of scope; no GUI support is planned, required, or an
+acceptance criterion.
 
 The platform separates five kinds of outcomes:
 
@@ -31,8 +35,8 @@ The platform separates five kinds of outcomes:
 2. **Assembly:** parts, links, coordinate systems, joints, and relationships.
 3. **Engineering calculations:** explicit design constraints, sizing, and
    calculations with traceable assumptions.
-4. **Simulation/analysis:** FEM, structural, thermal, CFD, fluid, and heat
-   transfer solving through modular adapters.
+4. **Simulation/analysis:** FEM, structural, thermal, and heat transfer solving
+   through modular adapters. CFD is explicitly deferred.
 5. **Manufacturing/export:** manufacturing-aware checks and exchange/export.
 
 No CAD model, shape-validity result, or successful simulation by itself is a
@@ -76,15 +80,15 @@ Method B today: external agent -> optional Taiga integration/build request
 | Tank and tubular coil workflows | Verified / implemented | Existing `tank`, `tubular_coil`; component-template generalization remains proposed |
 | Boolean Cut, Fuse, Common | Verified / implemented | `_op_boolean_cut`, `_op_boolean_fuse`, `_op_boolean_common`; improve multi-solid/topology diagnostics, not basic boolean availability |
 | Sketch creation and primitive geometry (rectangle, circle, triangle, ellipse, regular/custom polygon), inspect, edit and delete | Verified / implemented | `runner.OPERATIONS`; real 1.1.4 line/ellipse edits preserve geometry identity per project memory |
-| PartDesign Pad, Pocket, Groove, Revolution, Fillet, Chamfer, Linear/Polar Pattern, Mirrored, Thickness | Verified / implemented | Source, MCP schemas and GUI controls. Real FreeCAD evidence exists for core paths and persistence; see historical decisions/tests for property-specific constraints |
+| PartDesign Pad, Pocket, Groove, Revolution, Fillet, Chamfer, Linear/Polar Pattern, Mirrored, Thickness | Verified / implemented | Source, MCP schemas, and integration tests. Real FreeCAD evidence exists for core paths and persistence; see historical decisions/tests for property-specific constraints |
 | Shared app layer and model inspection contracts | Verified / implemented | `app/contracts.py`, `app/direct.py`, `app/inspection.py`; delegates to existing bridge operations |
-| FreeCAD MCP GUI Workbench and dockable panel | Verified / implemented (early, deprecated) | `Mod/freecad_mcp_gui`; broad controls call shared `handle_request`, but tree/selection/assembly/scale UX are missing. GUI development paused; no further GUI work planned. |
-| Optional Taiga status/scoring and `taiga_build` | Verified / implemented with limits | Isolated child, Expert-driven build lifecycle, atomic save and post-save validation. Not a general live interactive controller |
-| Taiga live state/action enumeration/general operation execution | Verified via native worker/session | Native `Worker`/`HeadlessSession` action execution is exercised by the Phase 4B benchmark harness; guarded `workflow.py` remains a skeleton and is not the executed path |
-| Fair Method A/B benchmark | Completed | Method B Phase 4B: 5/5 geometry successes. Method A executed on B1–B5 goals: 5/5 geometry successes. Phase 4C comparison completed; no speed winner declared (timing boundaries differed). See [`m20-phase4b-results.md`](m20-phase4b-results.md). |
+| FreeCAD MCP GUI Workbench and dockable panel | Deprecated / out of scope | `Mod/freecad_mcp_gui` existed in early work; GUI development paused and removed from product scope. No GUI support is planned, required, or an acceptance criterion. |
+| Taiga integration (five tools) | Verified / implemented with limits | `taiga_status` (no model), `taiga_build` (no model, Expert-driven build, atomic save, post-save validation), `taiga_score_actions` (local model required), `taiga_episode` (local model required, native Policy→Action→Executor), `taiga_benchmark` (local model required, episode + independent validation + save/reopen). Not a generic live interactive controller. |
+| Generic workflow.py live-state/action loop | Not implemented | The generic interactive Method B loop in `integrations/taiga/workflow.py` is a guarded skeleton with injected fakes only. No live FreeCAD state capture, action enumeration, or model-produced command execution through the bridge. This does NOT mean native Taiga episode execution is unavailable — `taiga_episode` and `taiga_benchmark` already use Taiga's native Policy → Action → Executor flow through Worker/HeadlessSession. |
+| Method A vs Method B comparison | Phase 4C completed | Method A executed on B1–B5 goals: 5/5 geometry_success. Native Phase 4B: 5/5 geometry_success. Comparison completed; no speed winner declared (timing boundaries differed). See `tests/test_taiga_method_a_benchmark.py` and `tests/test_taiga_benchmark_integration.py`. |
 | Sketcher geometric/dimensional constraints and solver editing | Missing | Existing sketches are geometry workflows; fully constrained parametric sketch lifecycle is not established |
 | Native Assembly MCP automation | Missing / research-gated | Runtime module/types present; minimal console probe below could not create a native joint through `Document.addObject` |
-| FEM/CFD/thermal/piping-calculation integrations and engineering validation | FEM + thermal + piping delivered; CFD deferred | FEM: `fem_prepare`/`fem_mesh`/`fem_solve`/`fem_inspect` (CalculiX C3D10). Thermal: DC3D10 steady-state, SPR boundary heat rates, 25 W benchmark. Piping: stateless Darcy/Colbrook-White + Dittus-Boelter adapter. CFD deferred (feasibility). Engineering review separate from solver completion. |
+| FEM/CFD/thermal/piping-calculation integrations and engineering validation | FEM + thermal + piping delivered; CFD deferred | FEM: `fem_prepare`/`fem_mesh`/`fem_solve`/`fem_inspect` (CalculiX C3D10). Thermal: DC3D10 steady-state, SPR boundary heat rates, analytical 25 W benchmark, energy-imbalance criterion. Piping: stateless Darcy/Colebrook-White + Dittus-Boelter adapter. CFD deferred (feasibility). Formal mesh-refinement convergence validation deferred. Engineering-reviewed status is not implied by solver completion. |
 
 ## FreeCAD 1.1.4 capability matrix
 
@@ -96,14 +100,14 @@ feature behavior, and object construction does not prove a valid recompute.
 
 | Capability family | FreeCAD 1.1.4 status | Evidence/API/property references | Current project exposure | Future ownership/tests/unknowns |
 | --- | --- | --- | --- | --- |
-| Part primitives and document objects | Verified in 1.1.4 | `Part` imports; disposable `Part::Box` and `Part::Cylinder` recompute to valid single-solid shapes | Box/cylinder operations implemented | Shared operation; MCP and GUI; verify dimensions, placement, edit and save/reopen per operation |
+| Part primitives and document objects | Verified in 1.1.4 | `Part` imports; disposable `Part::Box` and `Part::Cylinder` recompute to valid single-solid shapes | Box/cylinder operations implemented | Shared operation; verify dimensions, placement, edit and save/reopen per operation |
 | Placement and transforms | Verified in 1.1.4 | Existing runner `_op_set_placement`; FreeCAD `Placement.Base`, `Placement.Rotation`; probe of general link/attachment semantics incomplete | Base XYZ placement operation implemented; preserves rotation per project memory | Shared operation; test local/global frames, attached objects, links, rotation and persistence before broadening |
 | Shape/solid validity and topology inspection | Verified in 1.1.4 | `Shape.isValid()`, `Shape.Solids`, volume and topology used by runner; box/cylinder/booleans tested | `inspect_object`, `validate_document` | Shared inspection contracts; expand diagnostics for compounds, multiple solids, tolerances and topology references |
 | Boolean Cut/Fuse/Common | Verified in 1.1.4 | `TopoShape.cut`, `.fuse`, `.common`; disposable shapes returned valid results; integration tests exist | All three implemented through shared operation registry | Improve workflows, compound/multi-solid policy, split operations and robust reference handling; not a missing basic boolean feature |
 | Sketch geometry and edits | Verified in 1.1.4 | `Sketcher::SketchObject`, `Geometry`, `addGeometry`, `addConstraint`, `FullyConstrained`; source-proven line/ellipse mutation behavior | Primitive creation/edit/delete/inspection implemented | Expand supported curves, closure/profile analysis, geometry ID/reference safety, error reporting and persistence tests |
 | Sketch constraints/solver | Available but not sufficiently investigated | `addConstraint` exists; one horizontal constraint probe left a one-line sketch under-constrained (`FullyConstrained=False`); broader solver APIs/status not probed | No general constraint tool/model | Sketcher layer; inspect `solve`, `Constraints`, `DoF`, redundancy/conflict APIs before schema; real under/fully constrained and save/reopen tests |
 | Sketch support/attachment/external geometry/multiple profiles | Available but not sufficiently investigated | Sketch object introspection only; no behavioral probe of attachment/support or external geometry | Not exposed as a complete workflow | Shared typed references; investigate support planes, attachment offsets, external geometry, profile selection and multiple-wire failure cases |
-| PartDesign Body and Pad | Verified in 1.1.4 | `PartDesign::Body`, `body.addObject`, `PartDesign::Pad.Profile`, `.Length`, `Body.Tip`; valid solid after recompute; reopened and edited Length 5->7 mm successfully | Pad implemented; Pocket tested against actual FreeCAD; body/tip rules are important | Shared operation; MCP/GUI; body membership, tip, valid solid, edit and save/reopen required |
+| PartDesign Body and Pad | Verified in 1.1.4 | `PartDesign::Body`, `body.addObject`, `PartDesign::Pad.Profile`, `.Length`, `Body.Tip`; valid solid after recompute; reopened and edited Length 5->7 mm successfully | Pad implemented; Pocket tested against actual FreeCAD; body/tip rules are important | Shared operation; body membership, tip, valid solid, edit and save/reopen required |
 | PartDesign Pocket | Verified in 1.1.4 | Existing real integration tests cover normal/reversed cut, solid volume/depth, persistence and body tip | Implemented | Preserve direction expectations and detached sketch/body rules in regression tests |
 | PartDesign Revolution | Verified in 1.1.4 | `PROJECT_MEMORY/DECISIONS.md` D19 and `tests/test_freecad_integration.py` record sketch-edge LinkSub axes working in verified orientations, origin-axis limitations, and XY sketch normal-axis constraints | Implemented with explicit supported-axis checks | Expand only with a real FreeCAD probe; do not infer that every axis/profile combination works |
 | PartDesign Groove | Verified in 1.1.4 | `tests/test_freecad_integration.py::test_real_freecad_groove_*` covers valid X/Y axes and partial angle, invalid axis/angle/missing sketch, save/reopen, parametric edit and rollback. Reproduce from WSL with `FREECAD_MCP_FREECAD_EXECUTABLE=/mnt/e/Softwares/FreeCAD/bin/freecadcmd.exe uv run pytest tests/test_freecad_integration.py -k groove -q -rs`. The tests explicitly record that FreeCAD 1.1.4 does not persist the computed Groove shape, Axis or Profile link through save/reopen; live creation geometry is checked before reopen. | Implemented | Preserve the documented reopen limitation; investigate its cause and safe recovery/recompute path before relying on Groove persistence in long workflows |
@@ -112,13 +116,13 @@ feature behavior, and object construction does not prove a valid recompute.
 | Additive/Subtractive Pipe and Additive/Subtractive Loft | Available but not sufficiently investigated | Installed `PartDesign` module imports; native type/property/valid-shape probe not completed | Not exposed | Group paired features into one coherent M15 milestone; verify profile/spine/wire ordering and solid result in FreeCAD before implementation |
 | PartDesign Hole, Draft and other native features | Available but not sufficiently investigated | PartDesign/Draft modules import; type-specific property enumeration and valid feature probes incomplete | Not exposed as general operations | Catalog object types/properties in disposable probe, then real model tests; avoid relying on GUI labels alone |
 | Part advanced curves, surfaces, shells, sweeps, lofts, refinement/repair | Available but not sufficiently investigated | `Part` imports; broad BRep/TopoShape operations exist, but no complete support matrix or failure/repair proof | Basic primitives/booleans and tubular coil only | Keep Part and PartDesign semantics distinct; probe representative operations and valid topology before exposing tools |
-| Native Assembly module and workbench resources | Verified in 1.1.4 | `Assembly` imports. Installed `Mod/Assembly/CommandCreateAssembly.py` and `JointObject.py` expose the native assembly and proxy design; disposable console probe confirmed `Assembly::Joint` is not directly creatable with `Document.addObject` | No MCP assembly tools; no GUI assembly manager in this product | Hard gate: before abstraction prove native hierarchy, component/link, representative joint, solve/update, recompute, save/reopen and failure inspection. Unknown whether supported GUI/proxy construction can be safely automated |
+| Native Assembly module and workbench resources | Verified in 1.1.4 | `Assembly` imports. Installed `Mod/Assembly/CommandCreateAssembly.py` and `JointObject.py` expose the native assembly and proxy design; disposable console probe confirmed `Assembly::Joint` is not directly creatable with `Document.addObject` | No MCP assembly tools | Hard gate: before abstraction prove native hierarchy, component/link, representative joint, solve/update, recompute, save/reopen and failure inspection. Unknown whether supported GUI/proxy construction can be safely automated |
 | `App::Link`, links and external references | Available but not sufficiently investigated | Installed Assembly sources use `App::Link`; no end-to-end project-level linked-part replacement/reference test | Not a general workflow | Probe linked placement, link transform, recompute, replacement, external file path and reopen. Keep links separate from copied Part::Feature geometry |
 | Import/export | Available but not sufficiently investigated | STEP export is implemented and integration tested. `Import` and `TechDraw` modules imported in console; `ImportGui` raised `ImportError: Cannot load Gui module`. Broader formats remain uninvestigated. | STEP export implemented | Enumerate installed formats and headless/GUI split; round-trip geometry and metadata; formats may require external libraries |
 | Document save/reopen and parametric edit | Verified in 1.1.4 | Disposable PartDesign Pad saved to temporary FCStd, reopened, Length edited, recomputed valid with new volume 700 | Workspace persistence and Taiga atomic build save implemented | Test all feature/link classes and rollback under failed recompute; document integrity and versioning remain roadmap work |
-| Headless vs GUI | Verified in 1.1.4 | Console imports core modules; `ImportGui` fails without GUI; Assembly joint creation shown as proxy/GUI-oriented in installed source | MCP uses console; GUI workbench runs inside FreeCAD GUI | Separate headless operation contracts from GUI-only selection/dialog features; no unsafe access to arbitrary active documents |
-| FEM / CFD / thermal / structural analysis | FEM + thermal delivered; CFD deferred | FEM: `fem_prepare`/`fem_mesh`/`fem_solve`/`fem_inspect` (CalculiX C3D10). Thermal: DC3D10 steady-state, SPR boundary heat rates, 25 W benchmark. CFD: `Fem` module imports; solver executable, mesh/material/boundary requirements unverified; explicitly deferred. | FEM: `fem_prepare`, `fem_mesh`, `fem_solve`, `fem_inspect`. Thermal: `thermal_prepare`, `thermal_solve`. | FEM: adapter packages beside CAD core; solver versions, input mapping, result traceability. CFD: external tools/workbenches may be required. |
-| Fluid/piping and heat-transfer calculations | Unknown | No current project calculation engine verified | None | Separate calculation/service adapters with unit-aware inputs, assumptions, standards scope, tests and report provenance |
+| Headless vs GUI | Verified in 1.1.4 | Console imports core modules; `ImportGui` fails without GUI; Assembly joint creation shown as proxy/GUI-oriented in installed source | MCP uses console | Separate headless operation contracts from GUI-only selection/dialog features; no unsafe access to arbitrary active documents |
+| FEM / CFD / thermal / structural analysis | FEM + thermal delivered; CFD deferred | FEM: `fem_prepare`/`fem_mesh`/`fem_solve`/`fem_inspect` (CalculiX C3D10). Thermal: DC3D10 steady-state, SPR boundary heat rates, analytical 25 W benchmark, energy-imbalance criterion. CFD: `Fem` module imports; solver executable, mesh/material/boundary requirements unverified; explicitly deferred. | FEM: `fem_prepare`, `fem_mesh`, `fem_solve`, `fem_inspect`. Thermal: `thermal_prepare`, `thermal_solve`. | FEM: adapter packages beside CAD core; solver versions, input mapping, result traceability. CFD: external tools/workbenches may be required. |
+| Fluid/piping and heat-transfer calculations | Delivered (stateless adapter) | `piping_calculate`: stateless Darcy/Colebrook-White friction factor + Dittus-Boelter internal convective heat transfer. No FreeCAD dependency. | `piping_calculate` | Separate calculation adapters with unit-aware inputs, assumptions, standards scope, tests and report provenance |
 | Manufacturing/export readiness | STEP/STL import/export with provenance delivered | STEP: `export_step` (basic), `manufacturing_export_step`, `manufacturing_import_step`. STL: `manufacturing_export_stl`, `manufacturing_import_stl`. Provenance manifests on manufacturing operations. Geometry exchange validated; manufacturing-process validation not implied. | STEP/STL import/export with provenance | Format-specific exports, units/tolerances, mesh/toolpath adapters, downstream acceptance tests; never label CAD validity as manufacturability |
 
 ## Target architecture
@@ -275,7 +279,7 @@ documentation. Features already implemented are not repeated as new work.
 - **Dependencies:** current typed tool and runner registry; installed 1.1.4 probe environment.
 - **FreeCAD APIs:** `Version`, module/workbench importability, `DocumentObject` properties, `Shape` validity, `Sketcher` solver fields, `PartDesign` type creation and Assembly resources.
 - **Shared/MCP:** documented an evidence format (`PROJECT_MEMORY/EVIDENCE.md`) and improved current operation descriptions/discovery for schemas, units, bounds and prerequisites. No new shared state contracts added.
-- **GUI:** existing shared dispatch kept; no GUI redesign in M12.
+- **GUI:** deprecated and out of scope; no GUI work in M12.
 - **Taiga:** no required M12 changes; later integration consumes operation schemas only after its own state/action boundary is designed.
 - **Tests/acceptance (all passing):**
   - `tests/test_capability_discovery.py` — operation/tool registration parity, unknown-operation rejection, tool descriptions, input schema validity.
@@ -288,9 +292,8 @@ documentation. Features already implemented are not repeated as new work.
 
 - **Complexity:** Large.
 - **Status:** Substantially complete (core lifecycle operations implemented,
-  tested, and committed; only deferred item is M18 Phase 1 GUI manual smoke-test
-  execution in a real FreeCAD GUI session — GUI work remains paused, this is not
-  a core implementation gap).
+  tested, and committed; no GUI work is part of this milestone — GUI is
+  deprecated and out of scope).
 - **Scope:** complete tree/object/dependency inspection; object metadata and
   stable IDs; safe edit/delete/reorder and explicit Body.Tip management; revision
   snapshots, recompute reporting, persistence/reopen validation, recovery and
@@ -302,7 +305,8 @@ documentation. Features already implemented are not repeated as new work.
   links (verify exact semantics per object type).
 - **Shared/MCP:** lifecycle operations and concise dependency/state responses;
   preserve single document ownership, locking and atomic persistence.
-- **GUI:** deprecated and out of scope. Core GUI backend (`get_document_hierarchy` + context menu actions) was implemented and tested in M18 Phase 1; manual GUI smoke-test in real FreeCAD GUI session deferred — GUI development paused.
+- **GUI:** deprecated and out of scope. No GUI smoke tests or GUI development
+  are part of this milestone.
 - **Taiga:** establishes fresh state snapshots for later action selection.
 - **Tests/acceptance:** focused unit/schema tests; real create-edit-recompute-
   save-close-reopen-edit tests; Body.Tip and dependencies are correct; injected
@@ -446,19 +450,19 @@ documentation. Features already implemented are not repeated as new work.
   licensing/version drift, single-root constraints and native solver semantics.
   Hard gate: no abstraction ships if core behaviors remain unverified.
 
-### M18 — Advanced GUI usability and workflow parity (deprecated)
+### M18 — GUI workbench (deprecated, removed from scope)
 
-- **Complexity:** Large.
-- **Status:** Phase 1 complete (Model Tree & Lifecycle GUI implemented and hardened); GUI work paused and deprecated. No further GUI development planned.
-- **Scope (Phase 1 delivered):** build on M13's essential lifecycle UI with hierarchical model tree, dependency inspector, bidirectional 3D view ↔ tree selection sync, delete/reorder/Tip context actions, and tree-state preservation across refreshes. Do not defer the basic tree/dependency/edit/delete/reorder/recovery interface from M13 to this milestone.
+- **Complexity:** Large (historical).
+- **Status:** Phase 1 complete (Model Tree & Lifecycle GUI implemented and hardened); GUI work paused and deprecated. No further GUI development planned. The GUI implementation is part of project history; GUI is now deprecated and out of scope. No GUI development, GUI tests, manual smoke tests, or GUI acceptance criteria are part of the current product.
+- **Scope (Phase 1 delivered, historical):** build on M13's essential lifecycle UI with hierarchical model tree, dependency inspector, bidirectional 3D view ↔ tree selection sync, delete/reorder/Tip context actions, and tree-state preservation across refreshes.
 - **Dependencies:** M12 shared operation metadata; M13 lifecycle; M14/M15 capabilities; M17 only for assembly UI.
 - **FreeCAD APIs:** FreeCADGui selection/view APIs and Qt controls are GUI-only; probe GUI version/API and ensure selections resolve to stable document/object/subelement references.
 - **Shared/MCP:** shared layer remains authoritative for document mutation; MCP schemas stay available regardless of GUI state.
-- **GUI (Phase 1 delivered, deprecated):** dockable panel as a first-class product interface; no CAD algorithms embedded in widgets. Maintain selection ownership and workspace document boundaries. **Implemented:** hierarchical model tree (`QTreeWidget`) with ownership columns; dependency inspector (InList/OutList) as separate panel; `SelectionObserver` using `FreeCADGui.Selection.addObserver`/`removeObserver` for bidirectional sync; context menu with Delete, Reorder (Body features only), Set Tip; tree-state preservation (expanded/selected) across refreshes; 35 `_objects_list.clear()` calls replaced with `_on_refresh_tree()`.
+- **GUI (Phase 1 delivered, historical, deprecated):** dockable panel as a first-class product interface; no CAD algorithms embedded in widgets. Maintain selection ownership and workspace document boundaries. **Implemented:** hierarchical model tree (`QTreeWidget`) with ownership columns; dependency inspector (InList/OutList) as separate panel; `SelectionObserver` using `FreeCADGui.Selection.addObserver`/`removeObserver` for bidirectional sync; context menu with Delete, Reorder (Body features only), Set Tip; tree-state preservation (expanded/selected) across refreshes; 35 `_objects_list.clear()` calls replaced with `_on_refresh_tree()`.
 - **Hardening applied:** (1) SelectionObserver cleanup on dock destruction via `self._dock.destroyed.connect(self._unregister_selection_observer)`; (2) Reorder action eligibility limited to Body features only (parent in tree is Body); (3) 6 focused backend tests for `get_document_hierarchy` covering Body.Group ordering + Tip, root objects, Assembly components vs JointGroup, dependency separation from ownership, multiple bodies + root objects, Joint/GroundedJoint representation.
 - **Taiga:** optional progress and action explanations can be shown but not required for direct GUI use.
-- **Tests/acceptance (Phase 1):** headless panel import/syntax tests not yet added; 6 new hierarchy backend tests + 534 test_runner + 33 body/tip/dependency + 13 M16 E2E + 14 sketch_hole = 594 focused tests passed; pyright clean (expected PySide6/FreeCAD missing-import errors outside FreeCAD env). **Unexecuted**: Real FreeCAD GUI manual smoke-test (panel open/close/destroy, tree refresh/state, selection sync both directions, context menu actions, assembly hierarchy, dependency inspector separation).
-- **GUI development paused:** After M18 Phase 1, GUI work is intentionally paused. Future GUI development will resume after core MCP roadmap milestones (M19–M20) with an Agent Collaboration Environment direction.
+- **Tests/acceptance (Phase 1, historical):** 6 new hierarchy backend tests + 534 test_runner + 33 body/tip/dependency + 13 M16 E2E + 14 sketch_hole = 594 focused tests passed; pyright passed with expected missing-import diagnostics for PySide6/FreeCAD modules outside the FreeCAD environment. **Unexecuted (historical, never completed):** Real FreeCAD GUI manual smoke-test (panel open/close/destroy, tree refresh/state, selection sync both directions, context menu actions, assembly hierarchy, dependency inspector separation).
+- **GUI development paused:** After M18 Phase 1, GUI work is intentionally paused. No GUI development will resume; GUI is deprecated and out of scope.
 - **Risks:** Qt/FreeCADGui API differences, UI blocking during child calls, scaling and active-document confusion.
 
 ### M19 — Method A agent workflows
@@ -490,10 +494,9 @@ documentation. Features already implemented are not repeated as new work.
   because of `NativeWorkerEnv` stdout framing (FreeCAD progress fragments before
   the `@@S1` response) plus a diagnostic Goal missing the worker-provided
   `target`; after the framing/timeout fix and a corrected Goal input, both reruns
-  reached `geometry_success`. See
-  [`m20-phase4b-results.md`](m20-phase4b-results.md). Phase 4C Method A/B
-  comparison completed; both methods achieved 5/5 geometry_success on B1–B5.
-  No speed winner was declared because the timing boundaries differed.
+  reached `geometry_success`. Phase 4C Method A/B comparison completed; both
+  methods achieved 5/5 geometry_success on B1–B5. No speed winner was declared
+  because the timing boundaries differed.
 - **Scope:** real CAD state adapter, state normalization, valid action
   enumeration, action-to-typed-operation mapping, iterative Taiga selection,
   continue/retry/finish policy, fresh execution feedback, timeout/rollback,
@@ -584,10 +587,9 @@ behavior. Keep tests labeled and report skips precisely.
 For each milestone, acceptance must cover focused unit/schema/backend tests,
 actual FreeCAD tests for changed native behavior, error/rollback behavior, and
 save/reopen plus parametric edit whenever the feature is persistent/parametric.
-GUI manual coverage is required for GUI interaction. Coding agents run focused
-tests directly related to changed code; the maintainer runs the full suite unless
-explicitly requested otherwise. A missing executable/runtime is a skipped test,
-not a pass.
+Coding agents run focused tests directly related to changed code; the maintainer
+runs the full suite unless explicitly requested otherwise. A missing
+executable/runtime is a skipped test, not a pass.
 
 ## Research backlog and risks
 
@@ -596,7 +598,7 @@ not a pass.
   conditions and save/reopen behavior.
 - Probe Sketcher solver status/DoF and support/attachment/external geometry
   behavior, including geometric and dimensional constraint edits.
-- Verify feature-specific GUI/headless API split, import/export formats and
+- Verify feature-specific headless API behavior, import/export formats and
   available solver executables/dependencies without downloading or installing.
 - Investigate robust topology references and safe replacement/deletion under
   dependency graphs; do not assume edge/face indices are stable.
