@@ -21,6 +21,7 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=2.3.0",
+    "python-dotenv>=1.2.4",
 ]
 
 [project.scripts]

@@ -9,10 +9,24 @@ from __future__ import annotations
 
 from mcp.server.mcpserver import MCPServer
 
+from pathlib import Path
+
+from dotenv import load_dotenv
+
 from . import __version__
 from .config import Settings, load_settings
 from .document_queue import DocumentQueue
 from .tools import register_all
+
+
+def _load_settings_with_dotenv() -> Settings:
+    """Load ``.env`` from the current working directory, then build settings.
+
+    Existing process environment variables always take precedence
+    (``override=False``).  ``.env`` is loaded only here, never at import time.
+    """
+    load_dotenv(dotenv_path=Path.cwd() / ".env", override=False)
+    return load_settings()
 
 INSTRUCTIONS = """\
 freecad-mcp is an MCP server that drives parametric 3D modeling in FreeCAD.
@@ -36,7 +50,8 @@ def create_server(settings: Settings | None = None) -> MCPServer:
     Returns:
         A configured :class:`~mcp.server.mcpserver.MCPServer` with tools registered.
     """
-    resolved = settings if settings is not None else load_settings()
+    resolved = settings if settings is not None else _load_settings_with_dotenv()
+
 
     server = MCPServer(
         name=resolved.server_name,
