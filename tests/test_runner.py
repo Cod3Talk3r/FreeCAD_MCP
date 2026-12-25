@@ -11,6 +11,7 @@ import json
 import math
 import sys
 import types
+from typing import Any
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -855,7 +856,7 @@ def test_open_existing_document_reports_missing_without_creating(tmp_path: Path)
 def _make_delete_doc(doc_id: str) -> _FakeDoc:
     doc = _FakeDoc()
     doc.Name = doc_id
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     sketch = types.SimpleNamespace(Name="BaseSketch", TypeId="Sketcher::SketchObject")
     pad = types.SimpleNamespace(Name="Pad", TypeId="PartDesign::Pad")
     groove = types.SimpleNamespace(Name="Groove", TypeId="PartDesign::Groove")
@@ -5171,7 +5172,7 @@ def test_handle_request_dispatches_sketch_delete_geometry(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -9411,7 +9412,7 @@ def test_sketch_pocket_successful_from_rectangle(
     _make_rectangle_sketch(sketch, x=0.0, y=0.0, width=4.0, height=3.0)
 
     # Create a Body containing both the Box and the sketch.
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(box)
     body.addObject(sketch)
     # Set Body Tip to the Box (preceding solid feature).
@@ -9463,7 +9464,7 @@ def test_sketch_pocket_successful_from_circle(
     sketch = doc.objects["Sketch1"]
     _make_circle_sketch(sketch, cx=0.0, cy=0.0, radius=2.0)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(box)
     body.addObject(sketch)
     body.Tip = box
@@ -9641,7 +9642,7 @@ def test_sketch_pocket_profile_wire1(
     _make_rectangle_sketch(sketch, x=0.0, y=0.0, width=4.0, height=3.0)
     _make_sketch_with_wires(sketch, [(True, True), (True, True)])
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(box)
     body.addObject(sketch)
     body.Tip = box
@@ -9683,7 +9684,7 @@ def test_sketch_pocket_profile_invalid_wire_rejected(
     _make_rectangle_sketch(sketch, x=0.0, y=0.0, width=4.0, height=3.0)
     _make_sketch_with_wires(sketch, [(True, True)])
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(box)
     body.addObject(sketch)
     body.Tip = box
@@ -9750,7 +9751,7 @@ def test_sketch_pocket_default_profile_unchanged(
     _make_rectangle_sketch(sketch, x=0.0, y=0.0, width=4.0, height=3.0)
     _make_sketch_with_wires(sketch, [(True, True), (True, True)])
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(box)
     body.addObject(sketch)
     body.Tip = box
@@ -9972,7 +9973,7 @@ def test_sketch_add_external_geometry_body_same_body_source(
     doc = _FakeDoc()
     _install_fake_freecad(monkeypatch, doc)
     runner._op_create_document({"document_id": "ext2", "workspace": str(tmp_path)})
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     source = doc.addObject("Part::Box", "Box3")
     source.Shape = _FakeShape(volume=64.0)
     body.addObject(source)
@@ -10004,7 +10005,7 @@ def test_sketch_add_external_geometry_body_external_source_rejected(
     doc = _FakeDoc()
     _install_fake_freecad(monkeypatch, doc)
     runner._op_create_document({"document_id": "ext3", "workspace": str(tmp_path)})
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     runner._op_create_sketch(
         {"document_id": "ext3", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
@@ -10161,7 +10162,7 @@ def test_sketch_pocket_standalone_sketch_uses_unambiguous_body(
     _make_rectangle_sketch(sketch)
 
     # Body exists but sketch is not yet in it.
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(box)
     body.Tip = box
 
@@ -10254,7 +10255,7 @@ def test_sketch_pocket_no_base_solid_rejected(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     # No Tip set, no preceding solid feature.
 
@@ -10459,7 +10460,7 @@ def test_handle_request_dispatches_sketch_pocket(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(box)
     body.addObject(sketch)
     body.Tip = box
@@ -10633,7 +10634,7 @@ def test_sketch_revolution_reuses_existing_body(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
 
     result = runner._op_sketch_revolution(
@@ -10893,7 +10894,7 @@ def test_sketch_groove_successful_from_rectangle(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch, x=0.0, y=0.0, width=4.0, height=3.0)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -10940,7 +10941,7 @@ def test_sketch_groove_successful_from_circle(
     sketch = doc.objects["Sketch1"]
     _make_circle_sketch(sketch, cx=0.0, cy=0.0, radius=2.0)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -10978,7 +10979,7 @@ def test_sketch_groove_all_three_axes(
         sketch = doc.objects["Sketch1"]
         _make_rectangle_sketch(sketch, x=0.0, y=0.0, width=4.0, height=3.0)
 
-        body = doc.addObject("PartDesign::Body", "Body")
+        body: Any = doc.addObject("PartDesign::Body", "Body")
         body.addObject(sketch)
         body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -11014,7 +11015,7 @@ def test_sketch_groove_partial_angle(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch, x=0.0, y=0.0, width=4.0, height=3.0)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -11080,7 +11081,7 @@ def test_sketch_groove_requires_base_solid(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     # Body has no Pad/base solid -- Tip is None.
 
@@ -11305,7 +11306,7 @@ def test_handle_request_dispatches_sketch_groove(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -11352,7 +11353,7 @@ def test_sketch_additive_pipe_successful_from_rectangle(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch, x=0.0, y=0.0, width=4.0, height=3.0)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -11397,7 +11398,7 @@ def test_sketch_additive_pipe_with_spine_subname(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -11417,7 +11418,7 @@ def test_sketch_additive_pipe_with_spine_subname(
 
     assert result["ok"] is True
     assert result["result"]["spine_subname"] == "Edge1"
-    pipe = doc.objects["Pipe1"]
+    pipe: Any = doc.objects["Pipe1"]
     assert pipe.Spine == (spine, ["Edge1"])
 
 
@@ -11483,7 +11484,7 @@ def test_sketch_additive_pipe_body_without_valid_tip(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(doc.objects["Sketch1"])
     body.Tip = None  # No base solid
     spine = _make_spine_feature(doc, "SpineWire")
@@ -11509,7 +11510,7 @@ def test_sketch_additive_pipe_missing_sketch(
     doc = _FakeDoc()
     _install_fake_freecad(monkeypatch, doc)
     runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     spine = _make_spine_feature(doc, "SpineWire")
 
@@ -11535,7 +11536,7 @@ def test_sketch_additive_pipe_wrong_sketch_type(
     _install_fake_freecad(monkeypatch, doc)
     runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
     doc.addObject("Part::Box", "NotASketch")
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     spine = _make_spine_feature(doc, "SpineWire")
 
@@ -11563,7 +11564,7 @@ def test_sketch_additive_pipe_sketch_not_member_of_body(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     # Sketch1 is NOT added to body.Group -> ownership mismatch.
     spine = _make_spine_feature(doc, "SpineWire")
@@ -11593,7 +11594,7 @@ def test_sketch_additive_pipe_missing_spine(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -11622,7 +11623,7 @@ def test_sketch_additive_pipe_spine_without_shape(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     # Spine object with no Shape attribute.
@@ -11653,7 +11654,7 @@ def test_sketch_additive_pipe_spine_without_edges(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     spine = _make_spine_feature(doc, "SpineWire")
@@ -11685,7 +11686,7 @@ def test_sketch_additive_pipe_invalid_spine_subname(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     spine = _make_spine_feature(doc, "SpineWire")
@@ -11703,7 +11704,7 @@ def test_sketch_additive_pipe_invalid_spine_subname(
 
     assert result["ok"] is False
     assert result["op"] == "sketch_additive_pipe"
-    assert "does not match any edge" in result["error"].lower()
+    assert "is invalid for spine object" in result["error"].lower()
 
 
 def test_sketch_additive_pipe_name_clash_auto_suffix(
@@ -11716,7 +11717,7 @@ def test_sketch_additive_pipe_name_clash_auto_suffix(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     spine = _make_spine_feature(doc, "SpineWire")
@@ -11793,7 +11794,7 @@ def test_handle_request_dispatches_sketch_additive_pipe(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     spine = _make_spine_feature(doc, "SpineWire")
@@ -11831,7 +11832,7 @@ def test_sketch_subtractive_pipe_successful_from_rectangle(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch, x=0.0, y=0.0, width=4.0, height=3.0)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -11876,7 +11877,7 @@ def test_sketch_subtractive_pipe_with_spine_subname(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -11896,7 +11897,7 @@ def test_sketch_subtractive_pipe_with_spine_subname(
 
     assert result["ok"] is True
     assert result["result"]["spine_subname"] == "Edge1"
-    pipe = doc.objects["Pipe1"]
+    pipe: Any = doc.objects["Pipe1"]
     assert pipe.Spine == (spine, ["Edge1"])
 
 
@@ -11962,7 +11963,7 @@ def test_sketch_subtractive_pipe_body_without_valid_tip(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(doc.objects["Sketch1"])
     body.Tip = None  # No base solid
     spine = _make_spine_feature(doc, "SpineWire")
@@ -11988,7 +11989,7 @@ def test_sketch_subtractive_pipe_missing_sketch(
     doc = _FakeDoc()
     _install_fake_freecad(monkeypatch, doc)
     runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     spine = _make_spine_feature(doc, "SpineWire")
 
@@ -12014,7 +12015,7 @@ def test_sketch_subtractive_pipe_wrong_sketch_type(
     _install_fake_freecad(monkeypatch, doc)
     runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
     doc.addObject("Part::Box", "NotASketch")
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     spine = _make_spine_feature(doc, "SpineWire")
 
@@ -12042,7 +12043,7 @@ def test_sketch_subtractive_pipe_sketch_not_member_of_body(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     # Sketch1 is NOT added to body.Group -> ownership mismatch.
     spine = _make_spine_feature(doc, "SpineWire")
@@ -12072,7 +12073,7 @@ def test_sketch_subtractive_pipe_missing_spine(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -12101,7 +12102,7 @@ def test_sketch_subtractive_pipe_spine_without_shape(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     # Spine object with no Shape attribute.
@@ -12132,7 +12133,7 @@ def test_sketch_subtractive_pipe_spine_without_edges(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     spine = _make_spine_feature(doc, "SpineWire")
@@ -12164,7 +12165,7 @@ def test_sketch_subtractive_pipe_invalid_spine_subname(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     spine = _make_spine_feature(doc, "SpineWire")
@@ -12182,7 +12183,7 @@ def test_sketch_subtractive_pipe_invalid_spine_subname(
 
     assert result["ok"] is False
     assert result["op"] == "sketch_subtractive_pipe"
-    assert "does not match any edge" in result["error"].lower()
+    assert "is invalid for spine object" in result["error"].lower()
 
 
 def test_sketch_subtractive_pipe_name_clash_auto_suffix(
@@ -12195,7 +12196,7 @@ def test_sketch_subtractive_pipe_name_clash_auto_suffix(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     spine = _make_spine_feature(doc, "SpineWire")
@@ -12272,7 +12273,7 @@ def test_handle_request_dispatches_sketch_subtractive_pipe(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     spine = _make_spine_feature(doc, "SpineWire")
@@ -12310,7 +12311,7 @@ def test_sketch_additive_loft_successful_from_rectangle(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch, x=0.0, y=0.0, width=4.0, height=3.0)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     saved_tip = body.Tip
@@ -12364,7 +12365,7 @@ def test_sketch_additive_loft_with_ruled_and_closed(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     saved_tip = body.Tip
@@ -12458,7 +12459,7 @@ def test_sketch_additive_loft_body_without_valid_tip(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(doc.objects["Sketch1"])
     body.Tip = None
     s2 = doc.addObject("Sketcher::SketchObject", "Sketch2")
@@ -12484,7 +12485,7 @@ def test_sketch_additive_loft_missing_profile(
     doc = _FakeDoc()
     _install_fake_freecad(monkeypatch, doc)
     runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     s2 = doc.addObject("Sketcher::SketchObject", "Sketch2")
 
@@ -12510,7 +12511,7 @@ def test_sketch_additive_loft_wrong_profile_type(
     _install_fake_freecad(monkeypatch, doc)
     runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
     doc.addObject("Part::Box", "NotASketch")
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     s2 = doc.addObject("Sketcher::SketchObject", "Sketch2")
 
@@ -12538,7 +12539,7 @@ def test_sketch_additive_loft_profile_not_member_of_body(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     # Sketch1 is NOT added to body.Group -> ownership mismatch.
     s2 = doc.addObject("Sketcher::SketchObject", "Sketch2")
@@ -12568,7 +12569,7 @@ def test_sketch_additive_loft_empty_sections(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -12597,7 +12598,7 @@ def test_sketch_additive_loft_missing_section(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -12626,7 +12627,7 @@ def test_sketch_additive_loft_wrong_section_type(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     doc.addObject("Part::Box", "NotASection")
@@ -12656,7 +12657,7 @@ def test_sketch_additive_loft_section_not_member_of_body(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     # Sketch2 is NOT added to body.Group -> ownership mismatch.
@@ -12687,7 +12688,7 @@ def test_sketch_additive_loft_duplicate_sections(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     saved_tip = body.Tip
@@ -12720,7 +12721,7 @@ def test_sketch_additive_loft_profile_reused_as_section(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -12749,7 +12750,7 @@ def test_sketch_additive_loft_invalid_ruled_type(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     s2 = doc.addObject("Sketcher::SketchObject", "Sketch2")
@@ -12781,7 +12782,7 @@ def test_sketch_additive_loft_invalid_closed_type(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     s2 = doc.addObject("Sketcher::SketchObject", "Sketch2")
@@ -12813,7 +12814,7 @@ def test_sketch_additive_loft_name_clash_auto_suffix(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     saved_tip = body.Tip
@@ -12894,7 +12895,7 @@ def test_handle_request_dispatches_sketch_additive_loft(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     saved_tip = body.Tip
@@ -12936,7 +12937,7 @@ def test_sketch_subtractive_loft_successful_from_rectangle(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch, x=0.0, y=0.0, width=4.0, height=3.0)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     saved_tip = body.Tip
@@ -12990,7 +12991,7 @@ def test_sketch_subtractive_loft_with_ruled_and_closed(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch, x=0.0, y=0.0, width=4.0, height=3.0)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     saved_tip = body.Tip
@@ -13082,7 +13083,7 @@ def test_sketch_subtractive_loft_body_without_valid_tip(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(doc.objects["Sketch1"])
     body.Tip = None  # No base solid
 
@@ -13107,7 +13108,7 @@ def test_sketch_subtractive_loft_missing_profile(
     doc = _FakeDoc()
     _install_fake_freecad(monkeypatch, doc)
     runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
     result = runner._op_sketch_subtractive_loft(
@@ -13132,7 +13133,7 @@ def test_sketch_subtractive_loft_wrong_profile_type(
     _install_fake_freecad(monkeypatch, doc)
     runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
     doc.addObject("Part::Box", "NotASketch")
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
     result = runner._op_sketch_subtractive_loft(
@@ -13159,7 +13160,7 @@ def test_sketch_subtractive_loft_profile_not_member_of_body(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     # Sketch1 is NOT added to body.Group -> ownership mismatch.
 
@@ -13187,7 +13188,7 @@ def test_sketch_subtractive_loft_empty_sections(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(doc.objects["Sketch1"])
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -13215,7 +13216,7 @@ def test_sketch_subtractive_loft_missing_section(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(doc.objects["Sketch1"])
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -13244,7 +13245,7 @@ def test_sketch_subtractive_loft_wrong_section_type(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     doc.addObject("Part::Box", "NotASketch")
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(doc.objects["Sketch1"])
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -13275,7 +13276,7 @@ def test_sketch_subtractive_loft_section_not_member_of_body(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch2"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(doc.objects["Sketch1"])
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     # Sketch2 is NOT added to body.Group -> ownership mismatch.
@@ -13307,7 +13308,7 @@ def test_sketch_subtractive_loft_duplicate_sections(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch2"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(doc.objects["Sketch1"])
     body.addObject(doc.objects["Sketch2"])
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
@@ -13336,7 +13337,7 @@ def test_sketch_subtractive_loft_profile_reused_as_section(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(doc.objects["Sketch1"])
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -13364,7 +13365,7 @@ def test_sketch_subtractive_loft_invalid_ruled_type(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(doc.objects["Sketch1"])
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -13393,7 +13394,7 @@ def test_sketch_subtractive_loft_invalid_closed_type(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(doc.objects["Sketch1"])
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
 
@@ -13423,7 +13424,7 @@ def test_sketch_subtractive_loft_name_clash_auto_suffix(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     saved_tip = body.Tip
@@ -13505,7 +13506,7 @@ def test_handle_request_dispatches_sketch_subtractive_loft(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     saved_tip = body.Tip
@@ -13547,7 +13548,7 @@ def test_sketch_hole_successful(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch, x=0.0, y=0.0, width=4.0, height=3.0)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     saved_tip = body.Tip
@@ -13599,7 +13600,7 @@ def test_sketch_hole_with_diameter_and_depth(
     sketch = doc.objects["Sketch1"]
     _make_rectangle_sketch(sketch)
 
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     saved_tip = body.Tip
@@ -13700,7 +13701,7 @@ def test_sketch_hole_body_without_valid_tip(
     runner._op_create_sketch(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(doc.objects["Sketch1"])
     body.Tip = None  # No base solid
     box = doc.addObject("Part::Box", "Box1")
@@ -13730,7 +13731,7 @@ def test_sketch_hole_missing_sketch(
     doc = _FakeDoc()
     _install_fake_freecad(monkeypatch, doc)
     runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     box = doc.addObject("Part::Box", "Box1")
     box.Shape = _FakeShape(volume=64.0)
@@ -13760,7 +13761,7 @@ def test_sketch_hole_wrong_sketch_type(
     _install_fake_freecad(monkeypatch, doc)
     runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
     doc.addObject("Part::Box", "NotASketch")
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     box = doc.addObject("Part::Box", "Box1")
     box.Shape = _FakeShape(volume=64.0)
@@ -13794,7 +13795,7 @@ def test_sketch_hole_sketch_added_to_body(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     # Sketch1 is NOT added to body.Group initially.
     box = doc.addObject("Part::Box", "Box1")
@@ -13831,7 +13832,7 @@ def test_sketch_hole_invalid_diameter(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     box = doc.addObject("Part::Box", "Box1")
@@ -13863,7 +13864,7 @@ def test_sketch_hole_invalid_depth(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     box = doc.addObject("Part::Box", "Box1")
@@ -13896,7 +13897,7 @@ def test_sketch_hole_name_clash_auto_suffix(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     box = doc.addObject("Part::Box", "Box1")
@@ -13983,7 +13984,7 @@ def test_handle_request_dispatches_sketch_hole(
         {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
     )
     sketch = doc.objects["Sketch1"]
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     body.addObject(sketch)
     body.Tip = types.SimpleNamespace(Shape=_FakeShape())
     box = doc.addObject("Part::Box", "Box1")
@@ -18009,7 +18010,7 @@ def test_get_document_hierarchy_body_group_ordering_and_tip(
     wks.document_path("test-doc").write_bytes(b"fake fcstd")
 
     doc = _FakeDocForHierarchy()
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     sketch = doc.addObject("Sketcher::SketchObject", "Sketch")
     pad = doc.addObject("PartDesign::Pad", "Pad")
     pocket = doc.addObject("PartDesign::Pocket", "Pocket")
@@ -18126,7 +18127,7 @@ def test_get_document_hierarchy_dependency_separate_from_ownership(
     wks.document_path("test-doc").write_bytes(b"fake fcstd")
 
     doc = _FakeDocForHierarchy()
-    body = doc.addObject("PartDesign::Body", "Body")
+    body: Any = doc.addObject("PartDesign::Body", "Body")
     sketch = doc.addObject("Sketcher::SketchObject", "Sketch")
     pad = doc.addObject("PartDesign::Pad", "Pad")
 
@@ -18245,3 +18246,127 @@ def test_get_document_hierarchy_joint_and_grounded_joint_representation(
     assert types["Joint1"] == "App::FeaturePython"
     assert types["Joint2"] == "App::FeaturePython"
     assert types["Grounded1"] == "App::FeaturePython"
+def _strip_edge_names(spine: Any) -> None:
+    for edge in spine.Shape.Edges:
+        if hasattr(edge, "Name"):
+            delattr(edge, "Name")
+
+
+def test_sketch_additive_pipe_accepts_edge_reference_without_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = _FakeDoc()
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
+    runner._op_create_sketch(
+        {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
+    )
+    sketch = doc.objects["Sketch1"]
+    _make_rectangle_sketch(sketch)
+
+    body: Any = doc.addObject("PartDesign::Body", "Body")
+    body.addObject(sketch)
+    body.Tip = types.SimpleNamespace(Shape=_FakeShape())
+
+    spine = _make_spine_feature(doc, "SpineWire")
+    _strip_edge_names(spine)
+
+    result = runner._op_sketch_additive_pipe(
+        {
+            "document_id": "edit",
+            "workspace": str(tmp_path),
+            "body_name": "Body",
+            "sketch_name": "Sketch1",
+            "spine_object_name": "SpineWire",
+            "spine_subname": "Edge1",
+            "pipe_name": "Pipe1",
+        }
+    )
+
+    assert result["ok"] is True
+    assert result["result"]["spine_subname"] == "Edge1"
+    pipe: Any = doc.objects["Pipe1"]
+    assert pipe.Spine == (spine, ["Edge1"])
+
+
+def test_sketch_subtractive_pipe_accepts_edge_reference_without_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = _FakeDoc()
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
+    runner._op_create_sketch(
+        {"document_id": "edit", "workspace": str(tmp_path), "sketch_name": "Sketch1"}
+    )
+    sketch = doc.objects["Sketch1"]
+    _make_rectangle_sketch(sketch)
+
+    body: Any = doc.addObject("PartDesign::Body", "Body")
+    body.addObject(sketch)
+    body.Tip = types.SimpleNamespace(Shape=_FakeShape())
+
+    base = doc.addObject("PartDesign::Pad", "Pad1")
+    body.addObject(base)
+    body.Tip = base
+
+    spine = _make_spine_feature(doc, "SpineWire")
+    _strip_edge_names(spine)
+
+    result = runner._op_sketch_subtractive_pipe(
+        {
+            "document_id": "edit",
+            "workspace": str(tmp_path),
+            "body_name": "Body",
+            "sketch_name": "Sketch1",
+            "spine_object_name": "SpineWire",
+            "spine_subname": "Edge1",
+            "pipe_name": "Pipe1",
+        }
+    )
+
+    assert result["ok"] is True
+    assert result["result"]["spine_subname"] == "Edge1"
+    pipe: Any = doc.objects["Pipe1"]
+    assert pipe.Spine == (spine, ["Edge1"])
+def test_create_sketch_with_body_name_enrolls_in_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = _FakeDoc()
+    body = doc.addObject("PartDesign::Body", "Body")
+    body.Tip = types.SimpleNamespace(Shape=_FakeShape())
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
+
+    result = runner._op_create_sketch(
+        {
+            "document_id": "edit",
+            "workspace": str(tmp_path),
+            "sketch_name": "Profile",
+            "body_name": "Body",
+        }
+    )
+
+    assert result["ok"] is True
+    sketch = doc.objects["Profile"]
+    assert sketch in body.Group
+    assert body.Tip is not None
+
+
+def test_create_sketch_rejects_missing_body_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = _FakeDoc()
+    _install_fake_freecad(monkeypatch, doc)
+    runner._op_create_document({"document_id": "edit", "workspace": str(tmp_path)})
+
+    result = runner._op_create_sketch(
+        {
+            "document_id": "edit",
+            "workspace": str(tmp_path),
+            "sketch_name": "Profile",
+            "body_name": "MissingBody",
+        }
+    )
+
+    assert result["ok"] is False
+    assert "body" in result["error"].lower()

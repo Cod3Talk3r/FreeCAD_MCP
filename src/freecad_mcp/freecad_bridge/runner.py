@@ -4921,6 +4921,11 @@ def _op_create_sketch(params: dict[str, Any]) -> dict[str, Any]:
     document_id = params.get("document_id") or ""
     sketch_name = params.get("sketch_name") or "Sketch"
     workspace_str = params.get("workspace") or ""
+    body_name = params.get("body_name")
+    if body_name is not None and not str(body_name).strip():
+        return {"ok": False, "op": "create_sketch", "error": "body_name must not be empty."}
+    if body_name is not None:
+        body_name = str(body_name).strip()
 
     if not sketch_name.strip():
         return {"ok": False, "op": "create_sketch", "error": "sketch_name must not be empty."}
@@ -4958,6 +4963,20 @@ def _op_create_sketch(params: dict[str, Any]) -> dict[str, Any]:
         # Identity placement: the sketch plane coincides with the document XY plane.
         sketch.Placement = _FC.Placement(_FC.Vector(0, 0, 0), _FC.Rotation())
         doc.recompute()
+
+        if body_name is not None:
+            body = doc.getObject(body_name)
+            if body is None:
+                raise ValueError(f"body '{body_name}' not found")
+            if getattr(body, "TypeId", "") != "PartDesign::Body":
+                raise ValueError(
+                    f"object '{body_name}' is type '{getattr(body, 'TypeId', '?')}', "
+                    f"not 'PartDesign::Body'."
+                )
+            body_members = list(getattr(body, "Group", []) or [])
+            if sketch not in body_members and sketch not in list(getattr(body, "outList", []) or []):
+                body.addObject(sketch)
+            doc.recompute()
 
         fcstd_path = wks.document_path(normalized)
         def _write_tmp(tmp_path: str) -> None:
@@ -11826,11 +11845,12 @@ def _op_sketch_additive_pipe(params: dict[str, Any]) -> dict[str, Any]:
         spine_ref: Any = spine_obj
         if spine_subname is not None and str(spine_subname).strip():
             spine_subname = str(spine_subname).strip()
-            edge_names = [getattr(e, "Name", None) for e in spine_edges]
+            edge_names = ["Edge%d" % (i + 1) for i in range(len(spine_edges))]
             if spine_subname not in edge_names:
                 return _fail(
-                    f"spine_subname '{spine_subname}' does not match any edge of "
-                    f"spine object '{spine_object_name}' (edges: {edge_names})."
+                    f"spine_subname '{spine_subname}' is invalid for spine object "
+                    f"'{spine_object_name}'. Expected an edge reference in range "
+                    f"Edge1..Edge{len(spine_edges)}."
                 )
             spine_ref = (spine_obj, [spine_subname])
 
@@ -12124,11 +12144,12 @@ def _op_sketch_subtractive_pipe(params: dict[str, Any]) -> dict[str, Any]:
         spine_ref: Any = spine_obj
         if spine_subname is not None and str(spine_subname).strip():
             spine_subname = str(spine_subname).strip()
-            edge_names = [getattr(e, "Name", None) for e in spine_edges]
+            edge_names = ["Edge%d" % (i + 1) for i in range(len(spine_edges))]
             if spine_subname not in edge_names:
                 return _fail(
-                    f"spine_subname '{spine_subname}' does not match any edge of "
-                    f"spine object '{spine_object_name}' (edges: {edge_names})."
+                    f"spine_subname '{spine_subname}' is invalid for spine object "
+                    f"'{spine_object_name}'. Expected an edge reference in range "
+                    f"Edge1..Edge{len(spine_edges)}."
                 )
             spine_ref = (spine_obj, [spine_subname])
 

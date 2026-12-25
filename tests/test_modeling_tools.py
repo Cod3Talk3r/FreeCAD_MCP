@@ -8,11 +8,15 @@ accepted, legacy nested envelopes still work, and every failure becomes a
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
+import pytest
+from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent
 
+from freecad_mcp.tools import modeling
 from freecad_mcp.tools.modeling import _run_bridge_op
 
 
@@ -27,6 +31,27 @@ class _FakeBridge:
         if self.error is not None:
             raise self.error
         return self.result
+
+
+@pytest.mark.parametrize("extra", [
+    {"body_name": "BaseBody"}, {"body_name": "MissingBody"}, {},
+    {"body_name": None}, {"body_name": ""},
+], ids=["valid", "missing", "omitted", "null", "empty"])
+def test_create_sketch_forwards_non_null_body_name(
+    monkeypatch: pytest.MonkeyPatch, extra: dict[str, str | None]
+) -> None:
+    bridge = _FakeBridge(result={"sketch_name": "Profile"})
+    monkeypatch.setattr(modeling, "_make_bridge", lambda settings: bridge)
+    server = MCPServer("test")
+    modeling._register_tools(server, modeling.Settings())
+    params = {"document_id": "demo", "sketch_name": "Profile"}
+    asyncio.run(server.call_tool("create_sketch", {"params": {**params, **extra}}))
+    (op, payload, _), = bridge.calls
+    assert op == "create_sketch"
+    expected = {**params, "workspace": ""}
+    if (name := extra.get("body_name")) is not None:
+        expected["body_name"] = name
+    assert payload == expected
 
 
 def test_run_bridge_op_accepts_bare_success_payload() -> None:

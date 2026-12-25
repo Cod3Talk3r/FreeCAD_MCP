@@ -2041,6 +2041,9 @@ class CreateSketchParams(BaseModel):
     workspace: Optional[str] = Field(
         default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace."
     )
+    body_name: Optional[str] = Field(
+        default=None, description="Optional existing PartDesign::Body to enroll the new sketch into."
+    )
 
 
 class CreateBodyParams(BaseModel):
@@ -4265,6 +4268,8 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "sketch_name": params.sketch_name,
             "workspace": params.workspace or "",
         }
+        if params.body_name is not None:
+            bridge_params["body_name"] = params.body_name
         result = _run_bridge_op(bridge, "create_sketch", bridge_params)
         if isinstance(result, CallToolResult):
             return result  # type: ignore[return-value]
