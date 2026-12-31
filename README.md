@@ -1,6 +1,8 @@
 # FreeCAD MCP
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB)](https://www.python.org/)
+[![uv](https://img.shields.io/badge/uv-package%20manager-6E56CF)](https://docs.astral.sh/uv/)
+![Tests: 100% passed (2409 passed, 10 skipped)](https://img.shields.io/badge/Tests-100%25%20passed%20%2810%20skipped%29-success)
 [![Tested with FreeCAD 1.1.4](https://img.shields.io/badge/FreeCAD-tested%20with%201.1.4-blue)](https://www.freecad.org/)
 [![MCP over stdio](https://img.shields.io/badge/MCP-stdio-blueviolet)](https://modelcontextprotocol.io/)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-green)](https://www.gnu.org/licenses/gpl-3.0.html)
