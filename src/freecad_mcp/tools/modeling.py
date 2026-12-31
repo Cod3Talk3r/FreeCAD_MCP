@@ -426,6 +426,9 @@ class CreateSketchResult(BaseModel):
     type: str = Field(description="FreeCAD TypeId, 'Sketcher::SketchObject'.")
     plane: str = Field(description="Initial sketch plane, e.g. 'XY'.")
     edges: int = Field(description="Number of Sketcher geometries in the sketch (0 on creation).")
+    placement: Optional[dict[str, Any]] = Field(
+        default=None, description="Sketch placement base and rotation, if available."
+    )
 
 
 class CreateBodyResult(BaseModel):
@@ -954,6 +957,83 @@ class SketchSubtractivePipeResult(BaseModel):
     )
 
 
+class SketchHelixParams(BaseModel):
+    """Parameters for creating a native PartDesign::AdditiveHelix or SubtractiveHelix.
+
+    The profile sketch determines the radial location of the helix; the reference
+    axis defines the screw axis.  Exactly two of pitch, height and turns must be
+    provided (the third is derived by the kernel).
+    """
+
+    document_id: str = Field(description="Existing document containing the Body and sketch.")
+    body_name: str = Field(
+        default="Body",
+        description="Name of the PartDesign::Body that owns the sketch and will own the Helix.",
+    )
+    sketch_name: str = Field(
+        description="Name of the Sketcher::SketchObject to use as the Helix profile."
+    )
+    feature_name: str = Field(
+        default="AdditiveHelix", description="Name for the new PartDesign::Helix object."
+    )
+    operation: str = Field(
+        default="additive",
+        description="'additive' creates PartDesign::AdditiveHelix; 'subtractive' creates PartDesign::SubtractiveHelix.",
+    )
+    reference_axis: Optional[str] = Field(
+        default=None,
+        description="Optional explicit axis reference as '<object>.<subelement>' "
+        "(e.g. 'Body.Origin.Z_Axis' or 'Body.Origin.X_Axis'). When omitted, the "
+        "Body's principal Z axis is used.",
+    )
+    pitch: Optional[float] = Field(
+        default=None, description="Axial advance per turn in millimetres."
+    )
+    height: Optional[float] = Field(
+        default=None, description="Total helix height in millimetres."
+    )
+    turns: Optional[float] = Field(
+        default=None, description="Number of helix turns (positive fractional allowed)."
+    )
+    handedness: str = Field(
+        default="right", description="'right' or 'left' helix handedness."
+    )
+    reversed: bool = Field(
+        default=False, description="Whether to reverse the helix direction."
+    )
+    workspace: Optional[str] = Field(
+        default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace."
+    )
+
+
+class SketchHelixResult(BaseModel):
+    """Result of sketch_helix."""
+
+    document_id: str = Field(description="Validated document identifier.")
+    body_name: str = Field(description="Name of the PartDesign::Body containing the Helix.")
+    feature_name: str = Field(description="Name of the created PartDesign::Helix.")
+    feature_type: str = Field(description="FreeCAD TypeId of the created feature.")
+    profile_name: str = Field(description="Name of the sketch used as the profile.")
+    reference_axis: Optional[str] = Field(
+        default=None, description="Axis reference used for the helix, if any."
+    )
+    pitch: Optional[float] = Field(default=None, description="Effective pitch in millimetres.")
+    height: Optional[float] = Field(default=None, description="Effective height in millimetres.")
+    turns: Optional[float] = Field(default=None, description="Effective number of turns.")
+    handedness: str = Field(description="Helix handedness.")
+    reversed: bool = Field(description="Whether the helix direction is reversed.")
+    volume: Optional[float] = Field(
+        default=None, description="Volume of the resulting solid in cubic millimetres, if available."
+    )
+    bounding_box: Optional[dict[str, float]] = Field(
+        default=None, description="Bounding box of the resulting solid, if available."
+    )
+    solids_count: int = Field(description="Number of solids in the resulting shape.")
+    meta_before: dict[str, Any] = Field(
+        description="Document metadata snapshot before the operation."
+    )
+
+
 class SketchAdditiveLoftParams(BaseModel):
     """Parameters for creating a PartDesign::AdditiveLoft from an existing sketch profile and sections."""
 
@@ -1304,6 +1384,11 @@ class TopologyInspectionResult(BaseModel):
     face_count: int = Field(description="Number of faces in the shape.")
     edge_count: int = Field(description="Number of edges in the shape.")
     vertex_count: int = Field(description="Number of vertexes in the shape.")
+    wire_length: Optional[float] = Field(default=None, description="Total length of a Wire shape in millimetres.")
+    edges: Optional[list[dict[str, Any]]] = Field(default=None, description="Per-edge summary for Wire shapes.")
+    samples: Optional[list[dict[str, Any]]] = Field(default=None, description="Sampled points and tangents.")
+    sampling: Optional[dict[str, Any]] = Field(default=None, description="Sampling domain and units.")
+    section: Optional[dict[str, Any]] = Field(default=None, description="Planar section result.")
     subelement: Optional[dict[str, Any]] = Field(
         default=None, description="Inspected subelement metadata, if requested."
     )
@@ -1456,6 +1541,17 @@ class TopologyInspectionParams(BaseModel):
     subelement_name: Optional[str] = Field(
         default=None, description="Named subelement reference (e.g. 'Face1', 'Edge1')."
     )
+    sample_count: int = Field(
+        default=0, ge=0, le=129, description="Samples per edge, uniformly spaced in native curve parameter. 0 disables extended inspection."
+    )
+    sample_edge_index: Optional[int] = Field(
+        default=None, ge=0, description="Zero-based index in Shape.Edges. Omit for ordered traversal of a Wire or inspection of an Edge."
+    )
+    section_origin: Optional[list[float]] = Field(default=None, description="Plane origin [x,y,z] in mm.")
+    section_half_plane: bool = Field(default=False, description="Keep only the nonnegative local reference coordinate.")
+    section_normal: Optional[list[float]] = Field(default=None, description="Plane normal [x,y,z].")
+    section_reference: Optional[list[float]] = Field(default=None, description="In-plane reference direction [x,y,z].")
+    section_sample_count: int = Field(default=0, ge=0, le=129, description="Samples per section curve. 0 disables.")
     workspace: Optional[str] = Field(
         default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace."
     )
@@ -1971,6 +2067,14 @@ class CreateWireParams(BaseModel):
             "the final edge must also connect back to the first."
         ),
     )
+    helix: Optional[dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "Optional analytical helix snapshot. Incompatible with nonempty points, "
+            "segments or closed=true. Requires radius and exactly two "
+            "of pitch, height, turns."
+        ),
+    )
     workspace: Optional[str] = Field(
         default=None, description="Optional workspace path. Defaults to FREECAD_MCP_WORKSPACE env or cwd/freecad-mcp-workspace."
     )
@@ -2043,6 +2147,14 @@ class CreateSketchParams(BaseModel):
     )
     body_name: Optional[str] = Field(
         default=None, description="Optional existing PartDesign::Body to enroll the new sketch into."
+    )
+    principal_plane: Optional[str] = Field(
+        default=None,
+        description="Optional initial sketch plane: 'XY' (default), 'XZ', or 'YZ'. Defaults to XY when omitted."
+    )
+    local_offset: Optional[list[float]] = Field(
+        default=None,
+        description="Optional rigid local offset [x, y, z] in millimetres applied to the sketch origin before the plane rotation."
     )
 
 
@@ -3467,7 +3579,17 @@ def _register_tools(server: Any, settings: Settings) -> None:
             raise ValueError("closed must be a boolean.")
 
         segments = params.segments
-        if segments is not None:
+        helix = params.helix
+        if helix is not None:
+            # Analytical helix mode: mutually exclusive with points/segments/closed.
+            if segments is not None:
+                raise ValueError("helix is mutually exclusive with segments.")
+            if params.points:
+                raise ValueError("helix is mutually exclusive with points.")
+            if params.closed:
+                raise ValueError("helix is mutually exclusive with closed.")
+            seen_segments = None
+        elif segments is not None:
             if not isinstance(segments, list) or len(segments) < 1:
                 raise ValueError("segments must be a non-empty list of wire segments.")
             seen_segments: list[dict[str, Any]] = []
@@ -3526,8 +3648,9 @@ def _register_tools(server: Any, settings: Settings) -> None:
             "document_id": params.document_id,
             "wire_name": params.wire_name,
             "segments": seen_segments if segments is not None else None,
-            "points": params.points,
-            "closed": params.closed,
+            "points": None if helix is not None else params.points,
+            "closed": False if helix is not None else params.closed,
+            "helix": helix,
             "workspace": params.workspace or "",
         }
         result = _run_bridge_op(bridge, "create_wire", bridge_params)
@@ -4270,6 +4393,10 @@ def _register_tools(server: Any, settings: Settings) -> None:
         }
         if params.body_name is not None:
             bridge_params["body_name"] = params.body_name
+        if params.principal_plane is not None:
+            bridge_params["principal_plane"] = params.principal_plane
+        if params.local_offset is not None:
+            bridge_params["local_offset"] = params.local_offset
         result = _run_bridge_op(bridge, "create_sketch", bridge_params)
         if isinstance(result, CallToolResult):
             return result  # type: ignore[return-value]
@@ -4280,6 +4407,7 @@ def _register_tools(server: Any, settings: Settings) -> None:
             type=result.get("type", "Sketcher::SketchObject"),
             plane=result.get("plane", "XY"),
             edges=result.get("edges", 0),
+            placement=result.get("placement"),
         )
 
     # ------------------------------------------------------------------
@@ -5781,6 +5909,63 @@ def _register_tools(server: Any, settings: Settings) -> None:
         )
 
     # ------------------------------------------------------------------
+    # sketch_helix
+    # ------------------------------------------------------------------
+    @server.tool(
+        name="sketch_helix",
+        title="Create a native PartDesign AdditiveHelix or SubtractiveHelix",
+        description=(
+            "Create a native PartDesign::AdditiveHelix or PartDesign::SubtractiveHelix "
+            "from an existing sketch profile and a reference axis.  The profile sketch "
+            "determines the radial location of the helix; the reference axis defines "
+            "the screw axis.  Exactly two of pitch, height and turns must be provided; "
+            "the kernel derives the third.  The document is recomputed, saved "
+            "atomically, and its revision is bumped."
+        ),
+        structured_output=True,
+    )
+    def sketch_helix_tool(params: SketchHelixParams) -> SketchHelixResult:
+        """Create a PartDesign Helix from a sketch profile and axis and return its info."""
+        validate_direct_request("sketch_helix", params.model_dump())
+
+        bridge = _make_bridge(settings)
+        bridge_params: dict[str, Any] = {
+            "document_id": params.document_id,
+            "body_name": params.body_name,
+            "sketch_name": params.sketch_name,
+            "feature_name": params.feature_name,
+            "operation": params.operation,
+            "reference_axis": params.reference_axis,
+            "pitch": params.pitch,
+            "height": params.height,
+            "turns": params.turns,
+            "handedness": params.handedness,
+            "reversed": params.reversed,
+            "workspace": params.workspace or "",
+        }
+        result = _run_bridge_op(bridge, "sketch_helix", bridge_params)
+        if isinstance(result, CallToolResult):
+            return result  # type: ignore[return-value]
+
+        return SketchHelixResult(
+            document_id=params.document_id,
+            body_name=result.get("body_name", params.body_name),
+            feature_name=result.get("feature_name", params.feature_name),
+            feature_type=result.get("feature_type", "PartDesign::AdditiveHelix"),
+            profile_name=result.get("profile_name", params.sketch_name),
+            reference_axis=result.get("reference_axis"),
+            pitch=result.get("pitch"),
+            height=result.get("height"),
+            turns=result.get("turns"),
+            handedness=result.get("handedness", params.handedness),
+            reversed=result.get("reversed", params.reversed),
+            volume=result.get("volume"),
+            bounding_box=result.get("bounding_box"),
+            solids_count=result.get("solids_count", 0),
+            meta_before=result.get("meta_before", {}),
+        )
+
+    # ------------------------------------------------------------------
     # sketch_additive_loft
     # ------------------------------------------------------------------
     @server.tool(
@@ -6598,6 +6783,17 @@ def _register_tools(server: Any, settings: Settings) -> None:
             bridge_params["subelement_index"] = params.subelement_index
         if params.subelement_name is not None:
             bridge_params["subelement_name"] = params.subelement_name
+        bridge_params["sample_count"] = params.sample_count
+        if params.sample_edge_index is not None:
+            bridge_params["sample_edge_index"] = params.sample_edge_index
+        if params.section_origin is not None:
+            bridge_params["section_origin"] = params.section_origin
+        if params.section_normal is not None:
+            bridge_params["section_normal"] = params.section_normal
+        if params.section_reference is not None:
+            bridge_params["section_reference"] = params.section_reference
+        bridge_params["section_sample_count"] = params.section_sample_count
+        bridge_params["section_half_plane"] = params.section_half_plane
         result = _run_bridge_op(bridge, "topology_inspection", bridge_params)
         if isinstance(result, CallToolResult):
             return result  # type: ignore[return-value]
@@ -6613,6 +6809,11 @@ def _register_tools(server: Any, settings: Settings) -> None:
             vertex_count=result.get("vertex_count", 0),
             subelement=result.get("subelement"),
             subelement_error=result.get("subelement_error"),
+            wire_length=result.get("wire_length"),
+            edges=result.get("edges"),
+            samples=result.get("samples"),
+            sampling=result.get("sampling"),
+            section=result.get("section"),
         )
 
     # ------------------------------------------------------------------

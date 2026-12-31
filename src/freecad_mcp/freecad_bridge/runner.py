@@ -188,6 +188,7 @@ OP_SKETCH_SUBTRACTIVE_LOFT = "sketch_subtractive_loft"
 OP_SKETCH_HOLE = "sketch_hole"
 OP_SKETCH_ATTACH_SUPPORT = "sketch_attach_support"
 OP_SKETCH_ADD_EXTERNAL_GEOMETRY = "sketch_add_external_geometry"
+OP_SKETCH_HELIX = "sketch_helix"
 OP_DELETE_OBJECT = "delete_object"
 OP_PARTDESIGN_FILLET = "partdesign_fillet"
 OP_PARTDESIGN_CHAMFER = "partdesign_chamfer"
@@ -3908,8 +3909,93 @@ def _op_create_wire(params: dict[str, Any]) -> dict[str, Any]:
             and abs(a.z - b.z) <= _CONNECT_TOL
         )
 
+    helix_raw = params.get("helix")
+    helix_mode = False
+    spine_shape_helix = None
+    if helix_raw is not None:
+        if points_raw not in (None, []) or segments_raw is not None or closed:
+            return {"ok": False, "op": "create_wire", "error": "helix is mutually exclusive with points, segments and closed=true."}
+        if not isinstance(helix_raw, dict):
+            return {"ok": False, "op": "create_wire", "error": "helix must be an object."}
+        try:
+            radius = float(helix_raw.get("radius"))
+        except (TypeError, ValueError):
+            return {"ok": False, "op": "create_wire", "error": "helix.radius must be numeric."}
+        if not __import__("math").isfinite(radius) or radius <= 0:
+            return {"ok": False, "op": "create_wire", "error": "helix.radius must be positive finite."}
+        pitch_raw = helix_raw.get("pitch")
+        height_raw = helix_raw.get("height")
+        turns_raw = helix_raw.get("turns")
+        provided = [v is not None for v in (pitch_raw, height_raw, turns_raw)]
+        if sum(provided) != 2:
+            return {"ok": False, "op": "create_wire", "error": "helix requires exactly two of pitch, height, turns."}
+        try:
+            pitch = None if pitch_raw is None else float(pitch_raw)
+            height = None if height_raw is None else float(height_raw)
+            turns = None if turns_raw is None else float(turns_raw)
+        except (TypeError, ValueError):
+            return {"ok": False, "op": "create_wire", "error": "helix pitch/height/turns must be numeric."}
+        mathm = __import__("math")
+        for val, name in ((pitch, "pitch"), (height, "height"), (turns, "turns")):
+            if val is not None and (not mathm.isfinite(val) or val <= 0):
+                return {"ok": False, "op": "create_wire", "error": "helix." + name + " must be positive finite."}
+        if pitch is None:
+            pitch = height / turns
+        if height is None:
+            height = pitch * turns
+        if turns is None:
+            turns = height / pitch
+        if not (mathm.isfinite(pitch) and mathm.isfinite(height)):
+            return {"ok": False, "op": "create_wire", "error": "helix derived values are not finite."}
+        handedness = str(helix_raw.get("handedness", "right")).strip().lower()
+        if handedness not in ("right", "left"):
+            return {"ok": False, "op": "create_wire", "error": "helix.handedness must be 'right' or 'left'."}
+        origin = helix_raw.get("origin", {"x": 0, "y": 0, "z": 0}) or {}
+        try:
+            ox = float(origin.get("x", 0)); oy = float(origin.get("y", 0)); oz = float(origin.get("z", 0))
+        except (TypeError, ValueError, AttributeError):
+            return {"ok": False, "op": "create_wire", "error": "helix.origin must be {x,y,z}."}
+        if any(not mathm.isfinite(v) for v in (ox, oy, oz)):
+            return {"ok": False, "op": "create_wire", "error": "helix.origin must be finite."}
+        spine_shape = _Part.makeHelix(pitch, height, radius, 0.0, handedness == "left")
+        if spine_shape is None or getattr(spine_shape, "isNull", lambda: False)():
+            return {"ok": False, "op": "create_wire", "error": "constructed helix spine is null."}
+        start_dir = helix_raw.get("start_direction", {"x": 1, "y": 0, "z": 0}) or {}
+        try:
+            sx, sy, sz = (float(start_dir.get(k, d)) for k, d in zip("xyz", (1, 0, 0)))
+        except (TypeError, ValueError, AttributeError):
+            return {"ok": False, "op": "create_wire", "error": "helix.start_direction must be {x,y,z}."}
+        axis = helix_raw.get("axis", {"x": 0, "y": 0, "z": 1}) or {}
+        try:
+            ax = float(axis.get("x", 0)); ay = float(axis.get("y", 0)); az = float(axis.get("z", 1))
+        except (TypeError, ValueError, AttributeError):
+            return {"ok": False, "op": "create_wire", "error": "helix.axis must be {x,y,z}."}
+        alen = mathm.sqrt(ax*ax + ay*ay + az*az)
+        if alen <= 0 or not mathm.isfinite(alen):
+            return {"ok": False, "op": "create_wire", "error": "helix.axis must be nonzero finite."}
+        radial_length = math.hypot(sx, sy, sz)
+        if not math.isfinite(radial_length) or radial_length == 0:
+            return {"ok": False, "op": "create_wire", "error": "helix.start_direction must be nonzero finite."}
+        w = _FC.Vector(ax / alen, ay / alen, az / alen)
+        radial = _FC.Vector(sx / radial_length, sy / radial_length, sz / radial_length)
+        v = w.cross(radial)
+        if v.Length < 1e-12:
+            return {"ok": False, "op": "create_wire", "error": "helix.start_direction must not be parallel to axis."}
+        u = v.cross(w)
+        placement = _FC.Placement(_FC.Vector(ox, oy, oz), _FC.Rotation(u, v, w, "ZXY"))
+        spine_shape.Placement = placement.multiply(spine_shape.Placement)
+        try:
+            if not bool(spine_shape.isValid()):
+                return {"ok": False, "op": "create_wire", "error": "constructed helix spine is not valid."}
+        except Exception as exc:
+            return {"ok": False, "op": "create_wire", "error": f"Could not validate helix: {exc}"}
+        helix_mode = True
+        spine_shape_helix = spine_shape
     segments: list[dict[str, Any]] = []
-    if segments_raw is not None:
+    if helix_mode:
+        segments = []
+    elif segments_raw is not None:
+
         # Segment-based API (supports lines and arcs).
         if not isinstance(segments_raw, list) or len(segments_raw) < 1:
             return {
@@ -4068,7 +4154,10 @@ def _op_create_wire(params: dict[str, Any]) -> dict[str, Any]:
             return _fail(f"object '{wire_name}' already exists in document '{normalized}'.")
 
         # Assemble ordered edges into a single Part::Wire.
-        wire = _Part.Wire(edges)
+        if helix_mode:
+            wire = spine_shape_helix
+        else:
+            wire = _Part.Wire(edges)
         if wire is None:
             return _fail("Wire creation returned no shape.")
         try:
@@ -4078,7 +4167,7 @@ def _op_create_wire(params: dict[str, Any]) -> dict[str, Any]:
             pass
         if getattr(wire, "ShapeType", "") != "Wire":
             return _fail(f"Created shape is not a Wire (type: {getattr(wire, 'ShapeType', '')}).")
-        edge_count = len(edges)
+        edge_count = len(wire.Edges) if helix_mode else len(edges)
 
         # Allocate the object name without touching existing objects.
         actual_name = wire_name
@@ -4961,7 +5050,25 @@ def _op_create_sketch(params: dict[str, Any]) -> dict[str, Any]:
             obj_name = f"{sketch_name}_{counter}"
         sketch = doc.addObject("Sketcher::SketchObject", obj_name)
         # Identity placement: the sketch plane coincides with the document XY plane.
-        sketch.Placement = _FC.Placement(_FC.Vector(0, 0, 0), _FC.Rotation())
+        # Optional principal_plane rotates the sketch into XZ or YZ; local_offset is
+        # applied in the local sketch frame before the plane rotation.
+        plane = str(params.get("principal_plane") or "XY").upper()
+        if plane not in ("XY", "XZ", "YZ"):
+            plane = "XY"
+        local_offset = params.get("local_offset")
+        if local_offset is not None:
+            if not isinstance(local_offset, list) or len(local_offset) != 3:
+                raise ValueError("local_offset must be a list of three numbers.")
+            offset = _FC.Vector(*[float(x) for x in local_offset])
+        else:
+            offset = _FC.Vector(0, 0, 0)
+        if plane == "XY":
+            rotation = _FC.Rotation()
+        elif plane == "XZ":
+            rotation = _FC.Rotation(_FC.Vector(1, 0, 0), 90)
+        else:
+            rotation = _FC.Rotation(_FC.Vector(0, 1, 0), 90)
+        sketch.Placement = _FC.Placement(rotation.multVec(offset), rotation)
         doc.recompute()
 
         if body_name is not None:
@@ -4995,6 +5102,22 @@ def _op_create_sketch(params: dict[str, Any]) -> dict[str, Any]:
             pass
         return {"ok": False, "op": "create_sketch", "error": f"FreeCAD error: {exc}"}
 
+    placement_info: Any = None
+    try:
+        placement = getattr(sketch, "Placement", None)
+        if placement is not None:
+            base = getattr(placement, "Base", None)
+            rot = getattr(placement, "Rotation", None)
+            if base is not None and rot is not None:
+                placement_info = {
+                    "x": float(base.x),
+                    "y": float(base.y),
+                    "z": float(base.z),
+                    "axis": [float(rot.Axis.x), float(rot.Axis.y), float(rot.Axis.z)],
+                    "angle": float(rot.Angle),
+                }
+    except Exception:
+        placement_info = None
     ws_mod.release_lock(lock_path, pid)
     return {
         "ok": True,
@@ -5003,8 +5126,9 @@ def _op_create_sketch(params: dict[str, Any]) -> dict[str, Any]:
             "document_id": normalized,
             "sketch_name": obj_name,
             "type": "Sketcher::SketchObject",
-            "plane": "XY",
+            "plane": plane,
             "edges": 0,
+            "placement": placement_info,
             "meta_before": meta_before,
         },
     }
@@ -12281,6 +12405,376 @@ def _op_sketch_subtractive_pipe(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _op_sketch_helix(params: dict[str, Any]) -> dict[str, Any]:
+    """Create a native PartDesign::AdditiveHelix or SubtractiveHelix from a sketch and axis.
+
+    Uses a native ``PartDesign::Body`` and ``PartDesign::AdditiveHelix`` /
+    ``PartDesign::SubtractiveHelix``.  The target Body must already exist and its Tip
+    must be a valid solid (e.g. a Pad).  The profile sketch must already be a member
+    of the specified Body.  Exactly two of pitch, height and turns must be provided;
+    the kernel derives the third.
+
+    The profile sketch determines the radial location of the helix.  The reference axis
+    defines the screw axis.  After recompute, the resulting Helix shape is validated
+    (non-null solid with at least one solid).  The document is locked, recomputed,
+    saved atomically, and its revision is bumped.
+
+    On any failure before the atomic save, the lock is released and the on-disk
+    document is left unmodified.
+    """
+    from freecad_mcp.freecad_bridge import workspace as ws_mod
+
+    document_id = params.get("document_id") or ""
+    body_name_raw = params.get("body_name", "Body")
+    sketch_name_raw = params.get("sketch_name", "")
+    feature_name_raw = params.get("feature_name", "AdditiveHelix")
+    operation = str(params.get("operation", "additive")).strip().lower()
+    reference_axis_raw = params.get("reference_axis")
+    pitch = params.get("pitch")
+    height = params.get("height")
+    turns = params.get("turns")
+    handedness = str(params.get("handedness", "right")).strip().lower()
+    reversed_flag = bool(params.get("reversed", False))
+    workspace_str = params.get("workspace") or ""
+
+    if operation not in ("additive", "subtractive"):
+        return {"ok": False, "op": "sketch_helix", "error": "operation must be 'additive' or 'subtractive'."}
+    if handedness not in ("right", "left"):
+        return {"ok": False, "op": "sketch_helix", "error": "handedness must be 'right' or 'left'."}
+
+    # Exactly two of pitch, height, turns must be provided.
+    provided = sum(1 for v in (pitch, height, turns) if v is not None)
+    if provided != 2:
+        return {
+            "ok": False,
+            "op": "sketch_helix",
+            "error": "exactly two of pitch, height and turns must be provided (got %d)." % provided,
+        }
+    if pitch is not None and (not isinstance(pitch, (int, float)) or isinstance(pitch, bool) or not 0 < pitch < float('inf')):
+        return {"ok": False, "op": "sketch_helix", "error": "pitch must be a positive number."}
+    if height is not None and (not isinstance(height, (int, float)) or isinstance(height, bool) or not 0 < height < float('inf')):
+        return {"ok": False, "op": "sketch_helix", "error": "height must be a positive number."}
+    if turns is not None and (not isinstance(turns, (int, float)) or isinstance(turns, bool) or not 0 < turns < float('inf')):
+        return {"ok": False, "op": "sketch_helix", "error": "turns must be a positive number."}
+
+    try:
+        normalized = ws_mod.validate_document_id(document_id)
+    except ValueError as exc:
+        return {"ok": False, "op": "sketch_helix", "error": str(exc)}
+
+    if not str(body_name_raw).strip():
+        return {"ok": False, "op": "sketch_helix", "error": "body_name must not be empty."}
+    body_name = str(body_name_raw)
+
+    if not str(sketch_name_raw).strip():
+        return {"ok": False, "op": "sketch_helix", "error": "sketch_name must not be empty."}
+    sketch_name = str(sketch_name_raw)
+
+    if not str(feature_name_raw).strip():
+        return {"ok": False, "op": "sketch_helix", "error": "feature_name must not be empty."}
+    feature_name = str(feature_name_raw)
+
+    try:
+        wks = (
+            ws_mod.Workspace.from_env() if not workspace_str else ws_mod.Workspace(root=os.path.normpath(workspace_str))
+        )
+    except Exception as exc:
+        return {"ok": False, "op": "sketch_helix", "error": f"workspace error: {exc}"}
+
+    pid = os.getpid()
+    lock_path = wks.lock_path(normalized)
+    lock_status = ws_mod.try_acquire_lock(lock_path, pid=pid)
+    if lock_status.get("status") not in ("acquired", "reacquired"):
+        return {"ok": False, "op": "sketch_helix", "error": lock_status.get("error", "lock failed")}
+
+    try:
+        meta_before = ws_mod.read_meta(wks.meta_path(normalized))
+    except Exception as exc:
+        ws_mod.release_lock(lock_path, pid)
+        return {"ok": False, "op": "sketch_helix", "error": f"metadata read error: {exc}"}
+
+    def _fail(message: str) -> dict[str, Any]:
+        ws_mod.release_lock(lock_path, pid)
+        return {"ok": False, "op": "sketch_helix", "error": message}
+
+    try:
+        import FreeCAD as _FC  # noqa: PLC0415 - imported lazily inside FreeCAD runtime
+        import PartDesign  # noqa: F401,PLC0415 - register PartDesign types with FreeCAD
+        doc = _open_existing_document(_FC, wks, normalized)
+
+        # Require an existing PartDesign::Body with a valid, non-null solid Tip.
+        body = doc.getObject(body_name)
+        if body is None:
+            return _fail(f"body '{body_name}' not found")
+        if getattr(body, "TypeId", "") != "PartDesign::Body":
+            return _fail(
+                f"object '{body_name}' is type '{getattr(body, 'TypeId', '?')}', not 'PartDesign::Body'; "
+                f"cannot create a Helix."
+            )
+        body_name_used = getattr(body, "Name", body_name)
+
+        tip = getattr(body, "Tip", None)
+        if tip is None:
+            return _fail(
+                f"Body '{body_name_used}' has no Tip.  A Helix requires a valid base solid.  "
+                f"Create a Pad or other base solid before adding a Helix."
+            )
+        tip_shape = getattr(tip, "Shape", None)
+        if tip_shape is None or getattr(tip_shape, "isNull", lambda: False)() or not bool(tip_shape.isValid()):
+            return _fail(
+                f"Body '{body_name_used}' Tip '{getattr(tip, 'Name', '?')}' has no valid base solid.  "
+                f"Create a Pad or other base solid before adding a Helix."
+            )
+
+        base_volume = float(tip_shape.Volume)
+        if len(tip_shape.Solids) != 1 or not 0 < base_volume < float('inf'):
+            return _fail("Helix requires a positive-volume single solid Tip.")
+
+        # Require an existing Sketcher::SketchObject that is already a member
+        # of the specified Body.  Do not silently change ownership.
+        sketch = doc.getObject(sketch_name)
+        if sketch is None:
+            return _fail(f"sketch '{sketch_name}' not found")
+        if getattr(sketch, "TypeId", "") != "Sketcher::SketchObject":
+            return _fail(
+                f"object '{sketch_name}' is type '{getattr(sketch, 'TypeId', '?')}', not 'Sketcher::SketchObject'; "
+                f"cannot create a Helix from it."
+            )
+        body_members = list(getattr(body, "Group", []) or [])
+        if sketch not in body_members:
+            return _fail(
+                f"sketch '{sketch_name}' is not a member of Body '{body_name_used}'.  "
+                f"Add the sketch to the Body first or choose the Body that already contains it."
+            )
+
+        # Resolve the reference axis.  A standalone Z-axis line is created outside the
+        # Body to avoid a DAG cycle (referencing Body.Origin from within the Body is
+        # rejected by FreeCAD 1.1.4).  The line runs from (0,0,0) to (0,0,1) so it
+        # defines the helix axis direction.
+        axis_obj: Any = None
+        axis_label = "Body principal Z axis"
+        wires = sketch.Shape.Wires
+        if not wires or any(not w.isClosed() or not w.isValid() for w in wires):
+            return _fail("Helix requires a valid closed sketch profile.")
+
+        # Resolve the reference axis.  The axis must be inside the Body (FreeCAD 1.1.4
+        # rejects PartDesign Helix ReferenceAxis links to objects outside the Body).
+        # Support multi-level paths such as 'HelixBody.Origin.Z_Axis' by navigating
+        # through objects step by step.
+        axis_ref = None
+        axis_label = "Body principal Z axis"
+        if reference_axis_raw is not None and str(reference_axis_raw).strip():
+            axis_ref_str = str(reference_axis_raw).strip()
+            parts = [p.strip() for p in axis_ref_str.split(".")]
+            if len(parts) < 2:
+                return _fail(
+                    f"reference_axis '{axis_ref_str}' must be '<object>.<subelement>'."
+                )
+            axis_obj = doc.getObject(parts[0])
+            if axis_obj is None:
+                return _fail(f"axis object '{parts[0]}' not found")
+            if len(parts) == 3 and axis_obj == body and parts[1] == "Origin":
+                axis_obj = body.Origin
+            elif len(parts) != 2:
+                return _fail("Unsupported reference axis path.")
+            axis_subname = parts[-1]
+            if axis_obj == body.Origin:
+                datum = next((f for f in body.Origin.OriginFeatures if f.Name.rstrip('0123456789') == axis_subname or f.Name == axis_subname), None)
+                if datum is None:
+                    return _fail(f"Origin axis '{axis_subname}' not found.")
+                axis_ref = (datum, [""])
+            elif axis_obj in body_members:
+                axis_ref = (axis_obj, [axis_subname])
+            else:
+                return _fail("Reference axis must belong to the same Body.")
+            axis_label = axis_ref_str
+        else:
+            # No explicit axis: use the Body's principal Z axis datum.
+            origin = getattr(body, "Origin", None)
+            if origin is None:
+                return _fail(
+                    f"Body '{body_name_used}' has no Origin datum; provide reference_axis."
+                )
+            axis_ref = (next(f for f in origin.OriginFeatures if f.Name.rstrip('0123456789') == "Z_Axis"), [""])
+            axis_label = f"{body_name_used}.Origin.Z_Axis"
+
+        # Create the Helix feature.  Avoid name clashes.  The helix is added to the
+        # Body BEFORE setting its properties, matching the PartDesign::Pipe pattern
+        # (FreeCAD rejects Profile/ReferenceAxis links that cross Body scope when the
+        # feature is not yet a Group member).
+        counter = 0
+        desired_feature_name = feature_name
+        while doc.getObject(desired_feature_name) is not None:
+            counter += 1
+            desired_feature_name = f"{feature_name}_{counter}"
+        helix_type = "PartDesign::AdditiveHelix" if operation == "additive" else "PartDesign::SubtractiveHelix"
+        try:
+            helix = doc.addObject(helix_type, desired_feature_name)
+            body.addObject(helix)
+        except Exception as exc:
+            return _fail(
+                f"FreeCAD could not create a {helix_type}: {exc}.  Ensure the PartDesign "
+                f"workbench is available."
+            )
+
+        # Set the Helix profile to the existing sketch.
+        try:
+            helix.Profile = sketch
+        except Exception as exc:
+            return _fail(
+                f"FreeCAD could not set the Helix profile: {exc}.  The sketch may not contain "
+                f"a valid closed profile."
+            )
+
+        # Set the reference axis.
+        try:
+            helix.ReferenceAxis = axis_ref
+        except Exception as exc:
+            return _fail(
+                f"FreeCAD could not set the Helix reference axis: {exc}."
+            )
+
+        try:
+            helix.Mode = (
+                "pitch-height-angle" if turns is None else
+                "height-turns-angle" if pitch is None else "pitch-turns-angle"
+            )
+            if pitch is not None:
+                helix.Pitch = float(pitch)
+            if height is not None:
+                helix.Height = float(height)
+            if turns is not None:
+                helix.Turns = float(turns)
+        except Exception as exc:
+            return _fail(
+                f"FreeCAD could not set Helix pitch/height/turns: {exc}."
+            )
+
+        try:
+            helix.LeftHanded = (handedness == "left")
+        except Exception as exc:
+            return _fail(
+                f"FreeCAD could not set Helix handedness: {exc}."
+            )
+
+        try:
+            helix.Reversed = reversed_flag
+        except Exception as exc:
+            return _fail(
+                f"FreeCAD could not set Helix Reversed: {exc}."
+            )
+
+        # Recompute the document so FreeCAD evaluates the Helix feature tree.
+        doc.recompute()
+
+        # Validate the resulting Helix: it must have a valid, non-null solid shape.
+        shape = getattr(helix, "Shape", None)
+        if shape is None:
+            return _fail(
+                f"Helix '{desired_feature_name}' produced no shape.  The sketch profile may be "
+                f"open, malformed, or degenerate, or the axis may be invalid."
+            )
+        try:
+            if getattr(shape, "isNull", lambda: False)():
+                return _fail(
+                    f"Helix '{desired_feature_name}' produced a NULL shape."
+                )
+            if not bool(shape.isValid()):
+                return _fail(
+                    f"Helix '{desired_feature_name}' produced an invalid shape."
+                )
+        except Exception as exc:
+            return _fail(
+                f"Helix '{desired_feature_name}' shape validation failed: {exc}"
+            )
+
+        # Check that the shape contains at least one solid.
+        try:
+            solids = list(getattr(shape, "Solids", []) or [])
+        except Exception:
+            solids = []
+        if len(solids) != 1:
+            return _fail(
+                f"Helix '{desired_feature_name}' did not produce exactly one solid."
+            )
+
+        # Verify Body.Tip advanced to the new Helix.
+        new_tip = getattr(body, "Tip", None)
+        if new_tip is None or getattr(new_tip, "Name", None) != desired_feature_name:
+            return _fail(
+                f"Body '{body_name_used}' Tip did not advance to the new Helix "
+                f"'{desired_feature_name}' after recompute."
+            )
+
+        # Get shape info for the result.
+        volume = float(shape.Volume)
+        if not 0 < volume < float('inf') or not ((volume > base_volume) if operation == 'additive' else (volume < base_volume)):
+            return _fail("Helix did not produce the required signed volume change.")
+        try:
+            bbox = shape.BoundBox
+            bbox_info = {
+                "xmin": float(bbox.XMin),
+                "ymin": float(bbox.YMin),
+                "zmin": float(bbox.ZMin),
+                "xmax": float(bbox.XMax),
+                "ymax": float(bbox.YMax),
+                "zmax": float(bbox.ZMax),
+            }
+        except Exception:
+            bbox_info = None
+
+        # Read back effective native values.
+        effective_pitch = None
+        effective_height = None
+        effective_turns = None
+        try:
+            effective_pitch = float(helix.Pitch)
+        except Exception:
+            pass
+        try:
+            effective_height = float(helix.Height)
+        except Exception:
+            pass
+        try:
+            effective_turns = float(helix.Turns)
+        except Exception:
+            pass
+
+        fcstd_path = wks.document_path(normalized)
+        def _write_tmp(tmp_path: str) -> None:
+            doc.saveAs(str(tmp_path))
+
+        meta = meta_before.copy()
+        meta["revision"] = meta.get("revision", 0) + 1
+        meta["last_modified_at"] = datetime.now(timezone.utc).isoformat()
+        ws_mod.save_document_pair(fcstd_path, wks.meta_path(normalized), _write_tmp, meta)
+    except Exception as exc:
+        return _fail(f"FreeCAD error: {exc}")
+
+    ws_mod.release_lock(lock_path, pid)
+    return {
+        "ok": True,
+        "op": "sketch_helix",
+        "result": {
+            "document_id": normalized,
+            "body_name": body_name_used,
+            "feature_name": desired_feature_name,
+            "feature_type": helix_type,
+            "profile_name": sketch_name,
+            "reference_axis": axis_label,
+            "pitch": effective_pitch,
+            "height": effective_height,
+            "turns": effective_turns,
+            "handedness": handedness,
+            "reversed": reversed_flag,
+            "volume": volume,
+            "bounding_box": bbox_info,
+            "solids_count": len(solids),
+            "meta_before": meta_before,
+        },
+    }
+
+
 def _op_sketch_additive_loft(params: dict[str, Any]) -> dict[str, Any]:
     """Create a native PartDesign::AdditiveLoft from an existing sketch profile and sections.
 
@@ -15787,6 +16281,23 @@ def _op_topology_inspection(params: dict[str, Any]) -> dict[str, Any]:
     workspace_str = params.get("workspace") or ""
     subelement_index = params.get("subelement_index", None)
     subelement_name = params.get("subelement_name", None)
+    section_origin = params.get("section_origin")
+    section_normal = params.get("section_normal")
+    section_reference = params.get("section_reference")
+    section_sample_count = params.get("section_sample_count", 0)
+    section_requested = (any(x is not None for x in (section_origin, section_normal, section_reference))
+                         or section_sample_count or params.get("section_half_plane"))
+    section_stage = None
+    result: dict[str, Any] = {}
+    if type(section_sample_count) is not int or not 0 <= section_sample_count <= 129:
+        return {"ok": False, "op": "topology_inspection", "error": "section_sample_count must be an integer from 0 to 129."}
+    sample_count = params.get("sample_count", 0)
+    sample_edge_index = params.get("sample_edge_index", None)
+    if type(sample_count) is not int or not 0 <= sample_count <= 129:
+
+        return {"ok": False, "op": "topology_inspection", "error": "sample_count must be an integer from 0 to 129."}
+    if sample_edge_index is not None and (type(sample_edge_index) is not int or sample_edge_index < 0 or not sample_count):
+        return {"ok": False, "op": "topology_inspection", "error": "sample_edge_index requires sampling and a nonnegative integer."}
 
     try:
         normalized = ws_mod.validate_document_id(document_id)
@@ -15811,12 +16322,12 @@ def _op_topology_inspection(params: dict[str, Any]) -> dict[str, Any]:
         doc = _open_existing_document(_FC, wks, normalized)
         obj = doc.getObject(object_name)
         if obj is None:
-            ws_mod.release_lock(lock_path, pid)
             return {"ok": False, "op": "topology_inspection", "error": f"object '{object_name}' not found"}
 
         shape = getattr(obj, "Shape", None)
         if shape is None:
-            ws_mod.release_lock(lock_path, pid)
+            if sample_count:
+                raise ValueError("Object does not have a shape to sample.")
             return {
                 "ok": True,
                 "op": "topology_inspection",
@@ -15830,6 +16341,8 @@ def _op_topology_inspection(params: dict[str, Any]) -> dict[str, Any]:
                     "edge_count": 0,
                     "vertex_count": 0,
                     "subelement": None,
+                    **({"section": {"status": "failed", "stage": "shape", "error": "Object has no shape"}}
+                       if section_requested else {}),
                 },
             }
 
@@ -15917,7 +16430,6 @@ def _op_topology_inspection(params: dict[str, Any]) -> dict[str, Any]:
                 except Exception as exc:
                     subelement_error = f"named subelement access failed: {exc}"
 
-        ws_mod.release_lock(lock_path, pid)
         result: dict[str, Any] = {
             "document_id": normalized,
             "object_name": object_name,
@@ -15929,15 +16441,225 @@ def _op_topology_inspection(params: dict[str, Any]) -> dict[str, Any]:
             "vertex_count": vertex_count,
             "subelement": subelement_info,
         }
+        if sample_count:
+            if shape.ShapeType == "Wire":
+                result["wire_length"] = float(shape.Length)
+            if sample_edge_index is not None:
+                if sample_edge_index >= edge_count:
+                    raise ValueError("sample_edge_index out of range.")
+                selected = [(sample_edge_index, shape.Edges[sample_edge_index])]
+            elif shape.ShapeType == "Wire":
+                ordered = shape.OrderedEdges
+                if not ordered or len(ordered) != edge_count:
+                    raise ValueError("Wire traversal is empty or inconsistent with its topology.")
+                if len(ordered) * sample_count > 512:
+                    raise ValueError("Sampling is limited to 512 points per request; select an edge or reduce sample_count.")
+                selected = list(enumerate(ordered))
+            elif shape.ShapeType == "Edge":
+                selected = [(0, shape)]
+            else:
+                raise ValueError("Sampling requires a Wire, an Edge, or sample_edge_index.")
+            result["edges"] = summaries = []
+            result["samples"] = samples = []
+            result["edges"] = summaries = []
+            result["sampling"] = {
+                "spacing": "uniform_native_curve_parameter", "points_per_edge": sample_count,
+                "coordinate_units": "mm", "length_units": "mm", "tangent_units": "unit_vector",
+                "edge_index_kind": "shape_edges" if sample_edge_index is not None else "traversal",
+            }
+            for idx, edge in selected:
+                first, last = float(edge.FirstParameter), float(edge.LastParameter)
+                sign = -1 if edge.Orientation == "Reversed" else 1
+                if sign < 0:
+                    first, last = last, first
+                summaries.append({
+                    "index": idx, "curve_type": _safe_type_name(edge.Curve), "length": float(edge.Length),
+                    "start": _safe_vector(edge.valueAt(first)), "end": _safe_vector(edge.valueAt(last)),
+                    "first_parameter": first, "last_parameter": last,
+                })
+                for k in range(sample_count):
+                    fraction = k / max(1, sample_count - 1)
+                    parameter = last if fraction == 1 else first + fraction * (last - first)
+                    samples.append({
+                        "edge_index": idx, "fraction": fraction, "parameter": parameter,
+                        "point": _safe_vector(edge.valueAt(parameter)),
+                        "tangent": _safe_vector(edge.tangentAt(parameter) * sign),
+                    })
+        # Planar section.
+        if section_requested:
+            import math as _math
+            for name, value in (("origin", section_origin), ("normal", section_normal),
+                                ("reference", section_reference)):
+                if name == "reference" and value is None:
+                    continue
+                if not isinstance(value, (list, tuple)) or len(value) != 3 or not all(
+                    type(x) in (float, int) and _math.isfinite(x) for x in value
+                ):
+                    raise ValueError(f"section_{name} must be a finite three-vector.")
+            assert section_origin is not None and section_normal is not None
+            o = _FC.Vector(*[float(x) for x in section_origin])
+            n = _FC.Vector(*[float(x) for x in section_normal])
+            if n.Length < 1e-12:
+                raise ValueError("section_normal must be nonzero.")
+            n = n / n.Length
+            axes = [_FC.Vector(1, 0, 0), _FC.Vector(0, 1, 0), _FC.Vector(0, 0, 1)]
+            ref = (_FC.Vector(*section_reference) if section_reference is not None
+                   else min(axes, key=lambda axis: abs(axis.dot(n))))
+            if ref.Length < 1e-12:
+                raise ValueError("section_reference must be nonzero.")
+            ref = ref / ref.Length
+            u = (ref - (ref.dot(n)) * n)
+            if u.Length < 1e-12:
+                raise ValueError("section_reference must not be parallel to section_normal.")
+            u = u / u.Length
+            v = n.cross(u)
+            import Part as _Part
+            plane = _Part.Plane(o, n)
+            tolerance = 1e-6
+            half = params.get("section_half_plane", False)
+            section_stage = "intersection"
+            try:
+                if shape.isNull():
+                    raise ValueError("Object has a null shape")
+                if half:
+                    # The bounds only size the carrier face; OCC computes the curves.
+                    box = shape.BoundBox
+                    extent = 1 + max((box.getPoint(i) - o).Length for i in range(8))
+                    corners = [o - extent*v, o + extent*(u-v),
+                               o + extent*(u+v), o + extent*v]
+                    plane = _Part.Face(_Part.makePolygon(corners + corners[:1]))
+                sec = shape.section(plane)
+            except Exception as exc:
+                result["section"] = {"status": "failed", "stage": section_stage, "error": str(exc)}
+                return {"ok": True, "op": "topology_inspection", "result": result}
+            edges = list(getattr(sec, "Edges", []) or [])
+            if len(edges) > 256 or len(edges) * section_sample_count > 4096:
+                result["section"] = {"status": "incomplete", "curve_count": len(edges),
+                                     "reason": "256 curves or 4096 samples exceeded"}
+                return {"ok": True, "op": "topology_inspection", "result": result}
+            comps = []
+            section_edges = []
+            section_stage = "contour_sorting"
+            # sortEdges joins both ends and reverses edges as needed.
+            for comp in _Part.sortEdges(edges) if edges else []:
+                ordered = []
+                for e in comp:
+                    a, b = e.FirstParameter, e.LastParameter
+                    if e.Orientation == "Reversed":
+                        a, b = b, a
+                    ordered.append((e, a, b))
+                start = ordered[0][0].valueAt(ordered[0][1])
+                end = ordered[-1][0].valueAt(ordered[-1][2])
+                connected = True
+                for (left, _, b), (right, a, _) in zip(ordered, ordered[1:]):
+                    if (left.valueAt(b) - right.valueAt(a)).Length > tolerance:
+                        connected = False
+                        break
+                comps.append({"edge_indices": list(range(len(section_edges), len(section_edges)+len(ordered))),
+                              "closed": (start-end).Length <= tolerance, "connected": connected})
+                section_edges.extend(ordered)
+            if len(section_edges) != len(edges):
+                result["section"] = {"status": "incomplete", "stage": "contour_sorting",
+                                     "reason": "Sorted contours did not preserve the section edge count",
+                                     "curve_count": len(section_edges)}
+                return {"ok": True, "op": "topology_inspection", "result": result}
+            section_stage = "curve_sampling"
+            sec_samples = []
+            summaries = []
+            residual = 0.0
+            for ei, (e, a, b) in enumerate(section_edges):
+                chord_error = None
+                if section_sample_count >= 2:
+                    if isinstance(e.Curve, _Part.Line):
+                        chord_error = 0.0
+                    elif isinstance(e.Curve, _Part.Circle):
+                        step = abs(b - a) / (section_sample_count - 1)
+                        if step <= _math.pi:
+                            chord_error = 2 * e.Curve.Radius * _math.sin(step / 4)**2
+                summaries.append({"index": ei, "curve_type": _safe_type_name(e.Curve),
+                                  "sample_chord_deviation_bound_mm": chord_error,
+                                  "length": float(e.Length), "start": _safe_vector(e.valueAt(a)),
+                                  "end": _safe_vector(e.valueAt(b))})
+                for k in range(section_sample_count or 0):
+                    frac = 0.0 if section_sample_count==1 else k/(section_sample_count-1)
+                    param = a + frac*(b-a)
+                    pt = e.valueAt(param)
+                    rel = pt - o
+                    lx = rel.dot(u); ly = rel.dot(v)
+                    residual = max(residual, abs(rel.dot(n)))
+                    tangent = e.tangentAt(param) * (1 if b >= a else -1)
+                    sec_samples.append({"edge_index": ei, "fraction": frac,
+                                        "point_world": _safe_vector(pt), "point_local": [lx, ly],
+                                        "tangent_world": _safe_vector(tangent),
+                                        "tangent_local": [tangent.dot(u), tangent.dot(v)]})
+            section_stage = "classification"
+            coincident = any(
+                isinstance(f.Surface, _Part.Plane)
+                and abs(f.Surface.Axis.dot(n)) >= 1 - 1e-12
+                and abs((f.Surface.Position-o).dot(n)) <= tolerance
+                and (not half or f.common(plane).Area > tolerance**2)
+                for f in shape.Faces
+            )
+            status = "intersection" if section_edges else "tangential" if sec.Vertexes else "empty"
+            if coincident and (section_edges or sec.Vertexes):
+                status = "coincident"
+            elif section_edges and shape.Solids:
+                def contact_at(point: Any) -> str:
+                    transverse = False
+                    for face in shape.Faces:
+                        try:
+                            fp = face.Surface.parameter(point)
+                            if ((face.valueAt(*fp) - point).Length <= tolerance
+                                    and face.isInside(point, tolerance, True)):
+                                alignment = float(face.normalAt(*fp).cross(n).Length)
+                                if not _math.isfinite(alignment):
+                                    continue
+                                if alignment <= 1e-6:
+                                    return "tangential"
+                                transverse = True
+                        except Exception:
+                            # A singular or unsupported projection is not evidence of tangency.
+                            continue
+                    return "transverse" if transverse else "unknown"
+
+                contacts = [
+                    contact_at(e.valueAt(a + (b-a)*t))
+                    for e, a, b in section_edges for t in (0.25, 0.5, 0.75)
+                ]
+                if all(c == "tangential" for c in contacts):
+                    status = "tangential"
+                elif any(c != "transverse" for c in contacts) or (not half and not all(c["closed"] for c in comps)):
+                    status = "ambiguous"
+            result["section"] = {
+                "status": status,
+                "component_count": len(comps),
+                "components": comps,
+                "curve_count": len(section_edges),
+                "total_length": sum(e["length"] for e in summaries),
+                "origin": [float(o.x), float(o.y), float(o.z)],
+                "normal": [float(n.x), float(n.y), float(n.z)],
+                "reference": [float(u.x), float(u.y), float(u.z)],
+                "binormal": _safe_vector(v),
+                "half_plane": half,
+                "classification_tolerance_mm": tolerance,
+                "max_sample_plane_residual_mm": residual if sec_samples else None,
+                "measurement_uncertainty_mm": None,
+                "uncertainty_basis": "Chord bounds apply only to exact native line/circle interpolation, excluding kernel and floating-point error. Coplanarity residual is observed only. Overall and fitted measurement uncertainty are unknown.",
+                "coordinate_units": "mm",
+                "sample_spacing": "uniform_native_curve_parameter",
+                "edges": summaries,
+                "samples": sec_samples,
+            }
         if subelement_error:
             result["subelement_error"] = subelement_error
         return {"ok": True, "op": "topology_inspection", "result": result}
     except Exception as exc:
-        try:
-            ws_mod.release_lock(lock_path, pid)
-        except Exception:
-            pass
+        if section_stage is not None:
+            result["section"] = {"status": "failed", "stage": section_stage, "error": str(exc)}
+            return {"ok": True, "op": "topology_inspection", "result": result}
         return {"ok": False, "op": "topology_inspection", "error": f"FreeCAD error: {exc}"}
+    finally:
+        ws_mod.release_lock(lock_path, pid)
 
 
 def _op_reference_validation(params: dict[str, Any]) -> dict[str, Any]:
@@ -26519,6 +27241,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     OP_SKETCH_GROOVE: _op_sketch_groove,
     OP_SKETCH_ADDITIVE_PIPE: _op_sketch_additive_pipe,
     OP_SKETCH_SUBTRACTIVE_PIPE: _op_sketch_subtractive_pipe,
+    OP_SKETCH_HELIX: _op_sketch_helix,
     OP_SKETCH_ADDITIVE_LOFT: _op_sketch_additive_loft,
     OP_SKETCH_SUBTRACTIVE_LOFT: _op_sketch_subtractive_loft,
     OP_SKETCH_HOLE: _op_sketch_hole,

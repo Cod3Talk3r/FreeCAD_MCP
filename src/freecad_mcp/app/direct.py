@@ -98,10 +98,44 @@ def validate_direct_request(op: str, params: Any) -> None:
         if not params.get("wire_name", "").strip():
             raise ValueError("wire_name must not be empty.")
         segments = params.get("segments")
+        helix = params.get("helix")
         closed = params.get("closed", False)
         if not isinstance(closed, bool):
             raise ValueError("closed must be a boolean.")
-        if segments is not None:
+        if helix is not None:
+            # Analytical helix mode: mutually exclusive with points/segments/closed.
+            if not isinstance(helix, dict):
+                raise ValueError("helix must be an object.")
+            if segments is not None:
+                raise ValueError("helix is mutually exclusive with segments.")
+            if params.get("points"):
+                raise ValueError("helix is mutually exclusive with points.")
+            if closed:
+                raise ValueError("helix is mutually exclusive with closed.")
+            if "radius" not in helix:
+                raise ValueError("helix.radius is required.")
+            try:
+                radius = float(helix.get("radius"))
+            except (TypeError, ValueError):
+                raise ValueError("helix.radius must be numeric.")
+            if not math.isfinite(radius) or radius <= 0:
+                raise ValueError("helix.radius must be positive finite.")
+            pitch_raw = helix.get("pitch")
+            height_raw = helix.get("height")
+            turns_raw = helix.get("turns")
+            provided = [v is not None for v in (pitch_raw, height_raw, turns_raw)]
+            if sum(provided) != 2:
+                raise ValueError("helix requires exactly two of pitch, height, turns.")
+            try:
+                pitch = None if pitch_raw is None else float(pitch_raw)
+                height = None if height_raw is None else float(height_raw)
+                turns = None if turns_raw is None else float(turns_raw)
+            except (TypeError, ValueError):
+                raise ValueError("helix pitch/height/turns must be numeric.")
+            for val, name in ((pitch, "pitch"), (height, "height"), (turns, "turns")):
+                if val is not None and (not math.isfinite(val) or val <= 0):
+                    raise ValueError("helix." + name + " must be positive finite.")
+        elif segments is not None:
             if not isinstance(segments, list) or len(segments) < 1:
                 raise ValueError("segments must be a non-empty list of wire segments.")
             for idx, seg in enumerate(segments):
@@ -223,6 +257,18 @@ def validate_direct_request(op: str, params: Any) -> None:
     elif op == "create_sketch":
         if not params.get("sketch_name", "").strip():
             raise ValueError("sketch_name must not be empty.")
+        principal_plane = params.get("principal_plane", None)
+        if principal_plane is not None and str(principal_plane).upper() not in ("XY", "XZ", "YZ"):
+            raise ValueError("principal_plane must be one of 'XY', 'XZ', or 'YZ'.")
+        local_offset = params.get("local_offset", None)
+        if local_offset is not None:
+            if not isinstance(local_offset, list) or len(local_offset) != 3:
+                raise ValueError("local_offset must be a list of three numbers.")
+            for value in local_offset:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError("local_offset must contain only numbers.")
+                if not math.isfinite(float(value)):
+                    raise ValueError("local_offset must contain only finite numbers.")
     elif op == "sketch_add_rectangle":
         for key in ("x", "y", "width", "height"):
             try:
@@ -658,6 +704,35 @@ def validate_direct_request(op: str, params: Any) -> None:
         spine_subname = params.get("spine_subname")
         if spine_subname is not None and not isinstance(spine_subname, str):
             raise ValueError("spine_subname must be a string when provided.")
+    elif op == "sketch_helix":
+        if not params.get("body_name", "").strip():
+            raise ValueError("body_name must not be empty.")
+        if not params.get("sketch_name", "").strip():
+            raise ValueError("sketch_name must not be empty.")
+        if not params.get("feature_name", "").strip():
+            raise ValueError("feature_name must not be empty.")
+        operation = params.get("operation", "additive")
+        if operation not in ("additive", "subtractive"):
+            raise ValueError("operation must be 'additive' or 'subtractive'.")
+        handedness = params.get("handedness", "right")
+        if handedness not in ("right", "left"):
+            raise ValueError("handedness must be 'right' or 'left'.")
+        reference_axis = params.get("reference_axis")
+        if reference_axis is not None:
+            if not isinstance(reference_axis, str) or "." not in reference_axis:
+                raise ValueError("reference_axis must be '<object>.<subelement>'.")
+        provided = sum(
+            1 for k in ("pitch", "height", "turns")
+            if isinstance(params.get(k), (int, float)) and not isinstance(params.get(k), bool)
+        )
+        if provided != 2:
+            raise ValueError("exactly two of pitch, height and turns must be provided.")
+        for k in ("pitch", "height", "turns"):
+            v = params.get(k)
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0):
+                raise ValueError("%s must be a positive number." % k)
+            if v is not None and not math.isfinite(float(v)):
+                raise ValueError("%s must be finite." % k)
     elif op == "sketch_additive_loft":
         if not params.get("body_name", "").strip():
             raise ValueError("body_name must not be empty.")

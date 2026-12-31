@@ -557,6 +557,8 @@ def read_meta(meta_path: Path) -> dict[str, Any]:
 
     try:
         data = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return _META_SCHEMA.copy()
         # Ensure required keys exist
         result = _META_SCHEMA.copy()
         result.update(data)
@@ -579,6 +581,55 @@ def write_meta(meta_path: Path, meta: dict[str, Any]) -> None:
         meta_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
     except OSError as exc:
         raise RuntimeError(f"Could not write metadata to {meta_path}: {exc}") from exc
+
+
+def save_document_pair(artifact: Path, sidecar: Path, writer, metadata: dict[str, Any]) -> None:
+    """Publish an existing document and its revision under the caller's lock.
+
+    Restores both files on exceptions; not a crash-durable transaction.
+    Recovery files are retained and named in the error if rollback fails.
+    """
+    import shutil
+    import tempfile
+
+    staging = Path(tempfile.mkdtemp(prefix='.document-save-', dir=artifact.parent))
+    old_artifact, old_meta = staging / 'original.fcstd', staging / 'original.json'
+    new_artifact, new_meta = staging / 'new.fcstd', staging / 'new.json'
+    retain = False
+    try:
+        shutil.copy2(artifact, old_artifact)
+        had_meta = sidecar.exists()
+        if had_meta:
+            shutil.copy2(sidecar, old_meta)
+        writer(new_artifact)
+        write_meta(new_meta, metadata)
+        try:
+            os.replace(new_artifact, artifact)
+            os.replace(new_meta, sidecar)
+        except BaseException as exc:
+            failures = []
+            for staged, backup, target, existed in (
+                (new_artifact, old_artifact, artifact, True),
+                (new_meta, old_meta, sidecar, had_meta),
+            ):
+                if staged.exists():
+                    continue
+                try:
+                    if existed:
+                        restore = staging / (backup.name + '.restore')
+                        shutil.copy2(backup, restore)
+                        os.replace(restore, target)
+                    else:
+                        target.unlink(missing_ok=True)
+                except Exception as recovery_error:
+                    failures.append(f'{target}: {recovery_error}')
+            if failures:
+                retain = True
+                raise RuntimeError(f'Publish failed: {exc}; rollback failed: {failures}; recovery files: {staging}') from exc
+            raise
+    finally:
+        if not retain:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def meta_status(meta_path: Path) -> str:
