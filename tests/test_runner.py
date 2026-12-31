@@ -139,9 +139,38 @@ class _FakeVector:
 
 
 class _FakeRotation:
-    def __init__(self, axis: object | None = None, angle: float = 0.0) -> None:
+    def __init__(self, axis: _FakeVector | None = None, angle: float = 0.0) -> None:
         self.Axis = axis
         self.Angle = angle
+
+    def multVec(self, vector: _FakeVector) -> _FakeVector:
+        """Apply the axis-angle rotation used by create_sketch placement."""
+        x, y, z = float(vector.x), float(vector.y), float(vector.z)
+        if self.Axis is None or self.Angle == 0.0:
+            return _FakeVector(x, y, z)
+
+        axis_x = float(self.Axis.x)
+        axis_y = float(self.Axis.y)
+        axis_z = float(self.Axis.z)
+        axis_length = math.sqrt(axis_x * axis_x + axis_y * axis_y + axis_z * axis_z)
+        if axis_length == 0.0:
+            return _FakeVector(x, y, z)
+        axis_x /= axis_length
+        axis_y /= axis_length
+        axis_z /= axis_length
+
+        angle = math.radians(self.Angle)
+        cosine = math.cos(angle)
+        sine = math.sin(angle)
+        dot = axis_x * x + axis_y * y + axis_z * z
+        cross_x = axis_y * z - axis_z * y
+        cross_y = axis_z * x - axis_x * z
+        cross_z = axis_x * y - axis_y * x
+        return _FakeVector(
+            x * cosine + cross_x * sine + axis_x * dot * (1.0 - cosine),
+            y * cosine + cross_y * sine + axis_y * dot * (1.0 - cosine),
+            z * cosine + cross_z * sine + axis_z * dot * (1.0 - cosine),
+        )
 
 
 class _FakePlacement:
@@ -1617,6 +1646,41 @@ def test_create_sketch_creates_empty_sketch_on_xy_plane(
 
     assert (tmp_path / "skdoc.fcstd").read_bytes() == b"fake fcstd"
     assert not (tmp_path / "skdoc.lock").exists()
+
+
+@pytest.mark.parametrize(
+    ("plane", "expected_base"),
+    [
+        ("XZ", (1.0, -3.0, 2.0)),
+        ("YZ", (3.0, 2.0, -1.0)),
+    ],
+)
+def test_create_sketch_rotates_local_offset_with_plane(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    plane: str,
+    expected_base: tuple[float, float, float],
+) -> None:
+    doc = _FakeDoc()
+    _install_fake_freecad(monkeypatch, doc)
+
+    result = runner._op_create_sketch(
+        {
+            "document_id": f"sketch_{plane.lower()}",
+            "workspace": str(tmp_path),
+            "principal_plane": plane,
+            "local_offset": [1.0, 2.0, 3.0],
+        }
+    )
+
+    assert result["ok"] is True
+    sketch = doc.objects["Sketch"]
+    assert sketch.Placement is not None
+    assert (
+        sketch.Placement.Base.x,
+        sketch.Placement.Base.y,
+        sketch.Placement.Base.z,
+    ) == pytest.approx(expected_base)
 
 
 def test_create_sketch_uniquifies_name_on_collision(

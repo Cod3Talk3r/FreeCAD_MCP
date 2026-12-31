@@ -168,5 +168,13 @@
   (1 passed; requires `FREECAD_MCP_FREECAD_EXECUTABLE`). Sequential bridge calls
   after `sketch_add_rectangle` are blocked on this WSL host by a pre-existing
   freecadcmd lingering/PID-reuse lock limitation unrelated to this change.
+- 2026-12-31: Windows full-suite output in `test.log` reported 147 failures;
+  targeted inspection identified a shared test-double regression: `_FakeRotation`
+  lacked `multVec`, now required by `create_sketch` when positioning offsets.
+  Added axis-angle vector rotation to the fake and XZ/YZ offset regression tests.
+  Focused verification:
+  `uv run --offline pytest -q tests/test_runner.py -k "sketch or solver_status"`
+  -> **384 passed, 182 deselected**. User subsequently ran the full suite:
+  **2409 passed, 10 skipped** in 3088.86 s. `git diff --check` clean.
 
 ---
