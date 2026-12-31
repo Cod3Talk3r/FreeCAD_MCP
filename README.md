@@ -17,13 +17,13 @@ Once connected, ask your assistant:
 
 <img src="assets/spacer.png" alt="Ring-shaped spacer modeled in FreeCAD" width="400">
 
-The result is an editable `.FCStd` model with one validated solid.
-
 **Another example: Mounting plate**
 
-> Create a 40 by 30 by 5 mm mounting plate with a centered 6 mm diameter through-hole. Save it as `Plate` and report the file path.
+> Create a 40 by 30 by 5 mm mounting plate with a centered 6 mm diameter through-hole. Verify that it is one valid solid, save it as `Plate`, and report the file path.
 
 <img src="assets/plate.png" alt="Rectangular mounting plate with a centered through-hole" width="400">
+
+Both examples produce an editable `.FCStd` file and check that the part is one valid solid.
 
 ## Quick Start
 
